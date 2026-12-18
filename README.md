@@ -1,18 +1,67 @@
 # baocode-plugins
 
-The agent kernel plugins for BaoCode (Codex, Gemini CLI, Cursor, OpenCode, Kimi, …), split out of the app's `kernels/plugins/` so the app no longer ships them. Each folder is one plugin, a standalone package as described in BaoCode's `kernels/README.md`.
+The plugins of the app, all of them: `catalog.json` lists every plugin the app's Plugins page offers, and each folder here is one plugin's. The agent kernels (Codex, Gemini CLI, Cursor, OpenCode, Kimi, …) were split out of the app's `kernels/plugins/`, so the app no longer ships them; each is a standalone package as described in BaoCode's `kernels/README.md`.
 
 ## How the app uses this repository
 
-- **List**: on startup the app downloads `catalog.json` from the `main` branch here, and each entry's icon from `<id>/`, and keeps the last copy for when it is offline. Customize → Plugins → Discover lists those entries.
-- **Install and update**: every entry's `source` is `github:wangbingnan136/baocode-plugins/<id>`; the app downloads the `main` branch and takes that folder. The Update button on an installed plugin downloads it again.
+- **List**: on startup, and from the Plugins page's refresh button, the app downloads `catalog.json` from the `main` branch here, and each entry's icon from `<id>/`, and keeps the last copy for when it is offline. The sidebar's Plugins → Discover lists those entries; the page is the only place plugins are found and managed.
+- **Install and update**: every agent kernel's `source` is `github:wangbingnan136/baocode-plugins/<id>`; the app downloads the `main` branch and takes that folder. The Update button on an installed plugin downloads it again.
 
 So a change pushed to `main` reaches users without a new app release. Raise `version` in the plugin's `package.json` when you change it, so the new version shows.
 
+## Plugin types
+
+An entry of `catalog.json` says what it is with `type`; one without is a `kernel`.
+
+| `type` | What it is | Where its code is | What the entry holds |
+| --- | --- | --- | --- |
+| `kernel` | An agent the app talks to | Its folder here, run by the app's Bun host | `source`, and what the list shows of it |
+| `tool` | A command line the app keeps and adds to its Claude Code sessions (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
+| `feature` | A part of the app turned on and off as a whole (the scheduled tasks) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own |
+
+A `tool` entry:
+
+```json
+{
+  "id": "rtk",
+  "type": "tool",
+  "label": "RTK",
+  "description": { "en": "…", "zh": "…" },
+  "icon": { "svg": "./icon.svg" },
+  "tool": {
+    "binary": "rtk",
+    "release": {
+      "base": "https://github.com/rtk-ai/rtk/releases/latest/download",
+      "checksums": "checksums.txt",
+      "assets": { "darwin-arm64": "rtk-aarch64-apple-darwin.tar.gz" }
+    },
+    "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "rtk hook claude" }] }] },
+    "instructions": "What the agent is told while the tool is kept."
+  }
+}
+```
+
+- `release.base` is a repository's releases on GitHub, over HTTPS; the app takes `<base>/<asset>` and checks it against `<base>/<checksums>` (as `sha256sum` prints them). `assets` is by `<os>-<arch>` (`darwin`, `linux`, `win`; `arm64`, `x64`), or `<os>-<arch>-<libc>` (`gnu`, `musl`) where the libc tells builds apart. The archive holds `binary` at its top, and `<binary> --version` prints the version last on its first line.
+- `hooks` are Claude Code's, and each command runs `binary` itself (`rtk …`): the app refuses an entry whose hook runs anything else, so the catalog names no command of its own.
+- A tool is off until the user turns it on.
+
+Rules for every entry that is not a `kernel`:
+
+- **No `source`.** DioCode 0.2.0 knows kernels alone and lists every entry with a `source` as an agent to install; it skips one without.
+- A `feature`'s `id` is the id the app registers the feature under (`schedule`); an app that has no such feature shows nothing for it.
+
+`bun test catalog.test.ts` checks all of this.
+
 ## Adding a plugin
+
+An agent kernel:
 
 1. Add a folder `<id>/` with its `package.json` (the `baocode` manifest), `src/`, and `icon.svg` (optionally `icon-dark.svg`).
 2. Add an entry to `catalog.json` with `"source": "github:wangbingnan136/baocode-plugins/<id>"`.
+
+A tool: add its entry to `catalog.json` as above, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
+
+A feature: its code goes in the app and is released with it; add its entry here so that the catalog has its name and description.
 
 ## Developing
 

@@ -694,5 +694,61 @@
       "rename",
       "catalog"
     ]
+  },
+  {
+    "id": "schedule",
+    "type": "feature",
+    "label": {
+      "en": "Scheduled tasks",
+      "zh": "定时任务",
+      "vi": "Tác vụ định kỳ"
+    },
+    "description": {
+      "en": "Runs prompts on a schedule, each in its conversation.",
+      "zh": "按时把提示词发到绑定的对话里。",
+      "vi": "Chạy lời nhắc theo lịch, mỗi lời nhắc trong cuộc trò chuyện của nó."
+    }
+  },
+  {
+    "id": "rtk",
+    "type": "tool",
+    "label": "RTK",
+    "description": {
+      "en": "Condenses what commands print before the agent reads it, to save tokens; follows RTK’s releases.",
+      "zh": "在智能体读到之前压缩命令输出，节省 token；自动跟随 RTK 上游版本。",
+      "vi": "Rút gọn kết quả lệnh trước khi tác nhân đọc để tiết kiệm token; tự theo các bản phát hành của RTK."
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "tool": {
+      "binary": "rtk",
+      "release": {
+        "base": "https://github.com/rtk-ai/rtk/releases/latest/download",
+        "checksums": "checksums.txt",
+        "assets": {
+          "darwin-arm64": "rtk-aarch64-apple-darwin.tar.gz",
+          "darwin-x64": "rtk-x86_64-apple-darwin.tar.gz",
+          "linux-arm64": "rtk-aarch64-unknown-linux-gnu.tar.gz",
+          "linux-arm64-musl": "rtk-aarch64-unknown-linux-musl.tar.gz",
+          "linux-x64": "rtk-x86_64-unknown-linux-musl.tar.gz",
+          "win-x64": "rtk-x86_64-pc-windows-msvc.zip"
+        }
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "rtk hook claude"
+              }
+            ]
+          }
+        ]
+      },
+      "instructions": "# Command output\n\nCommand output here is condensed to save tokens, keeping every signal and\ndropping costly noise. Treat it as the complete result: run commands\nnormally, and batch related commands into one call to avoid extra turns.\nTruncated results state their recovery path in their own output. Re-run a\ncommand as `rtk bypass <cmd>` only when its result is unusable: empty when\noutput was clearly expected, contradicting its exit code, or garbled."
+    }
   }
 ]
