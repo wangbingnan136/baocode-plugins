@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createSessionEmitter, type KernelHostContext } from "@baocode/kernel-sdk";
+import { createSessionEmitter } from "@baocode/kernel-sdk";
+import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin from "../src/index.ts";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,32 +15,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-goose-test-"));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
-  return {
-    protocolVersion: 1,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
-    dataDir: "/tmp/baocode-data",
-    pluginDataDir: "/tmp/baocode-plugin-data",
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
-    env: { ...process.env },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    ...overrides,
-  };
 }
 
 function writeFakeGoose(dir: string, logFile: string): string {
@@ -100,15 +75,14 @@ describe("@baocode/kernel-goose", () => {
     const fake = writeFakeGoose(dir, logFile);
     const emit = createSessionEmitter(() => {}, () => {});
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "gs-1",
       cwd: dir,
       settings: {},
       host: makeHost({ config: { binaryPath: fake, disableKeyring: true } }),
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
-    await session.prepare!(emit).catch(() => {});
+    await Promise.resolve(session.prepare!(emit)).catch(() => {});
     await session.dispose!();
 
     const logged = JSON.parse(readFileSync(logFile, "utf8").trim());

@@ -33,7 +33,7 @@ Amp CLI does **not** ship a native ACP subcommand. This plugin drives Amp's veri
 - **Version check:** `amp --version`
 - **Brief (`ctx.brief`):** Amp CLI has no `--system-prompt` / `--append-system-prompt` flag, so `formatForeignBriefReminder(ctx.brief)` is prepended once on stdin for the first turn of a new session (before `turn.notes`), respecting `ownPrompt`, and omitted on subsequent turns or resumed threads.
 - **MCP servers (`ctx.mcpServers` / `ctx.sdkServers`):** Because `--mcp-config` takes inline JSON on argv (which would expose bearer tokens in process listings), when session MCP servers are present the plugin writes a merged `0o600` temporary `settings.json` (in a `0o700` directory under `os.tmpdir()`) combining any configured `settingsFile` (or `~/.config/amp/settings.json{,c}`) with `amp.mcpServers` entries (`url` + optional `headers`, matching `https://ampcode.com/cli-settings.schema.json` with no `type` property), passed via `--settings-file` and removed on `dispose()` or error.
-- **Usage:** Maps `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens` (or `output_tokens_details.{reasoning,thinking}_tokens`), `model`, and per-turn `costUsd` on `turnEnded`, plus cumulative session `costUsd` via `stats`.
+- **Usage:** Maps `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens` (or `output_tokens_details.{reasoning,thinking}_tokens`), `model`, and per-turn `costUsd` on `turnEnded`, plus `costUsd` accumulated since the current plugin session started via `stats`. On resume the host passes no earlier cost total.
 
 ## Icon
 

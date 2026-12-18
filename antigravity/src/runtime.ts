@@ -125,11 +125,7 @@ export interface AgyAcpConnectionHandlers {
  */
 export class AgyProcessTransport {
   private readonly proc: ReturnType<typeof Bun.spawn>;
-  private readonly stdin: {
-    write(data: string | Uint8Array): number | Promise<number>;
-    flush?(): void | Promise<void>;
-    end?(): void | Promise<void>;
-  };
+  private readonly stdin: Bun.FileSink;
   private readonly messageListeners = new Set<
     (message: Record<string, unknown>) => void
   >();
@@ -249,25 +245,30 @@ export class AgyProcessTransport {
       } catch {
         // Ignore already closed stdin.
       }
-      if (this.exitCode !== null) return;
-      killProcessBestEffort(this.proc);
+      if (this.finished) return;
+      const signal = (sig: "SIGTERM" | "SIGKILL") => {
+        if (process.platform !== "win32") process.kill(-this.proc.pid, sig);
+        else if (sig === "SIGTERM") killProcessBestEffort(this.proc);
+        else this.proc.kill(sig);
+      };
+      try { signal("SIGTERM"); } catch { /* Already stopped. */ }
       const wait = (ms: number): Promise<boolean> =>
         new Promise((resolve) => {
-          if (this.exitCode !== null) {
+          if (this.finished) {
             resolve(true);
             return;
           }
           const timer = setTimeout(() => resolve(false), ms);
           timer.unref?.();
-          void this.proc.exited.then(() => {
+          void this.exited.then(() => {
             clearTimeout(timer);
             resolve(true);
           });
         });
       const exited = await wait(graceMs);
-      if (!exited && this.exitCode === null) {
+      if (!exited && !this.finished) {
         try {
-          this.proc.kill("SIGKILL");
+          signal("SIGKILL");
         } catch {
           // Ignore.
         }
@@ -1304,6 +1305,7 @@ export class AgyRuntimeManager {
         [executable, ...this.acpArguments, ...(opts?.extraArguments ?? [])],
         {
           cwd,
+          detached: process.platform !== "win32",
           env: opts?.processEnvironment ?? resolvedEnv,
           stdin: "pipe",
           stdout: "pipe",

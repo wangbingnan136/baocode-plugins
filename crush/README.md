@@ -23,7 +23,7 @@ Or Windows (`winget install charmbracelet.crush`). Run `crush login` (or `crush`
 Crush does **not** currently ship an `acp` subcommand or a `--output-format json` flag on `crush run`. This plugin drives Crush's native non-interactive CLI:
 
 - **Run turn:** `crush run --quiet --cwd <cwd> [--model <m>] [--small-model <sm>] [--reasoning-effort <level>] [--normal | --yolo | --sysadmin] [--session <id> | --continue] -- <prompt>` (prompts over 8 KiB are piped via stdin)
-- **Session continuity:** after the first completed turn, queries `crush session last --json --cwd <cwd>` to capture the session UUID and passes `--session <id>` on subsequent turns (falling back to `--continue` if unavailable)
+- **Session continuity:** after the first completed turn, queries `crush session last --json --cwd <cwd>` to capture the session UUID and passes `--session <id>` on subsequent turns. Within a plugin host, a new session runs and captures its ID before another turn can change the workspace's latest session. If no ID is available, `--continue` is used only while the same session still owns the latest run. A separate Crush process outside this host can still change that session.
 - **Session catalog & rename:** `crush session list --json --cwd <cwd>`, `crush session delete <id> --json --cwd <cwd>`, `crush session rename <id> <title> --json --cwd <cwd>`
 - **Version check:** `crush --version`
 - **Brief (`ctx.brief`):** Crush's `--prompt` flag replaces a built-in prompt template rather than appending, so `formatForeignBriefReminder(ctx.brief)` is prepended once on the first turn of a new session (before `turn.notes`), respecting `ownPrompt`, and omitted on subsequent turns or resumed sessions. Prompts over 8 KiB automatically switch from `-- <prompt>` to stdin.

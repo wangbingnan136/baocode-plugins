@@ -5,13 +5,14 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   defineKernel,
   findExecutable,
@@ -38,6 +39,37 @@ const CMD_TIMEOUT_MS = 4000;
 const KILL_GRACE_MS = 1500;
 const MAX_STDERR_CHARS = 16 * 1024;
 const MAX_ARG_PROMPT_CHARS = 8192;
+
+// "session last" is workspace-wide. Keep a new run and its ID lookup
+// together, while allowing turns with explicit IDs to run in parallel.
+type WorkspaceRun = { pinned: boolean; finished: Promise<void> };
+const workspaceRuns = new Map<string, Set<WorkspaceRun>>();
+const lastUnidentified = new Map<string, symbol>();
+
+function workspaceKey(cwd = process.cwd()): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return resolve(cwd);
+  }
+}
+
+function reserveRun(key: string, pinned: boolean) {
+  const runs = workspaceRuns.get(key) ?? new Set<WorkspaceRun>();
+  workspaceRuns.set(key, runs);
+  const waiting = [...runs].filter((run) => !pinned || !run.pinned);
+  let finish!: () => void;
+  const ticket = { pinned, finished: new Promise<void>((resolve) => { finish = resolve; }) };
+  runs.add(ticket);
+  return {
+    ready: Promise.all(waiting.map((run) => run.finished)),
+    release() {
+      runs.delete(ticket);
+      if (!runs.size) workspaceRuns.delete(key);
+      finish();
+    },
+  };
+}
 
 // Strip ANSI CSI sequences if a Crush build emits styling over a pipe.
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -208,19 +240,25 @@ function globalFlags(ctx: KernelHostContext, cwd?: string): string[] {
 }
 
 function terminateProcess(proc: ReturnType<typeof Bun.spawn>): void {
+  const signal = (sig: "SIGTERM" | "SIGKILL") => {
+    if (process.platform === "win32") proc.kill(sig);
+    else process.kill(-proc.pid, sig);
+  };
   try {
-    proc.kill("SIGTERM");
+    signal("SIGTERM");
   } catch {
     return;
   }
+  // A launcher may exit before its children release stdout and stderr.
   const timer = setTimeout(() => {
     try {
-      proc.kill("SIGKILL");
+      signal("SIGKILL");
     } catch {
-      // ignore
+      // Already stopped.
     }
   }, KILL_GRACE_MS);
-  proc.exited.finally(() => clearTimeout(timer));
+  timer.unref?.();
+  if (process.platform === "win32") void proc.exited.then(() => clearTimeout(timer));
 }
 
 async function runQuick(
@@ -230,25 +268,34 @@ async function runQuick(
   cwd?: string,
   timeoutMs = CMD_TIMEOUT_MS,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
-  let proc: ReturnType<typeof Bun.spawn> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    proc = Bun.spawn([executable, ...args], {
+    const proc = Bun.spawn([executable, ...args], {
+      detached: process.platform !== "win32",
       cwd,
       env,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
-    const timeout = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    // The deadline covers both output pipes, even when the launcher exits first.
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
     });
-    const exit = await Promise.race([proc.exited, timeout]);
-    if (exit === "timeout") {
+    const result = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeout,
+    ]);
+    if (!result) {
       try {
-        proc.kill();
+        if (process.platform === "win32") proc.kill("SIGKILL");
+        else process.kill(-proc.pid, "SIGKILL");
       } catch {
-        // ignore
+        // The isolated probe may already have exited.
       }
       return {
         ok: false,
@@ -257,8 +304,7 @@ async function runQuick(
         exitCode: -1,
       };
     }
-    const stdout = await new Response(proc.stdout as ReadableStream).text();
-    const stderr = await new Response(proc.stderr as ReadableStream).text();
+    const [stdout, stderr, exit] = result;
     return { ok: exit === 0, stdout, stderr, exitCode: exit };
   } catch (err) {
     return {
@@ -369,6 +415,9 @@ export default defineKernel({
 
   createSession(ctx): KernelSession {
     let sessionId: string | null = ctx.resume?.id ?? null;
+    const workspace = workspaceKey(ctx.cwd);
+    const owner = Symbol();
+    let cancelWait: (() => void) | null = null;
     let hadCompletedTurn = false;
     let selectedPermission =
       ctx.settings.permission?.trim() ||
@@ -601,6 +650,201 @@ export default defineKernel({
       }
     };
 
+    const runTurn = async (turn: KernelTurn, emit: SessionEmitter, startedAt: number) => {
+      const executable = resolveBinary(ctx.host);
+      if (!executable) {
+        emit.health({
+          status: "failed",
+          message: `${BINARY} not found. Install with: ${INSTALL_COMMAND}`,
+        });
+        emit.notice(
+          `${turn.id}:error`,
+          "error",
+          `${BINARY} CLI not found. Install it with \`${INSTALL_COMMAND}\` and run \`crush login\`.`,
+        );
+        emit.turnEnded(turn.id, {
+          workedMs: Date.now() - startedAt,
+          finishedAt: Date.now(),
+        });
+        return;
+      }
+
+      emit.activity("waiting", startedAt);
+      let mcpDir: string | null = null;
+      try {
+        mcpDir = ensureMcpConfigDir();
+      } catch (err) {
+        await closeMcp();
+        const message = err instanceof Error ? err.message : String(err);
+        emit.activity(null);
+        emit.notice(
+          `${turn.id}:error`,
+          "error",
+          `Failed to prepare crush MCP config: ${message}`,
+        );
+        emit.turnEnded(turn.id, {
+          workedMs: Date.now() - startedAt,
+          finishedAt: Date.now(),
+        });
+        return;
+      }
+      if (disposed) {
+        await closeMcp();
+        emit.activity(null);
+        emit.turnEnded(turn.id, {
+          interrupted: true,
+          workedMs: Date.now() - startedAt,
+          finishedAt: Date.now(),
+        });
+        return;
+      }
+
+      const includeBrief = !briefInjected && !sessionId && !hadCompletedTurn;
+      const briefReminder =
+        includeBrief && ctx.brief
+          ? formatForeignBriefReminder(ctx.brief)
+          : null;
+      const prompt = formatPrompt(turn, briefReminder ?? undefined);
+      const { args, useStdin } = buildRunArgs(prompt);
+      // Force local execution so `crush run` (and follow-up `session last` /
+      // `session rename`) loads the overlay instead of attaching to an
+      // already-running shared Crush server (`clean.go`).
+      const forceLocal = Boolean(mcpDir && !hasHostFlag(args));
+      localOverlayActive = forceLocal;
+      const env = sessionEnv(forceLocal);
+      if (mcpDir) {
+        env.CRUSH_GLOBAL_CONFIG = mcpDir;
+      }
+
+      let proc: ReturnType<typeof Bun.spawn>;
+      try {
+        proc = Bun.spawn([executable, ...args], {
+          detached: process.platform !== "win32",
+          cwd: ctx.cwd,
+          env,
+          stdin: useStdin ? "pipe" : "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+      } catch (err) {
+        await closeMcp();
+        const message = err instanceof Error ? err.message : String(err);
+        emit.activity(null);
+        emit.notice(
+          `${turn.id}:error`,
+          "error",
+          `Failed to start crush: ${message}`,
+        );
+        emit.turnEnded(turn.id, {
+          workedMs: Date.now() - startedAt,
+          finishedAt: Date.now(),
+        });
+        return;
+      }
+
+      lastUnidentified.delete(workspace);
+      activeProc = proc;
+
+      if (useStdin) {
+        try {
+          const stdin = proc.stdin;
+          if (stdin && typeof stdin !== "number") {
+            stdin.write(prompt);
+            await stdin.flush();
+            stdin.end();
+          }
+        } catch {
+          // ignore broken pipe; exit code/stderr captured below
+        }
+      }
+
+      const replyId = `${turn.id}:reply`;
+      let startedReply = false;
+      let offset = 0;
+      let fullText = "";
+
+      const stdoutTask = (async () => {
+        const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+        const decoder = new TextDecoder("utf-8");
+        const pushChunk = (raw: string) => {
+          const clean = raw.replace(ANSI_CSI_RE, "");
+          if (!clean) return;
+          if (!startedReply) {
+            startedReply = true;
+            emit.assistantStart(replyId);
+          }
+          emit.textDelta(replyId, offset, clean);
+          offset += clean.length;
+          fullText += clean;
+        };
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            pushChunk(decoder.decode(value, { stream: true }));
+          }
+          pushChunk(decoder.decode());
+        } finally {
+          reader.releaseLock();
+        }
+      })();
+
+      let stderrBuf = "";
+      const stderrTask = (async () => {
+        const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+        const decoder = new TextDecoder("utf-8");
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            stderrBuf += decoder.decode(value, { stream: true });
+            if (stderrBuf.length > MAX_STDERR_CHARS) {
+              stderrBuf = stderrBuf.slice(-MAX_STDERR_CHARS);
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      })();
+
+      await Promise.all([stdoutTask, stderrTask]);
+      const exitCode = await proc.exited;
+      if (activeProc === proc) activeProc = null;
+
+      if (startedReply) {
+        emit.assistantDone(replyId, fullText);
+      }
+      emit.activity(null);
+
+      if (exitCode !== 0 && !cancelled) {
+        const detail = stderrBuf.replace(ANSI_CSI_RE, "").trim();
+        emit.notice(
+          `${turn.id}:error`,
+          "error",
+          detail
+            ? `crush exited with code ${exitCode}: ${detail}`
+            : `crush exited with code ${exitCode}.`,
+        );
+      } else if (!cancelled) {
+        hadCompletedTurn = true;
+        if (includeBrief) briefInjected = true;
+        if (!sessionId) {
+          await captureLatestSessionId(executable, emit, forceLocal);
+          if (!sessionId && !disposed) lastUnidentified.set(workspace, owner);
+        }
+      }
+      if (disposed) {
+        await closeMcp();
+      }
+
+      const finishedAt = Date.now();
+      emit.turnEnded(turn.id, {
+        interrupted: cancelled || undefined,
+        workedMs: finishedAt - startedAt,
+        finishedAt,
+      });
+    };
+
     return {
       prepare(emit) {
         publishState(emit);
@@ -667,199 +911,30 @@ export default defineKernel({
         emit.turnStarted(turn.id);
         emit.userMessage(`${turn.id}:user`, turn);
 
-        const executable = resolveBinary(ctx.host);
-        if (!executable) {
-          emit.health({
-            status: "failed",
-            message: `${BINARY} not found. Install with: ${INSTALL_COMMAND}`,
-          });
-          emit.notice(
-            `${turn.id}:error`,
-            "error",
-            `${BINARY} CLI not found. Install it with \`${INSTALL_COMMAND}\` and run \`crush login\`.`,
-          );
-          emit.turnEnded(turn.id, {
-            workedMs: Date.now() - startedAt,
-            finishedAt: Date.now(),
-          });
-          return;
-        }
-
-        emit.activity("waiting", startedAt);
-        let mcpDir: string | null = null;
+        const slot = reserveRun(workspace, Boolean(sessionId));
         try {
-          mcpDir = ensureMcpConfigDir();
-        } catch (err) {
-          await closeMcp();
-          const message = err instanceof Error ? err.message : String(err);
-          emit.activity(null);
-          emit.notice(
-            `${turn.id}:error`,
-            "error",
-            `Failed to prepare crush MCP config: ${message}`,
-          );
-          emit.turnEnded(turn.id, {
-            workedMs: Date.now() - startedAt,
-            finishedAt: Date.now(),
-          });
-          return;
-        }
-        if (disposed) {
-          await closeMcp();
-          emit.activity(null);
-          emit.turnEnded(turn.id, {
-            interrupted: true,
-            workedMs: Date.now() - startedAt,
-            finishedAt: Date.now(),
-          });
-          return;
-        }
-
-        const includeBrief = !briefInjected && !sessionId && !hadCompletedTurn;
-        const briefReminder =
-          includeBrief && ctx.brief
-            ? formatForeignBriefReminder(ctx.brief)
-            : null;
-        const prompt = formatPrompt(turn, briefReminder ?? undefined);
-        const { args, useStdin } = buildRunArgs(prompt);
-        // Force local execution so `crush run` (and follow-up `session last` /
-        // `session rename`) loads the overlay instead of attaching to an
-        // already-running shared Crush server (`clean.go`).
-        const forceLocal = Boolean(mcpDir && !hasHostFlag(args));
-        localOverlayActive = forceLocal;
-        const env = sessionEnv(forceLocal);
-        if (mcpDir) {
-          env.CRUSH_GLOBAL_CONFIG = mcpDir;
-        }
-
-        let proc: ReturnType<typeof Bun.spawn>;
-        try {
-          proc = Bun.spawn([executable, ...args], {
-            cwd: ctx.cwd,
-            env,
-            stdin: useStdin ? "pipe" : "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
-          });
-        } catch (err) {
-          await closeMcp();
-          const message = err instanceof Error ? err.message : String(err);
-          emit.activity(null);
-          emit.notice(
-            `${turn.id}:error`,
-            "error",
-            `Failed to start crush: ${message}`,
-          );
-          emit.turnEnded(turn.id, {
-            workedMs: Date.now() - startedAt,
-            finishedAt: Date.now(),
-          });
-          return;
-        }
-
-        activeProc = proc;
-
-        if (useStdin) {
-          try {
-            const stdin = proc.stdin;
-            if (stdin && typeof stdin !== "number") {
-              stdin.write(prompt);
-              await stdin.flush();
-              stdin.end();
-            }
-          } catch {
-            // ignore broken pipe; exit code/stderr captured below
+          const aborted = new Promise<void>((resolve) => { cancelWait = resolve; });
+          await Promise.race([slot.ready, aborted]);
+          cancelWait = null;
+          if (cancelled || disposed) {
+            emit.turnEnded(turn.id, { interrupted: true, finishedAt: Date.now() });
+            return;
           }
-        }
-
-        const replyId = `${turn.id}:reply`;
-        let startedReply = false;
-        let offset = 0;
-        let fullText = "";
-
-        const stdoutTask = (async () => {
-          const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
-          const decoder = new TextDecoder("utf-8");
-          const pushChunk = (raw: string) => {
-            const clean = raw.replace(ANSI_CSI_RE, "");
-            if (!clean) return;
-            if (!startedReply) {
-              startedReply = true;
-              emit.assistantStart(replyId);
-            }
-            emit.textDelta(replyId, offset, clean);
-            offset += clean.length;
-            fullText += clean;
-          };
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              pushChunk(decoder.decode(value, { stream: true }));
-            }
-            pushChunk(decoder.decode());
-          } finally {
-            reader.releaseLock();
+          // --continue would otherwise pick up a different conversation.
+          if (!sessionId && hadCompletedTurn && lastUnidentified.get(workspace) !== owner) {
+            emit.notice(`${turn.id}:error`, "error", "Cannot safely continue: another Crush session ran in this workspace. Reopen the original session.");
+            emit.turnEnded(turn.id, { finishedAt: Date.now() });
+            return;
           }
-        })();
-
-        let stderrBuf = "";
-        const stderrTask = (async () => {
-          const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
-          const decoder = new TextDecoder("utf-8");
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              stderrBuf += decoder.decode(value, { stream: true });
-              if (stderrBuf.length > MAX_STDERR_CHARS) {
-                stderrBuf = stderrBuf.slice(-MAX_STDERR_CHARS);
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        })();
-
-        await Promise.all([stdoutTask, stderrTask]);
-        const exitCode = await proc.exited;
-        if (activeProc === proc) activeProc = null;
-
-        if (startedReply) {
-          emit.assistantDone(replyId, fullText);
+          await runTurn(turn, emit, startedAt);
+        } finally {
+          slot.release();
         }
-        emit.activity(null);
-
-        if (exitCode !== 0 && !cancelled) {
-          const detail = stderrBuf.replace(ANSI_CSI_RE, "").trim();
-          emit.notice(
-            `${turn.id}:error`,
-            "error",
-            detail
-              ? `crush exited with code ${exitCode}: ${detail}`
-              : `crush exited with code ${exitCode}.`,
-          );
-        } else if (!cancelled) {
-          hadCompletedTurn = true;
-          if (includeBrief) briefInjected = true;
-          if (!sessionId) {
-            await captureLatestSessionId(executable, emit, forceLocal);
-          }
-        }
-        if (disposed) {
-          await closeMcp();
-        }
-
-        const finishedAt = Date.now();
-        emit.turnEnded(turn.id, {
-          interrupted: cancelled || undefined,
-          workedMs: finishedAt - startedAt,
-          finishedAt,
-        });
       },
 
       cancel() {
         cancelled = true;
+        cancelWait?.();
         if (activeProc) {
           terminateProcess(activeProc);
         }
@@ -867,7 +942,9 @@ export default defineKernel({
 
       async dispose() {
         disposed = true;
+        if (lastUnidentified.get(workspace) === owner) lastUnidentified.delete(workspace);
         cancelled = true;
+        cancelWait?.();
         if (activeProc) {
           terminateProcess(activeProc);
           activeProc = null;

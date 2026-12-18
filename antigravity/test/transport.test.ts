@@ -1067,7 +1067,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     });
 
     const init = (await kernel.control("initialize")).response as {
-      commands: Array<{ name: string; builtin: boolean; description: string }>;
+      commands: Array<{ name: string; builtin: boolean; description: string; argumentHint?: string }>;
     };
     const deployCmd = init.commands.find((c) => c.name === "deploy");
     expect(deployCmd).toEqual({
@@ -1583,6 +1583,26 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     ).toBe(true);
   });
 
+  test("failed session creation closes the connection before retry", async () => {
+    let attempt = 0;
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+      if (method === "session/new" && ++attempt === 1) throw new Error("temporary failure");
+      return defaultAgent("ok")(agent, method, params);
+    }));
+    const c = createHostAndSessionCtx({ root, cwd, sessionId: "new-failure" });
+    const transport = new AgyTransport(c.ctx, { runtime, timings: FAST_TIMINGS });
+    const harness = new KernelHarness(transport, c.stream, c.onStream);
+    try {
+      expect((await harness.send("first")).is_error).toBe(true);
+      expect(runtime.started[0].ended).toBe(true);
+      expect(transport.hasActiveConnection).toBe(false);
+      expect((await harness.send("retry")).is_error).not.toBe(true);
+      expect(runtime.started).toHaveLength(2);
+    } finally {
+      await transport.end();
+    }
+  });
+
   test("watchdog stall timeout, botIdleFor, and maxLiveProcesses LRU eviction", async () => {
     const stallRuntime = new FakeRuntime(
       () =>
@@ -1923,7 +1943,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           models: async () => [],
           cachedModels: null,
           signedInAccount: null,
-          quota: async () => ({ groups: [], fetchedAt: new Date() }),
+          quota: async () => ({ groups: [], fetchedAt: new Date(), description: null }),
           cachedQuota: null,
           signIn: async () => {},
           signOut: async () => {},
@@ -2158,6 +2178,12 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
     const chainAfterT2 = [...c2.store.chain];
 
+    // The runner must not mistake the stream handler for session/rewind.
+    expect("rewind" in t2).toBe(false);
+    expect(await t2.rawControl("rewind_conversation", {})).toEqual({
+      rewound: false, error: "No message given",
+    });
+
     // Rewind clears agySession and used when rewinding past syncedUuid, and forwards rewindTo note.
     const rw = await t2.rawControl("rewind_conversation", { target_message_uuid: "u2" });
     expect(rw).toEqual({ rewound: true });
@@ -2280,7 +2306,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       signedInAccount: "alice.smith@gmail.com",
       quota: async () => {
         calls.push("quota");
-        return { groups: [], fetchedAt: new Date(1_700_000_000_000) };
+        return { groups: [], fetchedAt: new Date(1_700_000_000_000), description: null };
       },
       cachedQuota: null,
       signIn: async (signal) => {
@@ -2598,7 +2624,12 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     );
 
     const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
-    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    // Make the transcript retry slower than the missing-file watcher.
+    // A completed kill must take precedence over a guessed completion.
+    const transport = new AgyTransport(ctx, {
+      runtime, brainDir,
+      timings: { ...FAST_TIMINGS, subagentMissingPollsToStop: 2, fallbackTranscriptRetryDelayMs: 70 },
+    });
     const kernel = new KernelHarness(transport, stream, onStream);
     await kernel.send("go", { _handoff: "<system-reminder>host-handoff</system-reminder>" });
 
@@ -2625,15 +2656,38 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           m.status === "stopped",
       ),
     ).toBe(true);
-    expect(
-      stream.some(
-        (m) =>
-          m.type === "system" &&
-          m.subtype === "task_notification" &&
-          m.task_id === "toolu_agy_sub_k" &&
-          m.status === "stopped",
-      ),
-    ).toBe(true);
+    const notifications = stream.filter((m) =>
+      m.type === "system" && m.subtype === "task_notification" && m.task_id === "toolu_agy_sub_k"
+    );
+    expect(notifications.map((m) => m.status)).toEqual(["stopped"]);
+  });
+
+  test("a failed kill_all does not mark running tasks as stopped", async () => {
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent("ok")(agent, method, params);
+      const sid = String(params.sessionId);
+      agent.say(sid, {
+        sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "not_killed",
+        kind: "other", status: "completed", rawInput: { Role: "Worker", Prompt: "Work" },
+        content: [{ type: "content", content: { text: "conversationId: cccccccc-dddd-eeee-ffff-000000000000" } }],
+      });
+      agent.say(sid, {
+        sessionUpdate: "tool_call", name: "manage_subagents", toolCallId: "rejected",
+        kind: "other", status: "failed", rawInput: { Action: "kill_all" },
+        content: [{ type: "content", content: { text: "Permission denied" } }],
+      });
+      return { stopReason: "end_turn" };
+    }));
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
+    try {
+      await new KernelHarness(transport, stream, onStream).send("go");
+      const events = stream.filter((m) => m.task_id === "toolu_agy_not_killed");
+      expect(events.some((m) => m.subtype === "task_started")).toBe(true);
+      expect(events.some((m) => m.status === "stopped")).toBe(false);
+    } finally {
+      await transport.end();
+    }
   });
 
   test("mcp_message control_request fallback and /compact with unknown prior usage", async () => {
@@ -3080,7 +3134,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       home: join(root, "home"),
       root,
       version: async () => null,
-      latestVersion: async () => null,
+      latestVersion: async () => "1.0.0",
       install: async () => ({ version: "1.0.0" }) as never,
       start: async () => {
         throw new AgyUnavailable("not signed in", { signIn: true });
@@ -3092,7 +3146,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       },
       cachedModels: null,
       signedInAccount: null,
-      quota: async () => ({ groups: [], fetchedAt: new Date(0) }),
+      quota: async () => ({ groups: [], fetchedAt: new Date(0), description: null }),
       cachedQuota: null,
       signIn: async () => {},
       signOut: async () => {},
@@ -3117,7 +3171,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const actRes = await kernelDef.runAction!(
       cu.host,
       "refreshModels",
-      undefined,
+      {},
       new AbortController().signal,
     );
     expect(actRes.ok).toBe(false);

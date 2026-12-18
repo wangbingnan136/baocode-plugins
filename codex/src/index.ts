@@ -328,6 +328,7 @@ async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCheckResu
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     proc = Bun.spawn([executable, "--version"], {
+      detached: process.platform !== "win32",
       env: cleanSpawnEnv(ctx.env),
       stdin: "ignore",
       stdout: "pipe",
@@ -343,23 +344,27 @@ async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCheckResu
     };
   }
 
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // Ignore already-exited process.
-    }
-  }, VERSION_TIMEOUT_MS);
-
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    // The deadline covers both output pipes, even when the launcher exits first.
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), VERSION_TIMEOUT_MS);
+    });
+    const result = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeout,
     ]);
-    if (timedOut) {
+    if (!result) {
+      try {
+        if (process.platform === "win32") proc.kill("SIGKILL");
+        else process.kill(-proc.pid, "SIGKILL");
+      } catch {
+        // The isolated probe may already have exited.
+      }
       return {
         status: "failed",
         message: `${BINARY} --version timed out`,
@@ -367,6 +372,7 @@ async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCheckResu
         loginHint: LOGIN_HINT,
       };
     }
+    const [stdout, stderr, code] = result;
     const output = (stdout || stderr).trim();
     if (code !== 0) {
       return {

@@ -363,29 +363,37 @@ async function readVersion(
   executable: string,
   env: Record<string, string | undefined>,
 ): Promise<{ ok: boolean; version?: string; error?: string }> {
-  let proc: ReturnType<typeof Bun.spawn> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    proc = Bun.spawn([executable, "--version"], {
+    const proc = Bun.spawn([executable, "--version"], {
+      detached: process.platform !== "win32",
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
       env,
     });
-    const timeout = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), VERSION_TIMEOUT_MS);
+    // The deadline covers both output pipes, even when the launcher exits first.
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), VERSION_TIMEOUT_MS);
     });
-    const exit = await Promise.race([proc.exited, timeout]);
-    if (exit === "timeout") {
+    const result = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeout,
+    ]);
+    if (!result) {
       try {
-        proc.kill();
+        if (process.platform === "win32") proc.kill("SIGKILL");
+        else process.kill(-proc.pid, "SIGKILL");
       } catch {
-        // ignore
+        // The isolated probe may already have exited.
       }
       return { ok: false, error: `Timed out running ${BINARY} --version` };
     }
-    const stdout = await new Response(proc.stdout as ReadableStream).text();
-    const stderr = await new Response(proc.stderr as ReadableStream).text();
+    const [stdout, stderr, exit] = result;
     if (exit !== 0) {
       return {
         ok: false,
@@ -453,6 +461,7 @@ export default defineKernel({
     let proc: ReturnType<typeof Bun.spawn> | null = null;
     let ready = false;
     let startPromise: Promise<void> | null = null;
+    let stopPromise: Promise<void> | null = null;
     let disposed = false;
     let reqSeq = 0;
     let stderrBuf = "";
@@ -1024,10 +1033,8 @@ export default defineKernel({
         throw new Error(`${BINARY} not found. Install with: ${INSTALL_COMMAND}`);
       }
 
-      const prevResources = activeResources;
-      activeResources = null;
-      await cleanupResources(prevResources);
-
+      // Publish the child before the first await so a concurrent restart
+      // can always find it. Its own exit/stop handlers own its resources.
       const args: string[] = ["--mode", "rpc"];
       const provider = asString(ctx.host.config.provider)?.trim();
       const model =
@@ -1089,6 +1096,7 @@ export default defineKernel({
         stderrBuf = "";
 
         child = Bun.spawn([executable, ...args], {
+          detached: process.platform !== "win32",
           cwd: ctx.cwd,
           env: { ...ctx.host.env, ...mcpEnv },
           stdin: "pipe",
@@ -1134,7 +1142,7 @@ export default defineKernel({
               if (line.length > 0) {
                 try {
                   const parsed = asRecord(JSON.parse(line));
-                  if (parsed) handleRecord(parsed);
+                  if (parsed && proc === child) handleRecord(parsed);
                 } catch {
                   ctx.host.log("debug", "Ignoring non-JSON line from pi", {
                     line,
@@ -1149,7 +1157,7 @@ export default defineKernel({
           if (buffer.length > 0) {
             try {
               const parsed = asRecord(JSON.parse(buffer));
-              if (parsed) handleRecord(parsed);
+              if (parsed && proc === child) handleRecord(parsed);
             } catch {
               // ignore trailing noise
             }
@@ -1166,6 +1174,7 @@ export default defineKernel({
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
+            if (proc !== child) continue;
             stderrBuf += decoder.decode(value, { stream: true });
             if (stderrBuf.length > MAX_STDERR_CHARS) {
               stderrBuf = stderrBuf.slice(-MAX_STDERR_CHARS);
@@ -1177,15 +1186,12 @@ export default defineKernel({
       })();
 
       void child.exited.then((code) => {
-        if (proc === child) {
-          proc = null;
-          ready = false;
-          startPromise = null;
-        }
-        if (activeResources === resources) {
-          activeResources = null;
-        }
         void cleanupResources(resources);
+        if (proc !== child) return;
+        proc = null;
+        ready = false;
+        startPromise = null;
+        activeResources = null;
         const detail = stderrBuf.trim();
         const reason = detail
           ? `Pi RPC process exited with code ${code}: ${detail}`
@@ -1230,29 +1236,41 @@ export default defineKernel({
         }
       }
 
+      if (proc !== child) return;
       await refreshState(emit);
-      if (proc === child) ready = true;
+      if (proc !== child) return;
+      ready = true;
       emit.health({ status: "ready" });
     };
 
     const ensureStarted = (emit: SessionEmitter): Promise<void> => {
+      if (disposed) return Promise.reject(new Error("Pi session disposed"));
+      if (stopPromise) return stopPromise.then(() => ensureStarted(emit));
       if (proc && ready) return Promise.resolve();
       if (!startPromise) {
-        startPromise = startProcess(emit).catch((err) => {
-          startPromise = null;
+        const starting = startProcess(emit).catch((err) => {
+          if (startPromise === starting) startPromise = null;
           throw err;
         });
+        startPromise = starting;
       }
       return startPromise;
     };
 
-    const shutdownProcess = async () => {
+    const stopChild = async () => {
       const child = proc;
       const resources = activeResources;
+      const starting = startPromise;
       proc = null;
       activeResources = null;
       ready = false;
       startPromise = null;
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("Pi RPC process stopped"));
+      }
+      pending.clear();
+      finishActiveTurn(true);
       try {
         if (!child) return;
         try {
@@ -1271,7 +1289,15 @@ export default defineKernel({
           }),
         ]);
         if (timer) clearTimeout(timer);
-        if (raced === "timeout") {
+        // The RPC launcher can exit before its descendants. A surviving
+        // process group still belongs to this session after stdin is closed.
+        if (process.platform !== "win32") {
+          try { process.kill(-child.pid, "SIGTERM"); } catch { return; }
+          const force = setTimeout(() => {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already stopped. */ }
+          }, 1000);
+          force.unref?.();
+        } else if (raced === "timeout") {
           try {
             child.kill("SIGTERM");
           } catch {
@@ -1294,8 +1320,14 @@ export default defineKernel({
           }
         }
       } finally {
+        await starting?.catch(() => {});
         await cleanupResources(resources);
       }
+    };
+
+    const shutdownProcess = () => {
+      stopPromise ??= stopChild().finally(() => { stopPromise = null; });
+      return stopPromise;
     };
 
     return {

@@ -10,6 +10,7 @@ import {
   type KernelHostContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
+import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin from "../src/index.ts";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,32 +20,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-codex-test-"));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
-  return {
-    protocolVersion: 1,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
-    dataDir: "/tmp/baocode-data",
-    pluginDataDir: "/tmp/baocode-plugin-data",
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
-    env: { ...process.env },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    ...overrides,
-  };
 }
 
 function writeFakeCodex(
@@ -357,13 +332,12 @@ describe("@baocode/kernel-codex", () => {
     const repoA = join(dir, "repo-a");
     mkdirSync(repoA);
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: repoA,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     const sendPromise = session.send(
@@ -479,14 +453,13 @@ describe("@baocode/kernel-codex", () => {
     const patches: KernelStatePatch[] = [];
     const emit = createSessionEmitter(() => {}, (patch) => patches.push(patch));
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-2",
       cwd: "/repo/a",
       resume: { id: "thr-a", title: "Fix bug", updatedAt: 0, cwd: "/repo/a" },
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
     await session.prepare!(emit);
     await session.dispose!();
@@ -530,18 +503,15 @@ describe("@baocode/kernel-codex", () => {
       });
       const emit = createSessionEmitter(() => {}, () => {});
       const session = await plugin.createSession({
+        ...sessionDefaults(),
         instanceId: `inst-${opts.name}`,
         cwd: dir,
         settings: {},
         resume: opts.resume,
         brief: opts.brief,
-        mcpServers: [],
-        sdkServers: [],
         host: makeHost({ config: { binaryPath: fake } }),
         emit,
-        async beforeEdit() {},
-        async afterEdit() {},
-      } as never);
+      });
       for (let i = 0; i < opts.turns.length; i++) {
         await session.send({ id: `t-${i + 1}`, text: opts.turns[i] }, emit);
       }
@@ -665,6 +635,7 @@ describe("@baocode/kernel-codex", () => {
 
       const emit = createSessionEmitter(() => {}, () => {});
       const session = await plugin.createSession({
+        ...sessionDefaults(),
         instanceId: "inst-mcp",
         cwd: dir,
         settings: {},
@@ -688,9 +659,7 @@ describe("@baocode/kernel-codex", () => {
         sdkServers: ["baocode"],
         host,
         emit,
-        async beforeEdit() {},
-        async afterEdit() {},
-      } as never);
+      });
 
       await session.prepare!(emit);
       const firstEntry = JSON.parse(readFileSync(logFile, "utf8").trim().split("\n")[0]);
@@ -871,17 +840,14 @@ while (true) {
     const events: KernelEvent[] = [];
     const emit = createSessionEmitter((e) => events.push(e), () => {});
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-usage",
       cwd: dir,
       resume: { id: "thr-resumed", title: "Resumed", updatedAt: 0, cwd: dir },
       settings: { model: "gpt-5.5-codex" },
-      mcpServers: [],
-      sdkServers: [],
       host: makeHost({ config: { binaryPath: fake } }),
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
-    } as never);
+    });
 
     await session.send({ id: "u-1", text: "one" }, emit);
     await session.send({ id: "u-2", text: "two" }, emit);
@@ -933,6 +899,7 @@ while (true) {
 
     const emit = createSessionEmitter(() => {}, () => {});
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-slow-init",
       cwd: dir,
       settings: {},
@@ -945,9 +912,7 @@ while (true) {
         },
       } as Partial<KernelHostContext>),
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
-    } as never);
+    });
 
     const started = Date.now();
     const preparePromise = session.prepare!(emit);

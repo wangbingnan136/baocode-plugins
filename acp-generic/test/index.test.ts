@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 import {
   createSessionEmitter,
   type KernelEvent,
-  type KernelHostContext,
 } from "@baocode/kernel-sdk";
+import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin, { parseEnvJson } from "../src/index.ts";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,32 +18,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-acp-generic-test-"));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
-  return {
-    protocolVersion: 1,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
-    dataDir: "/tmp/baocode-data",
-    pluginDataDir: "/tmp/baocode-plugin-data",
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
-    env: { ...process.env },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    ...overrides,
-  };
 }
 
 function writeFakeAcp(dir: string, logFile: string): string {
@@ -181,13 +155,12 @@ describe("@baocode/kernel-acp-generic", () => {
     );
 
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "gen-inst",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     await session.send({ id: "t-1", text: "ping" }, emit);

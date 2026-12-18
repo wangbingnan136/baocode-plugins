@@ -6,14 +6,14 @@ import {
 
 export interface PiMcpServerSpec {
   name: string;
-  url: string;
+  urlEnvVar: string;
   bearerEnvVar?: string;
   headerEnvVars?: Record<string, string>;
 }
 
 export interface PiMcpBridgeConfig {
   servers: PiMcpServerSpec[];
-  /** Environment variables holding bearer tokens and extra HTTP header values. */
+  /** Environment variables holding URLs, bearer tokens and extra HTTP header values. */
   env: Record<string, string>;
   /** Self-contained ESM Pi extension source registering discovered MCP tools. */
   extensionSource: string;
@@ -106,7 +106,7 @@ function normalizeParameters(schema) {
   return { type: "object", properties: {}, additionalProperties: true };
 }
 
-function buildHeaders(spec, sessionId, includeContentType) {
+function buildHeaders({ spec, sessionId, protocolVersion }, includeContentType) {
   const headers = {
     Accept: "application/json, text/event-stream",
   };
@@ -127,6 +127,7 @@ function buildHeaders(spec, sessionId, includeContentType) {
       headers.Authorization = "Bearer " + token;
     }
   }
+  if (protocolVersion) headers["MCP-Protocol-Version"] = protocolVersion;
   if (sessionId) {
     headers["Mcp-Session-Id"] = sessionId;
   }
@@ -134,37 +135,45 @@ function buildHeaders(spec, sessionId, includeContentType) {
 }
 
 function pickJsonRpcMessage(payload, expectedId) {
-  if (Array.isArray(payload)) {
-    const match = payload.find((item) => item && typeof item === "object" && item.id === expectedId);
-    if (match) return match;
-    return payload.find((item) => item && typeof item === "object") ?? null;
-  }
-  return payload && typeof payload === "object" ? payload : null;
+  const messages = Array.isArray(payload) ? payload : [payload];
+  return messages.find((msg) => msg && msg.id === expectedId &&
+    ("result" in msg || "error" in msg)) ?? null;
 }
 
-function parseSseJson(text, expectedId) {
-  const blocks = text.split(/\\r?\\n\\r?\\n/);
-  let fallback = null;
-  for (const block of blocks) {
-    const dataLines = [];
-    for (const line of block.split(/\\r?\\n/)) {
-      if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
+// A POST stream may stay open after its reply. Ignore notifications and
+// unrelated responses, and release the reader as soon as our id arrives.
+async function readSseReply(body, expectedId, ctrl) {
+  if (!body) return null;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let data = [];
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return null;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf("\\n")) !== -1) {
+        const line = buffer.slice(0, end).replace(/\\r$/, "");
+        buffer = buffer.slice(end + 1);
+        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        if (line || !data.length) continue;
+        const raw = data.join("\\n");
+        data = [];
+        try {
+          const msg = pickJsonRpcMessage(JSON.parse(raw), expectedId);
+          if (msg) return msg;
+        } catch {
+          // Comments and non-JSON events have no RPC reply.
+        }
       }
     }
-    if (dataLines.length === 0) continue;
-    const raw = dataLines.join("\\n").trim();
-    if (!raw || raw === "[DONE]") continue;
-    try {
-      const parsed = pickJsonRpcMessage(JSON.parse(raw), expectedId);
-      if (!parsed) continue;
-      if (parsed.id === expectedId) return parsed;
-      fallback = parsed;
-    } catch {
-      // Ignore non-JSON SSE events.
-    }
+  } finally {
+    ctrl.abort();
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  return fallback;
 }
 
 function convertContent(content, structuredContent) {
@@ -235,6 +244,7 @@ function createAbortController(timeoutMs, parentSignal) {
   }
   return {
     signal: controller.signal,
+    abort: () => controller.abort(),
     wasTimedOut: () => timedOut,
     cleanup() {
       clearTimeout(timer);
@@ -252,9 +262,9 @@ async function rpcRequest(state, method, params, opts = {}) {
     : { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) };
   const ctrl = createAbortController(timeoutMs, opts.signal);
   try {
-    const res = await fetch(state.spec.url, {
+    const res = await fetch(state.url, {
       method: "POST",
-      headers: buildHeaders(state.spec, state.sessionId, true),
+      headers: buildHeaders(state, true),
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
@@ -273,7 +283,7 @@ async function rpcRequest(state, method, params, opts = {}) {
     if (res.status === 202 || res.status === 204) return null;
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
     const msg = contentType.includes("text/event-stream")
-      ? parseSseJson(await res.text(), id)
+      ? await readSseReply(res.body, id, ctrl)
       : pickJsonRpcMessage(await res.json(), id);
     if (!msg) throw new Error("Empty MCP JSON-RPC response for " + method);
     if (msg.error) {
@@ -294,18 +304,48 @@ async function rpcRequest(state, method, params, opts = {}) {
   }
 }
 
+async function closeServer(state) {
+  if (!state.sessionId) return;
+  const ctrl = createAbortController(SHUTDOWN_TIMEOUT_MS);
+  try {
+    const res = await fetch(state.url, {
+      method: "DELETE",
+      headers: buildHeaders(state, false),
+      signal: ctrl.signal,
+    });
+    await res.body?.cancel();
+  } catch {
+    // The server may have already dropped the session.
+  } finally {
+    ctrl.cleanup();
+    state.sessionId = null;
+  }
+}
+
 async function discoverServer(spec) {
-  const state = { spec, nextId: 0, sessionId: null };
-  await rpcRequest(
+  const url = process.env[spec.urlEnvVar];
+  if (!url) throw new Error("Missing MCP endpoint");
+  const state = { spec, url, nextId: 0, sessionId: null, protocolVersion: null };
+  try {
+    return await initializeAndList(state);
+  } catch (error) {
+    await closeServer(state);
+    throw error;
+  }
+}
+
+async function initializeAndList(state) {
+  const init = await rpcRequest(
     state,
     "initialize",
     {
-      protocolVersion: "2024-11-05",
+      protocolVersion: "2025-06-18",
       capabilities: {},
-      clientInfo: { name: "baocode-pi-mcp", version: "0.1.0" },
+      clientInfo: { name: "baocode-pi-mcp", version: "0.1.1" },
     },
     { timeoutMs: DISCOVERY_TIMEOUT_MS },
   );
+  if (typeof init?.protocolVersion === "string") state.protocolVersion = init.protocolVersion;
   await rpcRequest(state, "notifications/initialized", {}, { notify: true, timeoutMs: 5_000 }).catch(
     () => {},
   );
@@ -382,24 +422,7 @@ export default async function baocodeMcpBridge(pi) {
 
   if (typeof pi.on === "function" && activeStates.length > 0) {
     pi.on("session_shutdown", async () => {
-      await Promise.allSettled(
-        activeStates
-          .filter((state) => Boolean(state.sessionId))
-          .map(async (state) => {
-            const ctrl = createAbortController(SHUTDOWN_TIMEOUT_MS);
-            try {
-              await fetch(state.spec.url, {
-                method: "DELETE",
-                headers: buildHeaders(state.spec, state.sessionId, false),
-                signal: ctrl.signal,
-              });
-            } catch {
-              // Ignore best-effort shutdown errors.
-            } finally {
-              ctrl.cleanup();
-            }
-          }),
-      );
+      await Promise.allSettled(activeStates.map(closeServer));
     });
   }
 }
@@ -437,9 +460,12 @@ export function preparePiMcpBridge(
           headerEnvVars[headerName] = hdrEnvVar;
         }
       }
+      // Host endpoints can include the bearer token in the URL path.
+      const urlEnvVar = "BAOCODE_MCP_URL_" + specs.length;
+      env[urlEnvVar] = server.url;
       specs.push({
         name: server.name,
-        url: server.url,
+        urlEnvVar,
         ...(envVar ? { bearerEnvVar: envVar } : {}),
         ...(headerEnvVars ? { headerEnvVars } : {}),
       });

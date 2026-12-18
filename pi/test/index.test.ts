@@ -17,6 +17,7 @@ import {
   type KernelHostContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
+import { makeHost as createTestHost, sessionDefaults } from "../../test-support/kernel.ts";
 import kernel from "../src/index.ts";
 
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,28 +42,14 @@ function makeHost(
   dir: string,
   config: Record<string, unknown> = {},
 ): KernelHostContext {
-  return {
-    protocolVersion: 1,
+  return createTestHost({
     appVersion: "0.0.0-test",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config,
     secrets: {},
-    proxyEnv: {},
     env: { PATH: process.env.PATH, HOME: dir },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-  };
+  });
 }
 
 afterEach(() => {
@@ -202,13 +189,12 @@ process.stdin.on("end", () => process.exit(0));
     const emit = createSessionEmitter((e) => events.push(e), (s) => states.push(s));
     const host = makeHost(dir, { binaryPath: fake, noSession: true });
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     await session.prepare?.(emit);
@@ -269,6 +255,48 @@ process.stdin.on("end", () => process.exit(0));
     const setModelCmd = log.find((r) => r.type === "set_model");
     expect(setModelCmd).toMatchObject({ provider: "openai", modelId: "gpt-5" });
     expect(log.some((r) => r.type === "abort")).toBe(true);
+  });
+
+  test("restart during startup leaves one Pi process and no stale extension", async () => {
+    const dir = makeTempDir();
+    const log = join(dir, "starts.jsonl");
+    const fake = makeFakeCli(dir, `
+import { appendFileSync } from "node:fs";
+const ext = process.argv[process.argv.indexOf("--extension") + 1];
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ ext, pid: process.pid }) + "\\n");
+setTimeout(() => process.exit(3), 3000).unref();
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  const lines = buf.split("\\n");
+  buf = lines.pop();
+  for (const line of lines) {
+    const { id } = JSON.parse(line);
+    console.log(JSON.stringify({ id, type: "response", success: true, data: {} }));
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`);
+    const emit = createSessionEmitter(() => {}, () => {});
+    const session = await kernel.createSession({
+      ...sessionDefaults(), instanceId: "rapid", cwd: dir, settings: {}, emit,
+      host: makeHost(dir, { binaryPath: fake }),
+      mcpServers: [{ name: "test", type: "http", url: "http://127.0.0.1:1/mcp" }],
+    });
+    const starts = (): { ext: string; pid: number }[] =>
+      readFileSync(log, "utf8").trim().split("\n").map((s) => JSON.parse(s));
+    const live = () => starts().filter(({ pid }) => {
+      try { return process.kill(pid, 0); } catch { return false; }
+    });
+    try {
+      await Promise.all([session.prepare!(emit), session.restart!()]);
+      expect(live()).toHaveLength(1);
+      expect(starts().filter(({ ext }) => existsSync(ext))).toHaveLength(1);
+    } finally {
+      await session.dispose!();
+    }
+    expect(live()).toHaveLength(0);
+    expect(starts().some(({ ext }) => existsSync(ext))).toBe(false);
   });
 
   test("injects ctx.brief once via --append-system-prompt / --system-prompt (ownPrompt), skips resume, and falls back if switch_session fails", async () => {
@@ -346,18 +374,15 @@ process.stdin.on("end", () => process.exit(0));
 
       const emit = createSessionEmitter((e) => events.push(e), () => {});
       const session = await kernel.createSession({
+        ...sessionDefaults(),
         instanceId: `inst-${opts.name}`,
         cwd: dir,
         settings: {},
         resume: opts.resume,
         brief: opts.brief,
-        mcpServers: [],
-        sdkServers: [],
         host: makeHost(dir, { binaryPath: fake }),
         emit,
-        async beforeEdit() {},
-        async afterEdit() {},
-      } as never);
+      });
       await session.prepare?.(emit);
       const eventsAfterPrepare = [...events];
       for (let i = 0; i < opts.turns.length; i++) {
@@ -449,7 +474,11 @@ process.stdin.on("end", () => process.exit(0));
     const tenantSecret = "pi_tenant_secret_value";
     const receivedSdk: Array<{ server: string; message: Record<string, unknown>; instanceId?: string }> = [];
     let deleteCalled = false;
+    let streamCancelled = false;
+    const failedSessions: string[] = [];
+    const versions: Array<string | null> = [];
 
+    let session: Awaited<ReturnType<typeof kernel.createSession>> | undefined;
     const dbServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -460,6 +489,21 @@ process.stdin.on("end", () => process.exit(0));
         if (req.headers.get("x-tenant") !== tenantSecret) {
           return new Response("missing tenant", { status: 403 });
         }
+        if (new URL(req.url).pathname === "/broken") {
+          if (req.method === "DELETE") {
+            failedSessions.push(req.headers.get("mcp-session-id") ?? "");
+            return new Response(null, { status: 204 });
+          }
+          const rpc = await req.json() as { method: string; id?: number };
+          if (rpc.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" },
+            }, { headers: { "Mcp-Session-Id": "failed-discovery" } });
+          }
+          if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+          return new Response("No tools available", { status: 503 });
+        }
+        versions.push(req.headers.get("mcp-protocol-version"));
         if (req.method === "DELETE") {
           deleteCalled = true;
           return new Response(null, { status: 200 });
@@ -470,7 +514,7 @@ process.stdin.on("end", () => process.exit(0));
             {
               jsonrpc: "2.0",
               id: body.id,
-              result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "db", version: "1.0" } },
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "db", version: "1.0" } },
             },
             { headers: { "Mcp-Session-Id": "sess-db-1" } },
           );
@@ -516,7 +560,18 @@ process.stdin.on("end", () => process.exit(0));
               content: [{ type: "text", text: `rows for: ${args.sql} (sid=${req.headers.get("mcp-session-id")})` }],
             },
           });
-          return new Response(`event: message\ndata: ${payload}\n\n`, {
+          req.signal.addEventListener("abort", () => { streamCancelled = true; });
+          // Send a notification and an unrelated response before the split reply.
+          // Keep the connection open until the client has read its own result.
+          return new Response(new ReadableStream({
+            start(controller) {
+              const encode = (value: string) => new TextEncoder().encode(value);
+              controller.enqueue(encode('data: {"method":"notifications/progress"}\n\ndata: {"id":999,"result":{}}\n\n'));
+              controller.enqueue(encode("event: message\r\ndata: " + payload.slice(0, 10)));
+              controller.enqueue(encode(payload.slice(10) + "\r\n\r\n"));
+            },
+            cancel() { streamCancelled = true; },
+          }), {
             headers: { "Content-Type": "text/event-stream" },
           });
         }
@@ -566,14 +621,14 @@ for (const fn of handlers.session_shutdown ?? []) {
   await fn();
 }
 
-const urlMatch = extSource.match(/http:\\/\\/127\\.0\\.0\\.1:\\d+\\/mcp\\/[^"]+\\/baocode/);
+const sdkUrl = Object.values(mcpEnv).find((v) => v.endsWith("/baocode"));
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
   argv,
   extPath,
   extMode,
   extSource,
-  mcpEnv,
-  sdkUrl: urlMatch ? urlMatch[0] : null,
+  endpoint: sdkUrl ? new URL(sdkUrl).origin : null,
+  leaked: Object.values(mcpEnv).some((v) => v && (extSource.includes(v) || argv.join(" ").includes(v))),
   toolNames: registered.map((t) => t.name),
   querySnippet: queryTool?.promptSnippet,
   queryResult,
@@ -639,7 +694,8 @@ process.stdin.on("end", () => process.exit(0));
         },
       };
 
-      const session = await kernel.createSession({
+      session = await kernel.createSession({
+        ...sessionDefaults(),
         instanceId: "inst-pi-mcp",
         cwd: dir,
         settings: {},
@@ -651,6 +707,12 @@ process.stdin.on("end", () => process.exit(0));
             headers: { Authorization: `Bearer ${dbToken}`, "X-Tenant": tenantSecret },
           },
           {
+            name: "failed-discovery",
+            type: "http",
+            url: `http://127.0.0.1:${dbServer.port}/broken`,
+            headers: { Authorization: `Bearer ${dbToken}`, "X-Tenant": tenantSecret },
+          },
+          {
             name: "unreachable",
             type: "http",
             url: "http://127.0.0.1:1/mcp",
@@ -659,9 +721,7 @@ process.stdin.on("end", () => process.exit(0));
         sdkServers: ["baocode"],
         host,
         emit,
-        async beforeEdit() {},
-        async afterEdit() {},
-      } as never);
+      });
 
       await session.send({ id: "t1", text: "use mcp" }, emit);
 
@@ -675,9 +735,7 @@ process.stdin.on("end", () => process.exit(0));
       const argvStr = record.argv.join(" ");
       expect(argvStr).not.toContain(dbToken);
       expect(argvStr).not.toContain(tenantSecret);
-      for (const secretVal of Object.values(record.mcpEnv as Record<string, string>)) {
-        expect(argvStr).not.toContain(secretVal);
-      }
+      expect(record.leaked).toBe(false);
       expect(record.extSource).not.toContain(dbToken);
       expect(record.extSource).not.toContain(tenantSecret);
 
@@ -698,6 +756,9 @@ process.stdin.on("end", () => process.exit(0));
         details: { server: "baocode", tool: "echo" },
       });
       expect(deleteCalled).toBe(true);
+      expect(failedSessions).toEqual(["failed-discovery"]);
+      expect(versions).toEqual([null, ...Array(5).fill("2025-03-26")]);
+      expect(streamCancelled).toBe(true);
       expect(receivedSdk.some((c) => c.server === "baocode" && c.instanceId === "inst-pi-mcp" && c.message.method === "tools/call")).toBe(true);
 
       // MCP tool events are classified as kind "mcp" instead of "read".
@@ -706,12 +767,14 @@ process.stdin.on("end", () => process.exit(0));
 
       // Dispose removes the temp extension directory and closes the SDK loopback endpoint.
       await session.dispose?.();
+      session = undefined;
       expect(existsSync(record.extPath)).toBe(false);
       expect(existsSync(dirname(record.extPath))).toBe(false);
-      expect(record.sdkUrl).toBeTruthy();
-      await expect(fetch(record.sdkUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+      expect(record.endpoint).toBeTruthy();
+      await expect(fetch(record.endpoint, { method: "POST", body: "{}" })).rejects.toThrow();
     } finally {
       dbServer.stop(true);
+      await session?.dispose?.();
     }
   });
 
@@ -762,16 +825,13 @@ process.stdin.on("end", () => process.exit(0));
     const events: KernelEvent[] = [];
     const emit = createSessionEmitter((e) => events.push(e), () => {});
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-pi-u",
       cwd: dir,
       settings: {},
-      mcpServers: [],
-      sdkServers: [],
       host: makeHost(dir, { binaryPath: fake, noSession: true }),
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
-    } as never);
+    });
 
     await session.send({ id: "u1", text: "multi" }, emit);
     await session.send({ id: "u2", text: "no-end" }, emit);

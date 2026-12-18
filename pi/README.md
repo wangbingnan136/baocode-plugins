@@ -25,6 +25,7 @@ Pi does **not** ship a built-in ACP server. This plugin launches a long-lived `p
 - **Launch:** `pi --mode rpc [--provider <p>] [--model <m>] [--session-dir <dir>] [--no-session]`
 - **Commands:** `get_state`, `get_available_models`, `get_available_thinking_levels`, `get_commands`, `prompt` (with optional base64 `images`), `clear_queue`, `abort`, `set_model`, `set_thinking_level`, `set_session_name`, `switch_session`, `get_session_stats`
 - **Events:** `message_start` / `message_update` (`text_delta`, `thinking_delta`, `text_end`, `thinking_end`) / `message_end`, `tool_execution_start` / `tool_execution_update` / `tool_execution_end`, `compaction_start` / `compaction_end`, `auto_retry_start`, `session_info_changed`, `thinking_level_changed`, `extension_ui_request`, and `agent_settled` (with `agent_end` fallback for legacy 0.x builds when `data.disposition` is absent)
+- **MCP:** A temporary extension discovers tools over Streamable HTTP and accepts JSON or SSE replies. Endpoint URLs, bearer tokens and custom header values are passed through the child environment. The extension is removed when its process exits.
 - **Shutdown:** closes `stdin` for orderly shutdown before escalating to `SIGTERM` / `SIGKILL`
 - **Version check:** `pi --version`
 

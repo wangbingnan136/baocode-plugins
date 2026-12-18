@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { KernelHostContext } from "@baocode/kernel-sdk";
+import { makeHost } from "../../test-support/kernel.ts";
 import plugin from "../src/index.ts";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,32 +14,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-kiro-test-"));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
-  return {
-    protocolVersion: 1,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
-    dataDir: "/tmp/baocode-data",
-    pluginDataDir: "/tmp/baocode-plugin-data",
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
-    env: { ...process.env },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    ...overrides,
-  };
 }
 
 function writeFakeCli(dir: string): string {

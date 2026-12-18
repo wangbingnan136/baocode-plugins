@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
+import { makeHost as createTestHost } from "../../test-support/kernel.ts";
 import kernel from "../src/index.ts";
 
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,28 +30,14 @@ function makeHost(
   config: Record<string, unknown> = {},
   pathDir?: string,
 ): KernelHostContext {
-  return {
-    protocolVersion: 1,
+  return createTestHost({
     appVersion: "0.0.0-test",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config,
     secrets: {},
-    proxyEnv: {},
     env: { PATH: pathDir ?? process.env.PATH, HOME: dir },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-  };
+  });
 }
 
 afterEach(() => {

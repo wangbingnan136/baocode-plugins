@@ -22,6 +22,7 @@ import {
   type KernelStatePatch,
   type McpHttpServerConfig,
 } from "@baocode/kernel-sdk";
+import { makeHost as createTestHost, sessionDefaults } from "../../test-support/kernel.ts";
 import kernel from "../src/index.ts";
 
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,29 +52,15 @@ function makeHost(
     mcpCall?: KernelHostContext["mcpCall"];
   } = {},
 ): KernelHostContext {
-  return {
-    protocolVersion: 1,
+  return createTestHost({
     appVersion: "0.0.0-test",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config,
     secrets,
-    proxyEnv: {},
     env: overrides.env ?? { PATH: process.env.PATH, HOME: dir },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
     ...(overrides.mcpCall ? { mcpCall: overrides.mcpCall } : {}),
-  } as KernelHostContext;
+  });
 }
 
 function makeSessionCtx(
@@ -83,17 +70,14 @@ function makeSessionCtx(
   extra: Partial<KernelSessionContext> = {},
 ): KernelSessionContext {
   return {
+    ...sessionDefaults(),
     instanceId: "inst-1",
     cwd: dir,
     settings: {},
-    mcpServers: [],
-    sdkServers: [],
     host,
     emit,
-    async beforeEdit() {},
-    async afterEdit() {},
     ...extra,
-  } as KernelSessionContext;
+  };
 }
 
 afterEach(() => {
@@ -181,13 +165,12 @@ out({ type: "result", subtype: "success", session_id: "T-abc-123", usage: { inpu
       { apiKey: "amp-secret" },
     );
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     await session.prepare?.(emit);
@@ -256,13 +239,12 @@ await new Promise((r) => setTimeout(r, 15000));
     const emit = createSessionEmitter((e) => events.push(e), () => {});
     const host = makeHost(dir, { binaryPath: fake });
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     const turnPromise = session.send({ id: "t-cancel", text: "wait" }, emit);

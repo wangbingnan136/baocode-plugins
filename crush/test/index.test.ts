@@ -23,6 +23,7 @@ import {
   type KernelStatePatch,
   type McpHttpServerConfig,
 } from "@baocode/kernel-sdk";
+import { makeHost as createTestHost, sessionDefaults } from "../../test-support/kernel.ts";
 import kernel from "../src/index.ts";
 
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,29 +52,15 @@ function makeHost(
     mcpCall?: KernelHostContext["mcpCall"];
   } = {},
 ): KernelHostContext {
-  return {
-    protocolVersion: 1,
+  return createTestHost({
     appVersion: "0.0.0-test",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config,
     secrets: {},
-    proxyEnv: {},
     env: overrides.env ?? { PATH: process.env.PATH, HOME: dir },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
     ...(overrides.mcpCall ? { mcpCall: overrides.mcpCall } : {}),
-  } as KernelHostContext;
+  });
 }
 
 function makeSessionCtx(
@@ -83,17 +70,14 @@ function makeSessionCtx(
   extra: Partial<KernelSessionContext> = {},
 ): KernelSessionContext {
   return {
+    ...sessionDefaults(),
     instanceId: "inst-1",
     cwd: dir,
     settings: {},
-    mcpServers: [],
-    sdkServers: [],
     host,
     emit,
-    async beforeEdit() {},
-    async afterEdit() {},
     ...extra,
-  } as KernelSessionContext;
+  };
 }
 
 afterEach(() => {
@@ -130,6 +114,36 @@ describe("@baocode/kernel-crush", () => {
     const ready = await kernel.checkHealth!(makeHost(dir, { binaryPath: fake }));
     expect(ready.status).toBe("ready");
     expect(ready.version).toBe("crush version 1.0.0");
+  });
+
+  test("concurrent first turns in one workspace retain their own session IDs", async () => {
+    const dir = makeTempDir();
+    const fake = makeFakeCli(dir, `
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "run") {
+  const prompt = args.at(-1);
+  writeFileSync("last", prompt);
+  if (prompt === "one") await new Promise(r => setTimeout(r, 150));
+} else if (args[1] === "last") {
+  console.log(JSON.stringify({ uuid: readFileSync("last", "utf8") }));
+}
+`);
+    const host = makeHost(dir, { binaryPath: fake });
+    const run = async (name: string) => {
+      const ids: string[] = [];
+      const emit = createSessionEmitter(() => {}, (patch) => {
+        if (patch.sessionId) ids.push(patch.sessionId);
+      });
+      const session = await kernel.createSession(makeSessionCtx(dir, host, emit, { instanceId: name }));
+      try {
+        await session.send({ id: name, text: name }, emit);
+        return ids;
+      } finally {
+        await session.dispose!();
+      }
+    };
+    expect(await Promise.all([run("one"), run("two")])).toEqual([["one"], ["two"]]);
   });
 
   test("streams `crush run --quiet`, tracks session via `session last --json`, and supports rename/catalog/error", async () => {
@@ -177,13 +191,12 @@ if (argv[0] === "run") {
     const emit = createSessionEmitter((e) => events.push(e), (s) => states.push(s));
     const host = makeHost(dir, { binaryPath: fake, model: "openai/gpt-5" });
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     await session.prepare?.(emit);
@@ -235,6 +248,40 @@ if (argv[0] === "run") {
     expect(calls[3].slice(0, 4)).toEqual(["session", "rename", "uuid-crush-1", "Renamed Crush"]);
   });
 
+  test("a cancelled queued turn never starts and an ambiguous --continue is refused", async () => {
+    const dir = makeTempDir();
+    const fake = makeFakeCli(dir, `
+import { appendFileSync } from "node:fs";
+if (process.argv[2] === "run") {
+  appendFileSync("ran", process.argv.at(-1) + "\\n");
+} else {
+  console.log("{}");
+}
+`);
+    const events: KernelEvent[] = [];
+    const emit = createSessionEmitter((event) => events.push(event), () => {});
+    const host = makeHost(dir, { binaryPath: fake });
+    const open = (instanceId: string) => kernel.createSession(makeSessionCtx(dir, host, emit, { instanceId }));
+    const a = await open("a");
+    const b = await open("b");
+    try {
+      const first = a.send({ id: "t1", text: "first" }, emit);
+      const queued = b.send({ id: "cancelled", text: "cancelled" }, emit);
+      await b.cancel!();
+      await Promise.all([queued, first]);
+      expect(events.some((e) => e.type === "turnEnded" && e.turnId === "cancelled" && e.interrupted)).toBe(true);
+      await a.send({ id: "t2", text: "same" }, emit);
+      await b.send({ id: "t3", text: "other" }, emit);
+      await a.send({ id: "t4", text: "wrong" }, emit);
+      expect(readFileSync(join(dir, "ran"), "utf8")).toBe("first\nsame\nother\n");
+      expect(events.some((e) => e.type === "itemUpserted" && e.item.t === "notice" &&
+        e.item.text.includes("Cannot safely continue"))).toBe(true);
+    } finally {
+      await a.dispose!();
+      await b.dispose!();
+    }
+  });
+
   test("cancel kills running crush run subprocess", async () => {
     const dir = makeTempDir();
     const fake = makeFakeCli(
@@ -249,13 +296,12 @@ await new Promise((r) => setTimeout(r, 15000));
     const emit = createSessionEmitter((e) => events.push(e), () => {});
     const host = makeHost(dir, { binaryPath: fake });
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
 
     const p = session.send({ id: "t-stop", text: "hang" }, emit);

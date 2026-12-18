@@ -353,29 +353,37 @@ async function readVersion(
   executable: string,
   env: Record<string, string | undefined>,
 ): Promise<{ ok: boolean; version?: string; error?: string }> {
-  let proc: ReturnType<typeof Bun.spawn> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    proc = Bun.spawn([executable, "--version"], {
+    const proc = Bun.spawn([executable, "--version"], {
+      detached: process.platform !== "win32",
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
       env,
     });
-    const timeout = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), VERSION_TIMEOUT_MS);
+    // The deadline covers both output pipes, even when the launcher exits first.
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), VERSION_TIMEOUT_MS);
     });
-    const exit = await Promise.race([proc.exited, timeout]);
-    if (exit === "timeout") {
+    const result = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeout,
+    ]);
+    if (!result) {
       try {
-        proc.kill();
+        if (process.platform === "win32") proc.kill("SIGKILL");
+        else process.kill(-proc.pid, "SIGKILL");
       } catch {
-        // ignore
+        // The isolated probe may already have exited.
       }
       return { ok: false, error: `Timed out running ${BINARY} --version` };
     }
-    const stdout = await new Response(proc.stdout as ReadableStream).text();
-    const stderr = await new Response(proc.stderr as ReadableStream).text();
+    const [stdout, stderr, exit] = result;
     if (exit !== 0) {
       return {
         ok: false,
@@ -406,19 +414,25 @@ function formatPrompt(turn: KernelTurn, brief?: string): string {
 }
 
 function terminateProcess(proc: ReturnType<typeof Bun.spawn>): void {
+  const signal = (sig: "SIGTERM" | "SIGKILL") => {
+    if (process.platform === "win32") proc.kill(sig);
+    else process.kill(-proc.pid, sig);
+  };
   try {
-    proc.kill("SIGTERM");
+    signal("SIGTERM");
   } catch {
     return;
   }
+  // A launcher may exit before its children release stdout and stderr.
   const timer = setTimeout(() => {
     try {
-      proc.kill("SIGKILL");
+      signal("SIGKILL");
     } catch {
-      // ignore
+      // Already stopped.
     }
   }, KILL_GRACE_MS);
-  proc.exited.finally(() => clearTimeout(timer));
+  timer.unref?.();
+  if (process.platform === "win32") void proc.exited.then(() => clearTimeout(timer));
 }
 
 async function readStreamLines(
@@ -718,6 +732,7 @@ export default defineKernel({
         let proc: ReturnType<typeof Bun.spawn>;
         try {
           proc = Bun.spawn([executable, ...args], {
+            detached: process.platform !== "win32",
             cwd: ctx.cwd,
             env,
             stdin: "pipe",

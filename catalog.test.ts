@@ -1,9 +1,9 @@
 // catalog.json is what every installed app downloads: what it must hold for
 // each of them to read it right.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 
-type Entry = Record<string, any>;
+type Entry = Record<string, any> & { id: string; source?: string };
 const catalog: Entry[] = JSON.parse(
   readFileSync(new URL("./catalog.json", import.meta.url), "utf8"),
 );
@@ -15,7 +15,8 @@ test("each entry has an id of its own, a label, and a type the app knows", () =>
   const ids = catalog.map((entry) => entry.id);
   expect(new Set(ids).size).toBe(ids.length);
   for (const entry of catalog) {
-    expect(entry.id).toMatch(/^[a-z0-9][a-z0-9-]*$/);
+    expect(entry.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/);
+    expect(entry.id).not.toBe("claude-code");
     expect(entry.label, entry.id).toBeTruthy();
     expect(["kernel", "tool", "feature"], entry.id).toContain(typeOf(entry));
   }
@@ -24,9 +25,7 @@ test("each entry has an id of its own, a label, and a type the app knows", () =>
 test("a kernel is installed from its folder here; nothing else has a source", () => {
   for (const entry of catalog) {
     if (typeOf(entry) === "kernel") {
-      expect(entry.source, entry.id).toMatch(
-        new RegExp(`^github:[^/]+/baocode-plugins/${entry.id}$`),
-      );
+      expect(entry.source, entry.id).toBe(`github:wangbingnan136/baocode-plugins/${entry.id}`);
       expect(existsSync(at(`./${entry.id}/package.json`)), entry.id).toBe(true);
     } else {
       // DioCode 0.2.0 knows kernels alone, and lists every entry that has a
@@ -36,12 +35,39 @@ test("a kernel is installed from its folder here; nothing else has a source", ()
   }
 });
 
+test("the catalog and the installable kernel packages agree", () => {
+  const kernels = catalog.filter((entry) => typeOf(entry) === "kernel");
+  const folders = readdirSync(at("./"), { withFileTypes: true })
+    .filter((dir) => dir.isDirectory() && existsSync(at(`./${dir.name}/package.json`)))
+    .map((dir) => dir.name);
+  expect(kernels.map((entry) => entry.id).sort()).toEqual(folders.sort());
+  for (const entry of kernels) {
+    const root = at(`./${entry.id}/`);
+    const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+    const manifest: Record<string, unknown> & { type: string; entry: string } = pkg.baocode;
+    expect(pkg.name, entry.id).toBe(entry.name);
+    expect(pkg.version, entry.id).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(manifest.type, entry.id).toBe("kernel");
+    expect(manifest.entry, entry.id).toMatch(/^\.\/src\/(?:[\w-]+\/)*[\w.-]+\.[cm]?[jt]s$/);
+    expect(statSync(new URL(manifest.entry, root)).isFile(), entry.id).toBe(true);
+    for (const key of [
+      "id", "label", "description", "icon", "cli", "protocolMode", "capabilities",
+      "legacyKernelIds", "supportsRemote",
+    ]) {
+      expect(entry[key], `${entry.id}.${key}`).toEqual(manifest[key]);
+    }
+  }
+});
+
 test("an icon named is a file of the entry's folder", () => {
   for (const entry of catalog) {
     for (const file of Object.values(entry.icon ?? {})) {
       if (typeof file !== "string") continue;
       expect(file, entry.id).toMatch(/^\.\/[A-Za-z0-9._-]+$/);
-      expect(existsSync(at(`./${entry.id}/${file.slice(2)}`)), `${entry.id}/${file}`).toBe(true);
+      const icon = statSync(at(`./${entry.id}/${file.slice(2)}`));
+      expect(icon.isFile(), entry.id).toBe(true);
+      expect(icon.size, entry.id).toBeGreaterThan(0);
+      expect(icon.size, entry.id).toBeLessThanOrEqual(256 * 1024);
     }
   }
 });
@@ -54,7 +80,12 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
     expect(tool.release.base, id).toMatch(
       /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/releases(\/[^?#]*)?$/,
     );
+    const base = new URL(tool.release.base);
+    const segments = base.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    expect(segments[2], id).toBe("releases");
+    for (const segment of segments) expect(segment, id).toMatch(name);
     expect(tool.release.checksums ?? "checksums.txt", id).toMatch(name);
+    if (tool.instructions != null) expect(typeof tool.instructions, id).toBe("string");
     const assets = Object.entries(tool.release.assets);
     expect(assets.length, id).toBeGreaterThan(0);
     for (const [platform, file] of assets) {
@@ -64,7 +95,7 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
     for (const matchers of Object.values(tool.hooks ?? {}) as Entry[][]) {
       for (const matcher of matchers) {
         expect(matcher.hooks.length, id).toBeGreaterThan(0);
-        for (const hook of matcher.hooks) {
+        for (const hook of matcher.hooks as Array<{ type: string; command: string }>) {
           expect(hook.type, id).toBe("command");
           // The app runs no command of the catalog's own choosing.
           expect(hook.command === tool.binary || hook.command.startsWith(`${tool.binary} `), id).toBe(true);

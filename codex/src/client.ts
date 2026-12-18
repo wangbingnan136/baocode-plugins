@@ -64,6 +64,7 @@ export class CodexClient {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     const args = [opts.executable, "app-server", "--stdio", ...(opts.extraArgs ?? [])];
     this.proc = Bun.spawn(args, {
+      detached: process.platform !== "win32",
       ...(opts.cwd && existsSync(opts.cwd) ? { cwd: opts.cwd } : {}),
       env: cleanEnv(opts.env),
       stdin: "pipe",
@@ -135,11 +136,21 @@ export class CodexClient {
     } catch {
       // Ignore already-closed stdin.
     }
+    const signal = (sig: "SIGTERM" | "SIGKILL") => {
+      if (process.platform === "win32") this.proc.kill(sig);
+      else process.kill(-this.proc.pid, sig);
+    };
     try {
-      this.proc.kill();
+      signal("SIGTERM");
     } catch {
-      // Ignore already-exited process.
+      return;
     }
+    // A wrapper can exit while a child is still holding the RPC pipes.
+    const timer = setTimeout(() => {
+      try { signal("SIGKILL"); } catch { /* Already stopped. */ }
+    }, 1000);
+    timer.unref?.();
+    if (process.platform === "win32") void this.proc.exited.then(() => clearTimeout(timer));
   }
 
   private write(message: Record<string, unknown>): void {

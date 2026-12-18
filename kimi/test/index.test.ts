@@ -9,6 +9,7 @@ import {
   type KernelHostContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
+import { makeHost as createTestHost, sessionDefaults } from "../../test-support/kernel.ts";
 import kernel from "../src/index.ts";
 
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,28 +35,14 @@ function makeHost(
   config: Record<string, unknown> = {},
   secrets: Record<string, string> = {},
 ): KernelHostContext {
-  return {
-    protocolVersion: 1,
+  return createTestHost({
     appVersion: "0.0.0-test",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config,
     secrets,
-    proxyEnv: {},
     env: { PATH: process.env.PATH, HOME: dir },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-  };
+  });
 }
 
 afterEach(() => {
@@ -132,13 +119,12 @@ process.stdin.on("data", (chunk) => {
     const emit = createSessionEmitter((e) => events.push(e), (s) => states.push(s));
     const host = makeHost(dir, { binaryPath: fake }, { apiKey: "sk-kimi-secret" });
     const session = await kernel.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: dir,
       settings: {},
       host,
       emit,
-      async beforeEdit() {},
-      async afterEdit() {},
     });
     await session.send({ id: "t1", text: "hello" }, emit);
     await session.dispose?.();
