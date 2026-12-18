@@ -1,0 +1,8 @@
+{
+  "name": "baocode-plugins",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "bun test"
+  }
+}
