@@ -694,7 +694,7 @@ export class AgyRuntimeManager {
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
-  private activeRemoteSignInProc: ReturnType<typeof Bun.spawn> | null = null;
+  private remoteSignIn: AbortController | null = null;
 
   private cacheLoaded = false;
   private modelsCache: AgyModelsCache | null = null;
@@ -1826,20 +1826,23 @@ export class AgyRuntimeManager {
         cancelled: true,
       });
     }
+    // Own cancellation before resolving the executable. A replacement sign-in
+    // must also cancel an earlier attempt that has not spawned its CLI yet.
+    const login = this.isRemote ? new AbortController() : null;
+    const abort = () => login?.abort();
+    if (login) {
+      this.remoteSignIn?.abort();
+      this.remoteSignIn = login;
+      signal?.addEventListener("abort", abort, { once: true });
+    }
     this._signingIn = true;
     this._error = null;
     this.emitStatus();
-    const baseEnv = await this.runEnvironment();
-    const openUrl =
-      this.options.openUrl ?? ((url: string) => this.ctx.openUrl(url));
-
     try {
-      if (this.isRemote) {
+      const baseEnv = await this.runEnvironment();
+      const openUrl = this.options.openUrl ?? ((url: string) => this.ctx.openUrl(url));
+      if (login) {
         const executable = await this.resolveExecutable(baseEnv);
-        if (this.activeRemoteSignInProc) {
-          killProcessBestEffort(this.activeRemoteSignInProc);
-          this.activeRemoteSignInProc = null;
-        }
         await runHeadlessRemoteSignIn({
           executable,
           geminiDir: this.home,
@@ -1860,20 +1863,20 @@ export class AgyRuntimeManager {
             (typeof this.ctx.closeLoopback === "function"
               ? (id) => this.ctx.closeLoopback(id)
               : undefined),
-          signal,
+          signal: login.signal,
           timeoutMs: this.signInTimeoutMs,
           hostName: this.hostName,
-          onProcess: (proc) => {
-            this.activeRemoteSignInProc = proc;
-          },
         });
+        if (login.signal.aborted) {
+          throw new AgyUnavailable("Signing in to Antigravity was cancelled", { cancelled: true });
+        }
         clearSignedOut(this.root);
         const tokenMeta = readTargetTokenMeta(this.home);
         this.lastTokenHash = tokenMeta?.fingerprint ?? null;
         if (tokenMeta?.email) this.lastCredentialAccount = tokenMeta.email;
         this.dropSpare();
         this._signedIn = true;
-        await this.refreshModelsAfterSignIn(signal);
+        await this.refreshModelsAfterSignIn(login.signal);
         return;
       }
 
@@ -1953,13 +1956,20 @@ export class AgyRuntimeManager {
       }
       await this.refreshModelsAfterSignIn(signal);
     } catch (error) {
+      if (login?.signal.aborted) {
+        throw new AgyUnavailable("Signing in to Antigravity was cancelled", { cancelled: true });
+      }
       if (!(error instanceof AgyUnavailable && error.cancelled)) {
         this._error = error instanceof Error ? error.message : String(error);
       }
       throw error;
     } finally {
-      this._signingIn = false;
-      this.emitStatus();
+      signal?.removeEventListener("abort", abort);
+      if (this.remoteSignIn === login) {
+        this.remoteSignIn = null;
+        this._signingIn = false;
+        this.emitStatus();
+      }
     }
   }
 
@@ -2046,10 +2056,7 @@ export class AgyRuntimeManager {
       this.spareTimer = null;
     }
     this.spare = null;
-    if (this.activeRemoteSignInProc) {
-      killProcessBestEffort(this.activeRemoteSignInProc);
-      this.activeRemoteSignInProc = null;
-    }
+    this.remoteSignIn?.abort();
     const procs = [...this.live];
     this.live.clear();
     await Promise.allSettled(procs.map((t) => t.close()));

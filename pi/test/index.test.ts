@@ -257,6 +257,68 @@ process.stdin.on("end", () => process.exit(0));
     expect(log.some((r) => r.type === "abort")).toBe(true);
   });
 
+  test("cancelling a cold start suppresses the prompt and leaves the next turn usable", async () => {
+    const dir = makeTempDir();
+    const log = join(dir, "prompts");
+    const fake = makeFakeCli(dir, `
+import { appendFileSync } from "node:fs";
+for await (const line of console) {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") appendFileSync(${JSON.stringify(log)}, cmd.message + "\\n");
+  console.log(JSON.stringify({ type: "response", id: cmd.id, success: true, data: { disposition: "handled" } }));
+}
+`);
+    const events: KernelEvent[] = [];
+    const emit = createSessionEmitter((e) => events.push(e), () => {});
+    const session = await kernel.createSession({
+      ...sessionDefaults(), cwd: dir, instanceId: "cold", settings: {}, emit,
+      host: makeHost(dir, { binaryPath: fake }),
+    });
+    try {
+      const first = session.send({ id: "one", text: "cancel me" }, emit);
+      await session.cancel!();
+      await first;
+      await session.send({ id: "two", text: "keep me" }, emit);
+      expect(readFileSync(log, "utf8").trim()).toBe("keep me");
+      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
+        { turnId: "one", interrupted: true }, { turnId: "two" },
+      ]);
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("a missing settle event after abort cannot strand a Pi turn", async () => {
+    const dir = makeTempDir();
+    const marker = join(dir, "prompt");
+    const fake = makeFakeCli(dir, `
+import { writeFileSync } from "node:fs";
+for await (const line of console) {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") writeFileSync(${JSON.stringify(marker)}, "sent");
+  console.log(JSON.stringify({ type: "response", id: cmd.id, success: true, data: { disposition: "started" } }));
+}
+`);
+    const events: KernelEvent[] = [];
+    const emit = createSessionEmitter((e) => events.push(e), () => {});
+    const session = await kernel.createSession({
+      ...sessionDefaults(), cwd: dir, instanceId: "stuck", settings: {}, emit,
+      host: makeHost(dir, { binaryPath: fake }),
+    });
+    try {
+      const sending = session.send({ id: "stuck", text: "wait" }, emit);
+      for (let i = 0; i < 200 && !existsSync(marker); i++) await Bun.sleep(10);
+      expect(existsSync(marker)).toBe(true);
+      await session.cancel!();
+      await Promise.race([sending, Bun.sleep(1200)]);
+      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
+        { turnId: "stuck", interrupted: true },
+      ]);
+    } finally {
+      await session.dispose!();
+    }
+  }, 7000);
+
   test("restart during startup leaves one Pi process and no stale extension", async () => {
     const dir = makeTempDir();
     const log = join(dir, "starts.jsonl");
@@ -544,6 +606,9 @@ process.stdin.on("end", () => process.exit(0));
         }
         if (body.method === "tools/call") {
           const toolName = body.params?.name;
+          if (toolName === "run_query" && (body.params?.arguments as { sql?: string })?.sql === "no reply") {
+            return new Response(null, { status: 202 });
+          }
           if (toolName === "fail_tool") {
             return Response.json({
               jsonrpc: "2.0",
@@ -611,6 +676,8 @@ const failTool = registered.find((t) => t.name === "mcp__plugin_bdop_db__fail_to
 const sdkTool = registered.find((t) => t.name === "mcp__baocode__echo");
 
 const queryResult = queryTool ? await queryTool.execute("c1", { sql: "SELECT 1" }) : null;
+let missingReply = null;
+try { await queryTool.execute("empty", { sql: "no reply" }); } catch (e) { missingReply = e.message; }
 let failError = null;
 if (failTool) {
   try { await failTool.execute("c2", {}); } catch (e) { failError = e.message; }
@@ -632,6 +699,7 @@ appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
   toolNames: registered.map((t) => t.name),
   querySnippet: queryTool?.promptSnippet,
   queryResult,
+  missingReply,
   failError,
   sdkResult,
 }) + "\\n");
@@ -750,6 +818,7 @@ process.stdin.on("end", () => process.exit(0));
         content: [{ type: "text", text: "rows for: SELECT 1 (sid=sess-db-1)" }],
         details: { server: "plugin:bdop:db", tool: "run_query" },
       });
+      expect(record.missingReply).toContain("Empty MCP JSON-RPC response for tools/call");
       expect(record.failError).toBe("boom from mcp");
       expect(record.sdkResult).toEqual({
         content: [{ type: "text", text: "echo:hello sdk" }],
@@ -757,7 +826,7 @@ process.stdin.on("end", () => process.exit(0));
       });
       expect(deleteCalled).toBe(true);
       expect(failedSessions).toEqual(["failed-discovery"]);
-      expect(versions).toEqual([null, ...Array(5).fill("2025-03-26")]);
+      expect(versions).toEqual([null, ...Array(6).fill("2025-03-26")]);
       expect(streamCancelled).toBe(true);
       expect(receivedSdk.some((c) => c.server === "baocode" && c.instanceId === "inst-pi-mcp" && c.message.method === "tools/call")).toBe(true);
 

@@ -463,14 +463,18 @@ class CodexSession implements KernelSession {
   private mcpConfig: CodexMcpConfig | null = null;
   private connectPromise: Promise<CodexClient> | null = null;
   private threadId: string | null = null;
-  private resumed = false;
+  private threadPromise: Promise<string> | null = null;
+  private startingTurn: Promise<void> | null = null;
+  private acceptingTurnEvents = false;
+  private readonly retiredTurns = new Set<string>();
+  private resumeId: string | null;
   private disposed = false;
   private readonly briefInjectedThreads = new Set<string>();
   private readonly pendingBriefFallbackThreads = new Set<string>();
 
   private models: KernelOption[] = [...DEFAULT_MODELS];
   private selectedModel: string;
-  private readonly explicitModel: boolean;
+  private explicitModel: boolean;
   private selectedMode: "agent" | "ask";
   private selectedEffort: string;
   private effortByModel: Record<string, string> = {};
@@ -487,7 +491,6 @@ class CodexSession implements KernelSession {
   private turnLastAccum: CodexTokenBreakdown | null = null;
   private turnPrevTotalKey: string | null = null;
   private readonly sentTurns = new Set<string>();
-  private readonly cancelledTurns = new Set<string>();
 
   private readonly textLength = new Map<string, number>();
   private readonly reasoning = new Map<string, string>();
@@ -510,9 +513,7 @@ class CodexSession implements KernelSession {
       typeof ctx.settings.effort === "string" && ctx.settings.effort.length > 0
         ? ctx.settings.effort
         : "medium";
-    if (ctx.resume?.id) {
-      this.threadId = null;
-    }
+    this.resumeId = ctx.resume?.id ?? null;
     this.emitInitialState(ctx.emit);
   }
 
@@ -546,7 +547,7 @@ class CodexSession implements KernelSession {
     this.currentEmit = emit;
     try {
       await this.ensureConnected(emit);
-      if (this.ctx.resume?.id && !this.resumed) {
+      if (this.resumeId) {
         await this.ensureThread(emit);
       }
     } catch (err) {
@@ -557,6 +558,7 @@ class CodexSession implements KernelSession {
 
   async send(turn: KernelTurn, emit: SessionEmitter): Promise<void> {
     if (this.disposed || this.sentTurns.has(turn.id)) return;
+    if (this.activeTurnId) throw new Error("A Codex turn is already in progress");
     this.sentTurns.add(turn.id);
     this.currentEmit = emit;
     this.activeTurnId = turn.id;
@@ -570,9 +572,24 @@ class CodexSession implements KernelSession {
       this.turnResolver = resolve;
     });
 
+    // Let cancellation finish the host RPC even if the CLI is still starting.
+    // A following send must wait for the old turn/start reply to identify it.
+    const previous = this.startingTurn;
+    const starting = this.startTurn(turn, emit, previous).finally(() => {
+      if (this.startingTurn === starting) this.startingTurn = null;
+    });
+    this.startingTurn = starting;
+    await turnDone;
+  }
+
+  private async startTurn(turn: KernelTurn, emit: SessionEmitter, previous: Promise<void> | null) {
     try {
+      if (previous) await previous;
+      if (this.activeTurnId !== turn.id) return;
       const client = await this.ensureConnected(emit);
+      if (this.activeTurnId !== turn.id) return;
       const threadId = await this.ensureThread(emit);
+      if (this.activeTurnId !== turn.id || this.client !== client) return;
       this.turnBaselineTotal = this.lastTotalUsage ? { ...this.lastTotalUsage } : null;
       this.turnLatestTotal = null;
       this.turnLastAccum = null;
@@ -627,37 +644,31 @@ class CodexSession implements KernelSession {
       if (this.ctx.cwd) params.cwd = this.ctx.cwd;
       if (effort) params.effort = effort;
 
+      this.acceptingTurnEvents = true;
       const started = (await client.request<{ turn?: { id?: string } }>(
         "turn/start",
         params,
       )) ?? {};
       const returnedTurnId = started.turn?.id;
-      if (returnedTurnId && !this.serverTurnId) {
-        this.serverTurnId = returnedTurnId;
-      }
-
       if (this.activeTurnId !== turn.id) {
-        if (this.cancelledTurns.has(turn.id) && returnedTurnId) {
+        if (returnedTurnId && this.client === client && !this.retiredTurns.has(returnedTurnId)) {
+          this.retireTurn(returnedTurnId);
           this.sendInterrupt(returnedTurnId);
         }
         return;
       }
+      if (returnedTurnId && !this.serverTurnId) this.serverTurnId = returnedTurnId;
     } catch (err) {
+      if (this.activeTurnId !== turn.id) return;
       const message = err instanceof Error ? err.message : String(err);
       emit.notice(`${turn.id}:error`, "error", message);
-      if (this.activeTurnId === turn.id) {
-        this.endTurn(turn.id, true);
-      }
-      return;
+      this.endTurn(turn.id, true);
     }
-
-    await turnDone;
   }
 
   async cancel(): Promise<void> {
     const turnId = this.activeTurnId;
     if (!turnId) return;
-    this.cancelledTurns.add(turnId);
     this.sendInterrupt();
     this.endTurn(turnId, true);
   }
@@ -678,8 +689,10 @@ class CodexSession implements KernelSession {
 
   async select(kind: string, id: string, model?: string): Promise<void> {
     if (kind === "model") {
+      this.explicitModel = true;
       this.selectedModel = id;
       const patchEffort = this.effortByModel[id];
+      if (patchEffort) this.selectedEffort = patchEffort;
       this.currentEmit.state({
         model: { selected: id },
         ...(patchEffort ? { effort: { selected: patchEffort } } : {}),
@@ -692,8 +705,8 @@ class CodexSession implements KernelSession {
       return;
     }
     if (kind === "effort") {
-      this.selectedEffort = id;
       const targetModel = model ?? this.selectedModel;
+      if (targetModel === this.selectedModel) this.selectedEffort = id;
       if (targetModel) {
         this.effortByModel[targetModel] = id;
       }
@@ -706,32 +719,35 @@ class CodexSession implements KernelSession {
     index: number;
     turns: number;
   }): Promise<boolean> {
-    if (this.threadId && this.client && params.turns > 0) {
-      try {
-        await this.client.request("thread/rollback", {
-          threadId: this.threadId,
-          numTurns: params.turns,
-        });
-        this.lastTotalUsage = null;
-      } catch (err) {
-        this.ctx.host.log("warn", "Codex thread/rollback failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        return false;
-      }
+    if (
+      this.disposed || this.activeTurnId || !this.threadId || !this.client ||
+      !Number.isInteger(params.turns) || params.turns <= 0
+    ) return false;
+    try {
+      await this.client.request("thread/rollback", {
+        threadId: this.threadId,
+        numTurns: params.turns,
+      });
+      this.lastTotalUsage = null;
+    } catch (err) {
+      this.ctx.host.log("warn", "Codex thread/rollback failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
     }
     this.currentEmit.rewound({ itemId: params.itemId, index: params.index });
     return true;
   }
 
   async restart(): Promise<void> {
-    await this.stopClient();
+    const stopped = this.stopClient();
+    this.resumeId = this.threadId ?? this.resumeId;
     this.threadId = null;
-    this.resumed = false;
     this.lastTotalUsage = null;
     this.briefInjectedThreads.clear();
     this.pendingBriefFallbackThreads.clear();
-    this.currentEmit.health({ status: "idle" });
+    await stopped;
+    if (!this.client && !this.connectPromise && !this.disposed) this.currentEmit.health({ status: "idle" });
   }
 
   async dispose(): Promise<void> {
@@ -760,6 +776,11 @@ class CodexSession implements KernelSession {
       this.endTurn(this.activeTurnId, true);
     }
     this.connectPromise = null;
+    this.threadPromise = null;
+    this.startingTurn = null;
+    this.retiredTurns.clear();
+    const config = this.mcpConfig;
+    this.mcpConfig = null;
     const client = this.client;
     const pending = this.pendingClient;
     this.client = null;
@@ -772,14 +793,14 @@ class CodexSession implements KernelSession {
         await pending.close();
       }
     } finally {
-      await this.closeMcpConfig();
+      await config?.close();
     }
   }
 
   private async ensureConnected(emit: SessionEmitter): Promise<CodexClient> {
     if (this.disposed) throw new Error("Codex session disposed");
-    if (this.client && !this.client.isClosed) return this.client;
     if (this.connectPromise) return this.connectPromise;
+    if (this.client && !this.client.isClosed) return this.client;
 
     const promise = (async () => {
       const executable = resolveCodexBinary(this.ctx.host);
@@ -790,10 +811,7 @@ class CodexSession implements KernelSession {
       }
 
       emit.health({ status: "starting" });
-      await this.closeMcpConfig();
-      if (this.disposed) {
-        throw new Error("Codex session disposed");
-      }
+      // Publish the pending client before yielding to restart or dispose.
       const mcpConfig = prepareCodexMcpConfig(this.ctx);
       let client: CodexClient;
       try {
@@ -804,8 +822,13 @@ class CodexSession implements KernelSession {
           extraArgs: [...mcpConfig.args, ...resolveExtraArgs(this.ctx.host)],
           cwd: this.ctx.cwd,
           env: { ...this.ctx.host.env, ...mcpConfig.env },
-          onNotification: (method, params) => this.handleNotification(method, params),
-          onRequest: (id, method, params) => this.handleServerRequest(id, method, params),
+          onNotification: (method, params) => {
+            if (client === this.client) this.handleNotification(method, params);
+          },
+          onRequest: (id, method, params) => {
+            if (client === this.client) this.handleServerRequest(id, method, params);
+            else client.respondError(id, -32601, "Codex session is not ready");
+          },
           onExit: (code, stderrTail) => this.handleProcessExit(client, code, stderrTail),
           onLog: (line) => this.ctx.host.log("debug", line),
         });
@@ -912,17 +935,15 @@ class CodexSession implements KernelSession {
 
       this.models = options;
       this.effortOptionsByModel = effortOptionsByModel;
+      if (!this.explicitModel && serverDefault) this.selectedModel = serverDefault;
+      const saved = this.ctx.settings.effort?.trim();
+      if (saved) this.effortByModel[this.selectedModel] ??= saved;
       for (const [modelId, effort] of Object.entries(defaultEfforts)) {
         if (!this.effortByModel[modelId]) {
           this.effortByModel[modelId] = effort;
         }
       }
-      if (!this.explicitModel && serverDefault) {
-        this.selectedModel = serverDefault;
-      }
-      if (!this.ctx.settings.effort && defaultEfforts[this.selectedModel]) {
-        this.selectedEffort = defaultEfforts[this.selectedModel];
-      }
+      this.selectedEffort = this.effortByModel[this.selectedModel] ?? this.selectedEffort;
 
       emit.state({
         model: { options: this.models, selected: this.selectedModel },
@@ -935,6 +956,15 @@ class CodexSession implements KernelSession {
 
   private async ensureThread(emit: SessionEmitter): Promise<string> {
     if (this.threadId) return this.threadId;
+    if (this.threadPromise) return this.threadPromise;
+    const opening = this.openThread(emit).finally(() => {
+      if (this.threadPromise === opening) this.threadPromise = null;
+    });
+    this.threadPromise = opening;
+    return opening;
+  }
+
+  private async openThread(emit: SessionEmitter): Promise<string> {
     const client = await this.ensureConnected(emit);
 
     const readOnly = this.selectedMode === "ask";
@@ -945,9 +975,8 @@ class CodexSession implements KernelSession {
       ? "read-only"
       : configuredSandboxMode(this.ctx.host.config);
 
-    const resumeId = this.ctx.resume?.id;
-    if (resumeId && !this.resumed) {
-      this.resumed = true;
+    const resumeId = this.resumeId;
+    if (resumeId) {
       const params: Record<string, unknown> = {
         threadId: resumeId,
         model: this.selectedModel,
@@ -960,12 +989,15 @@ class CodexSession implements KernelSession {
           "thread/resume",
           params,
         )) ?? {};
+        if (client !== this.client) throw new Error("Codex session stopped");
+        this.resumeId = null;
         this.threadId = res.thread?.id ?? resumeId;
         this.briefInjectedThreads.add(this.threadId);
         emit.state({ sessionId: this.threadId });
         return this.threadId;
       } catch (err) {
-        if (this.disposed || client.isClosed) throw err;
+        if (this.disposed || client.isClosed || this.client !== client) throw err;
+        this.resumeId = null;
         this.ctx.host.log("warn", "Codex thread/resume failed; starting a new thread", {
           threadId: resumeId,
           error: err instanceof Error ? err.message : String(err),
@@ -1024,6 +1056,7 @@ class CodexSession implements KernelSession {
       )) ?? {};
     }
 
+    if (client !== this.client) throw new Error("Codex session stopped");
     const id = started.thread?.id;
     if (!id) {
       throw new Error("Codex thread/start did not return a thread id");
@@ -1056,11 +1089,15 @@ class CodexSession implements KernelSession {
     code: number | null,
     stderrTail: string,
   ): void {
+    if (client !== this.pendingClient && client !== this.client) return;
     if (this.pendingClient === client) {
       this.pendingClient = null;
     }
     if (this.client === client) {
       this.client = null;
+      this.resumeId = this.threadId ?? this.resumeId;
+      this.threadId = null;
+      this.threadPromise = null;
       this.lastTotalUsage = null;
       void this.closeMcpConfig();
     }
@@ -1078,6 +1115,7 @@ class CodexSession implements KernelSession {
       );
       this.endTurn(this.activeTurnId, true);
     }
+    this.retiredTurns.clear();
   }
 
   private handleServerRequest(
@@ -1085,6 +1123,10 @@ class CodexSession implements KernelSession {
     method: string,
     params: Record<string, unknown>,
   ): void {
+    if (!this.isCurrentTurn(params)) {
+      this.client?.respondError(rpcId, -32600, "Turn is no longer active");
+      return;
+    }
     let title: string | null = null;
     let preview: ApprovalPreview | undefined;
     if (method === "item/commandExecution/requestApproval") {
@@ -1119,7 +1161,26 @@ class CodexSession implements KernelSession {
     });
   }
 
+  private retireTurn(id: string): void {
+    this.retiredTurns.add(id);
+    if (this.retiredTurns.size > 64) {
+      const oldest = this.retiredTurns.values().next().value;
+      if (oldest !== undefined) this.retiredTurns.delete(oldest);
+    }
+  }
+
+  private isCurrentTurn(params: Record<string, unknown>): boolean {
+    if (!this.acceptingTurnEvents || !this.activeTurnId) return false;
+    if (params.threadId && params.threadId !== this.threadId) return false;
+    const id = params.turnId ?? (params.turn as { id?: string } | undefined)?.id;
+    return typeof id !== "string" ||
+      (!this.retiredTurns.has(id) && (!this.serverTurnId || this.serverTurnId === id));
+  }
+
   private handleNotification(method: string, params: Record<string, unknown>): void {
+    if (method === "thread/name/updated") {
+      if (params.threadId && this.threadId && params.threadId !== this.threadId) return;
+    } else if (!this.isCurrentTurn(params)) return;
     switch (method) {
       case "turn/started": {
         const turn = params.turn as { id?: string } | undefined;
@@ -1130,8 +1191,7 @@ class CodexSession implements KernelSession {
         const turn = params.turn as
           | { id?: string; status?: string; error?: { message?: string } | null }
           | undefined;
-        if (turn?.id && this.serverTurnId && turn.id !== this.serverTurnId) return;
-        this.serverTurnId = null;
+        if (turn?.id) this.serverTurnId = turn.id;
         if (turn?.status === "failed" && turn.error?.message) {
           this.currentEmit.notice(
             `${this.activeTurnId ?? "turn"}:error`,
@@ -1483,6 +1543,8 @@ class CodexSession implements KernelSession {
   private endTurn(turnId: string, interrupted: boolean): void {
     if (this.activeTurnId !== turnId) return;
     this.activeTurnId = null;
+    this.acceptingTurnEvents = false;
+    if (this.serverTurnId) this.retireTurn(this.serverTurnId);
     this.serverTurnId = null;
 
     for (const id of [...this.reasoning.keys()]) {

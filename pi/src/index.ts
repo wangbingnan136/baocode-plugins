@@ -106,6 +106,8 @@ interface ActiveTurn {
   sawAgentEnd: boolean;
   hasTextInCurrentMessage: boolean;
   settled: boolean;
+  cancelRequested?: boolean;
+  done: Promise<boolean>;
   resolve: (aborted: boolean) => void;
 }
 
@@ -471,6 +473,7 @@ export default defineKernel({
     let currentThinkingLevel: string | null = ctx.settings.effort?.trim() || null;
     let thinkingOptions: KernelOption[] = [];
     let activeTurn: ActiveTurn | null = null;
+    let cancelStartup: (() => void) | null = null;
     let activeResources: SessionResources | null = null;
     let pendingBriefFallback: string | null = null;
     const pending = new Map<string, PendingRequest>();
@@ -531,7 +534,7 @@ export default defineKernel({
           errorNotice,
         );
       }
-      turn.resolve(aborted);
+      turn.resolve(aborted || turn.cancelRequested === true);
     };
 
     const handleRecord = (record: Record<string, unknown>) => {
@@ -1258,6 +1261,7 @@ export default defineKernel({
     };
 
     const stopChild = async () => {
+      cancelStartup?.();
       const child = proc;
       const resources = activeResources;
       const starting = startPromise;
@@ -1418,21 +1422,34 @@ export default defineKernel({
       },
 
       async send(turn, emit) {
+        if (activeTurn || cancelStartup) throw new Error("A Pi turn is already in progress");
         const startedAt = Date.now();
+        const cancelled = new Promise<void>((resolve) => {
+          cancelStartup = () => {
+            cancelStartup = null;
+            resolve();
+          };
+        });
+        const pendingPrompt = cancelStartup;
         emit.turnStarted(turn.id);
         emit.userMessage(`${turn.id}:user`, turn);
 
         try {
-          await ensureStarted(emit);
+          await Promise.race([ensureStarted(emit), cancelled]);
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          emit.notice(`${turn.id}:error`, "error", message);
-          emit.turnEnded(turn.id, {
-            workedMs: Date.now() - startedAt,
-            finishedAt: Date.now(),
-          });
+          if (cancelStartup === pendingPrompt) {
+            cancelStartup = null;
+            const message = err instanceof Error ? err.message : String(err);
+            emit.notice(`${turn.id}:error`, "error", message);
+            emit.turnEnded(turn.id, { workedMs: Date.now() - startedAt, finishedAt: Date.now() });
+            return;
+          }
+        }
+        if (cancelStartup !== pendingPrompt) {
+          emit.turnEnded(turn.id, { interrupted: true, workedMs: Date.now() - startedAt, finishedAt: Date.now() });
           return;
         }
+        cancelStartup = null;
 
         emit.activity("waiting", startedAt);
 
@@ -1455,6 +1472,7 @@ export default defineKernel({
           sawAgentEnd: false,
           hasTextInCurrentMessage: false,
           settled: false,
+          done: turnDone,
           resolve: resolveTurn,
         };
         // Install listener before issuing `prompt` so fast completions are never missed.
@@ -1475,8 +1493,10 @@ export default defineKernel({
         }
 
         try {
-          const resp = await sendCommand(payload);
-          if (resp.success !== true) {
+          const resp = await Promise.race([sendCommand(payload), turnDone]);
+          if (typeof resp === "boolean") {
+            // The CLI settled or stopped before acknowledging the prompt.
+          } else if (resp.success !== true) {
             const errMsg =
               asString(resp.error) ?? "Pi rejected the prompt command.";
             finishActiveTurn(false, errMsg);
@@ -1496,7 +1516,7 @@ export default defineKernel({
           }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          finishActiveTurn(false, errMsg);
+          if (activeTurn === turnState) finishActiveTurn(false, errMsg);
         }
 
         const aborted = await turnDone;
@@ -1516,18 +1536,26 @@ export default defineKernel({
       },
 
       async cancel() {
-        if (!proc || !activeTurn) return;
-        try {
-          await sendCommand({ type: "clear_queue" }, 2000).catch(() => {});
-          await sendCommand({ type: "abort" }, 3000);
-        } catch {
-          try {
-            proc?.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
-          finishActiveTurn(true);
+        if (cancelStartup) {
+          cancelStartup();
+          return;
         }
+        const turn = activeTurn;
+        if (!proc || !turn || turn.cancelRequested) return;
+        turn.cancelRequested = true;
+        await sendCommand({ type: "clear_queue" }, 2000).catch(() => {});
+        if (activeTurn !== turn) return;
+        const result = await sendCommand({ type: "abort" }, 3000).catch(() => null);
+        if (activeTurn === turn && result?.success) {
+          // Some CLIs acknowledge abort but never send agent_settled. Do not
+          // reuse that stream: its late events have no turn IDs.
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([turn.done, new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, SHUTDOWN_GRACE_MS);
+          })]);
+          if (timer) clearTimeout(timer);
+        }
+        if (activeTurn === turn) await shutdownProcess();
       },
 
       async dispose() {

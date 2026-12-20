@@ -418,6 +418,7 @@ export default defineKernel({
     const workspace = workspaceKey(ctx.cwd);
     const owner = Symbol();
     let cancelWait: (() => void) | null = null;
+    let sending = false;
     let hadCompletedTurn = false;
     let selectedPermission =
       ctx.settings.permission?.trim() ||
@@ -904,6 +905,8 @@ export default defineKernel({
       },
 
       async send(turn, emit) {
+        if (disposed) throw new Error("Crush session disposed");
+        if (sending) throw new Error("Crush turn already in progress");
         const startedAt = Date.now();
         cancelled = false;
         if (!statePublished) publishState(emit);
@@ -911,6 +914,7 @@ export default defineKernel({
         emit.turnStarted(turn.id);
         emit.userMessage(`${turn.id}:user`, turn);
 
+        sending = true;
         const slot = reserveRun(workspace, Boolean(sessionId));
         try {
           const aborted = new Promise<void>((resolve) => { cancelWait = resolve; });
@@ -928,6 +932,7 @@ export default defineKernel({
           }
           await runTurn(turn, emit, startedAt);
         } finally {
+          sending = false;
           slot.release();
         }
       },

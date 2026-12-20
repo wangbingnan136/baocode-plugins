@@ -262,7 +262,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.1");
+    expect(pkg.version).toBe("0.1.2");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -1030,6 +1030,46 @@ exit 1
     expect(childExited).toBe(true);
     expect(Date.now() - started).toBeLessThan(2500);
   });
+
+  test.skipIf(process.platform === "win32")("replacing a remote login and stopping the runtime cancel both process groups", async () => {
+    const dir = makeTempDir();
+    const bin = path.join(dir, "fake-login");
+    const pids = path.join(dir, "children");
+    writeExecutable(bin, [
+      "#!/bin/sh",
+      "/bin/sh -c 'trap \"\" TERM; echo $$ >> \"$1\"; exec sleep 10' child \"" + pids + "\" &",
+      "wait",
+    ].join("\n"));
+    const host = createMockHost({ dataDir: path.join(dir, "data"), homeDir: dir, isRemote: true });
+    const runtime = new AgyRuntimeManager(host.ctx, {
+      binaryPath: bin, autoWarm: false, adoptLegacy: false, signInTimeoutMs: 6000,
+    });
+    const children = () => existsSync(pids) ? readFileSync(pids, "utf8").trim().split("\n").map(Number) : [];
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
+    const signIn = () => runtime.signIn().catch((error: unknown) => error);
+    try {
+      const first = signIn();
+      for (let i = 0; i < 150 && children().length < 1; i++) await Bun.sleep(10);
+      expect(children()).toHaveLength(1);
+      const second = signIn();
+      for (let i = 0; i < 150 && children().length < 2; i++) await Bun.sleep(10);
+      expect(children()).toHaveLength(2);
+      expect(await first).toMatchObject({ cancelled: true });
+      expect(runtime.statusState.signingIn).toBe(true);
+      await runtime.stopAll();
+      expect(await second).toMatchObject({ cancelled: true });
+      for (let i = 0; i < 100 && children().some(alive); i++) await Bun.sleep(10);
+      expect(children().filter(alive)).toEqual([]);
+      expect(runtime.statusState.signingIn).toBe(false);
+    } finally {
+      await runtime.stopAll();
+      for (const pid of children()) {
+        if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      }
+    }
+  }, 9000);
 
   test.skipIf(process.platform === "win32")("remote sign-in timeout stops an unresponsive login CLI", async () => {
     const dir = makeTempDir();

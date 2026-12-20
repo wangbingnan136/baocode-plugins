@@ -270,7 +270,7 @@ async function rpcRequest(state, method, params, opts = {}) {
     });
     const nextSessionId = res.headers.get("mcp-session-id");
     if (nextSessionId) state.sessionId = nextSessionId;
-    if (notify) {
+    if (notify && res.ok) {
       if (res.body) {
         await res.body.cancel().catch(() => {});
       }
@@ -280,7 +280,10 @@ async function rpcRequest(state, method, params, opts = {}) {
       const text = (await res.text().catch(() => "")).slice(0, 512).trim();
       throw new Error(text ? "MCP HTTP " + res.status + ": " + text : "MCP HTTP " + res.status);
     }
-    if (res.status === 202 || res.status === 204) return null;
+    if (res.status === 202 || res.status === 204) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error("Empty MCP JSON-RPC response for " + method);
+    }
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
     const msg = contentType.includes("text/event-stream")
       ? await readSseReply(res.body, id, ctrl)
@@ -293,7 +296,10 @@ async function rpcRequest(state, method, params, opts = {}) {
           : JSON.stringify(msg.error);
       throw new Error(errMsg);
     }
-    return msg.result ?? {};
+    if (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result)) {
+      throw new Error("Invalid MCP JSON-RPC result for " + method);
+    }
+    return msg.result;
   } catch (err) {
     if (ctrl.wasTimedOut()) {
       throw new Error("MCP " + method + " timed out after " + timeoutMs + "ms");
@@ -341,14 +347,12 @@ async function initializeAndList(state) {
     {
       protocolVersion: "2025-06-18",
       capabilities: {},
-      clientInfo: { name: "baocode-pi-mcp", version: "0.1.1" },
+      clientInfo: { name: "baocode-pi-mcp", version: "0.1.2" },
     },
     { timeoutMs: DISCOVERY_TIMEOUT_MS },
   );
   if (typeof init?.protocolVersion === "string") state.protocolVersion = init.protocolVersion;
-  await rpcRequest(state, "notifications/initialized", {}, { notify: true, timeoutMs: 5_000 }).catch(
-    () => {},
-  );
+  await rpcRequest(state, "notifications/initialized", {}, { notify: true, timeoutMs: 5_000 });
 
   const tools = [];
   let cursor = undefined;

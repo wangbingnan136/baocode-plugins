@@ -110,3 +110,37 @@ test.skipIf(process.platform === "win32")(
   },
   7000,
 );
+
+test.skipIf(process.platform === "win32")(
+  "overlapping sends cannot replace the running turn in a single session",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "baocode-overlap-"));
+    try {
+      const binaryPath = join(dir, "fake-cli");
+      writeFileSync(binaryPath, "#!/bin/sh\nsleep 1\n", { mode: 0o755 });
+      const host = makeHost({ config: { binaryPath }, env: { PATH: process.env.PATH, HOME: dir } });
+      for (const [name, kernel] of Object.entries({ amp, droid, crush, codex, pi })) {
+        const ended: string[] = [];
+        const emit = createSessionEmitter((e) => {
+          if (e.type === "turnEnded" && e.interrupted) ended.push(e.turnId);
+        }, () => {});
+        const session = await kernel.createSession({
+          ...sessionDefaults(), host, cwd: dir, instanceId: name, settings: {}, emit,
+        });
+        const first = session.send({ id: "first", text: "one" }, emit);
+        try {
+          await expect(session.send({ id: "second", text: "two" }, emit), name)
+            .rejects.toThrow("already in progress");
+          await session.cancel!();
+          await first;
+          expect(ended, name).toEqual(["first"]);
+        } finally {
+          await session.dispose!();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  8000,
+);

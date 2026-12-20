@@ -236,6 +236,13 @@ while (true) {
       case "turn/start": {
         const turnId = "srv-turn-" + (++activeTurnId);
         const text = msg.params?.input?.[0]?.text ?? "";
+        if (text === "simulate crash") process.exit(3);
+        if (text === "late events") {
+          const old = { threadId: msg.params.threadId, turnId: "srv-turn-1" };
+          send({ method: "item/agentMessage/delta", params: { ...old, itemId: "stale", delta: "old" } });
+          send({ id: 9111, method: "item/commandExecution/requestApproval", params: old });
+          send({ method: "turn/completed", params: { ...old, turn: { id: old.turnId, status: "interrupted" } } });
+        }
         send({ id: msg.id, result: { turn: { id: turnId } } });
         send({ method: "turn/started", params: { threadId: msg.params.threadId, turn: { id: turnId } } });
         if (text === "hang") {
@@ -870,6 +877,112 @@ while (true) {
       reasoningTokens: 30,
       model: "gpt-5.5-codex",
     });
+  });
+
+  async function createTestSession(resume = false, settings = {}) {
+    const dir = makeTempDir();
+    const log = join(dir, "rpc.jsonl");
+    const binaryPath = writeFakeCodex(dir, log, { autoCompleteTurns: true });
+    const events: KernelEvent[] = [];
+    const emit = createSessionEmitter((e) => events.push(e), () => {});
+    const session = await plugin.createSession({
+      ...sessionDefaults(), instanceId: "session", cwd: dir, settings, emit,
+      host: makeHost({ config: { binaryPath } }),
+      ...(resume ? { resume: { id: "existing", title: "Existing", cwd: dir, updatedAt: 0 } } : {}),
+    });
+    const messages = () => existsSync(log)
+      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      : [];
+    return { session, events, emit, messages };
+  }
+
+  test("model discovery does not overwrite the saved reasoning effort", async () => {
+    const { session, emit, messages } = await createTestSession(false, { effort: "low" });
+    try {
+      await session.send({ id: "first", text: "hello" }, emit);
+      expect(messages().find((m) => m.method === "turn/start").params.effort).toBe("low");
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("cancelling during initialize never submits the cancelled prompt", async () => {
+    const { session, emit, messages, events } = await createTestSession();
+    try {
+      const first = session.send({ id: "first", text: "cancel me" }, emit);
+      await session.cancel!();
+      await first;
+      await session.send({ id: "next", text: "keep me" }, emit);
+      const starts = messages().filter((m) => m.method === "turn/start");
+      expect(starts.map((m) => m.params.input[0].text)).toEqual(["keep me"]);
+      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
+        { turnId: "first", interrupted: true }, { turnId: "next", interrupted: false },
+      ]);
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("late events from an interrupted turn cannot complete or request approval in the next one", async () => {
+    const { session, events, emit, messages } = await createTestSession();
+    try {
+      const first = session.send({ id: "first", text: "hang" }, emit);
+      for (let i = 0; i < 200 && !messages().some((m) => m.method === "turn/start"); i++) {
+        await Bun.sleep(10);
+      }
+      expect(messages().some((m) => m.method === "turn/start")).toBe(true);
+      await session.cancel!();
+      await first;
+      await session.send({ id: "next", text: "late events" }, emit);
+      expect(events.some((e) => e.type === "textDelta" && e.id === "stale")).toBe(false);
+      expect(events.some((e) => e.type === "interactionRequested")).toBe(false);
+      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
+        { turnId: "first", interrupted: true }, { turnId: "next", interrupted: false },
+      ]);
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("prepare and send share a single resume without starting a new thread", async () => {
+    const { session, emit, messages } = await createTestSession(true);
+    try {
+      await Promise.all([session.prepare!(emit), session.send({ id: "one", text: "first" }, emit)]);
+      expect(messages().filter((m) => m.method?.startsWith("thread/")).map((m) => m.method))
+        .toEqual(["thread/resume"]);
+      expect(messages().find((m) => m.method === "turn/start").params.threadId).toBe("existing");
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("a replacement app-server resumes the last thread before sending a new turn", async () => {
+    const { session, emit, events, messages } = await createTestSession();
+    try {
+      await session.send({ id: "one", text: "simulate crash" }, emit);
+      await session.send({ id: "two", text: "after crash" }, emit);
+      expect(messages().filter((m) => m.method?.startsWith("thread/")).map((m) => m.method))
+        .toEqual(["thread/start", "thread/resume"]);
+      expect(messages().find((m) => m.method === "thread/resume").params.threadId).toBe("thr-1");
+      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
+        { turnId: "one", interrupted: true }, { turnId: "two", interrupted: false },
+      ]);
+    } finally {
+      await session.dispose!();
+    }
+  });
+
+  test("rewind cannot succeed before the thread exists or after shutdown", async () => {
+    const { session, emit, events } = await createTestSession();
+    const params = { itemId: "one", index: 0, turns: 1 };
+    try {
+      expect(await session.rewind!(params)).toBe(false);
+      await session.send({ id: "one", text: "first" }, emit);
+    } finally {
+      await session.dispose!();
+    }
+    expect(await session.rewind!(params)).toBe(false);
+    expect(events.some((e) => e.type === "rewound")).toBe(false);
   });
 
   test("dispose cancels pending initialize promptly and closes child and MCP endpoint", async () => {

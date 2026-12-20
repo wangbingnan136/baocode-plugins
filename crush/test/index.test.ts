@@ -119,14 +119,17 @@ describe("@baocode/kernel-crush", () => {
   test("concurrent first turns in one workspace retain their own session IDs", async () => {
     const dir = makeTempDir();
     const fake = makeFakeCli(dir, `
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "run") {
   const prompt = args.at(-1);
+  appendFileSync("order", "run:" + prompt + "\\n");
   writeFileSync("last", prompt);
   if (prompt === "one") await new Promise(r => setTimeout(r, 150));
 } else if (args[1] === "last") {
-  console.log(JSON.stringify({ uuid: readFileSync("last", "utf8") }));
+  const uuid = readFileSync("last", "utf8");
+  appendFileSync("order", "last:" + uuid + "\\n");
+  console.log(JSON.stringify({ uuid }));
 }
 `);
     const host = makeHost(dir, { binaryPath: fake });
@@ -144,6 +147,8 @@ if (args[0] === "run") {
       }
     };
     expect(await Promise.all([run("one"), run("two")])).toEqual([["one"], ["two"]]);
+    expect(readFileSync(join(dir, "order"), "utf8").trim().split("\n"))
+      .toEqual(["run:one", "last:one", "run:two", "last:two"]);
   });
 
   test("streams `crush run --quiet`, tracks session via `session last --json`, and supports rename/catalog/error", async () => {

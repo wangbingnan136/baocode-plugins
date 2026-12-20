@@ -741,6 +741,8 @@ export default defineKernel({
       },
 
       async send(turn, emit) {
+        if (disposed) throw new Error("Droid session disposed");
+        if (activeProc) throw new Error("Droid turn already in progress");
         const startedAt = Date.now();
         cancelled = false;
         if (!statePublished) publishState(emit);

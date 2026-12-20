@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-amp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "BaoCode kernel plugin for Amp CLI (native --execute --stream-json)",
   "type": "module",
   "license": "GPL-3.0-only",

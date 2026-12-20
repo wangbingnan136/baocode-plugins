@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-droid",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "BaoCode kernel plugin for Factory Droid CLI (native droid exec stream-json)",
   "type": "module",
   "license": "GPL-3.0-only",

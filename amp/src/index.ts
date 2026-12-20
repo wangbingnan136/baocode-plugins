@@ -671,6 +671,8 @@ export default defineKernel({
       },
 
       async send(turn, emit) {
+        if (disposed) throw new Error("Amp session disposed");
+        if (activeProc) throw new Error("Amp turn already in progress");
         const startedAt = Date.now();
         cancelled = false;
         if (!statePublished) publishState(emit);
