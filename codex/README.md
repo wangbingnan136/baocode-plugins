@@ -31,6 +31,8 @@ BaoCode kernel plugin for **OpenAI Codex CLI**, speaking the native `codex app-s
 | `approvalPolicy` | enum | `on-request` | `untrusted`, `on-request`, or `never` (Agent mode; Ask mode always uses `never`). |
 | `extraArgs` | string | — | Additional shell-quoted arguments appended after `codex app-server --stdio`. |
 
+When a bridge and a native MCP server share a name, the plugin keeps the native name and gives the bridge a free suffix (`blender_2`, `blender_3`, …). It reads `config.toml` from `CODEX_HOME` or the default `.codex` folder and never edits it. In approval prompts, `codex:blender` identifies the native server, not the bridge.
+
 ## Verification status
 
 - **Verified against a live CLI binary on this machine** plus full mock `app-server` subprocess tests.

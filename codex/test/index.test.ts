@@ -600,9 +600,41 @@ describe("@baocode/kernel-codex", () => {
     expect(rejectTurns[1].params.input).toEqual([{ type: "text", text: "follow up", text_elements: [] }]);
   });
 
+  test("reserves native CODEX_HOME MCP names and exact bridge keys before assigning suffixes", async () => {
+    const home = makeTempDir();
+    const codexHome = makeTempDir();
+    mkdirSync(join(home, ".codex"));
+    writeFileSync(join(home, ".codex", "config.toml"), '[mcp_servers.other]\ncommand = "unused"');
+    const file = join(codexHome, "config.toml");
+    const native = `mcp_servers.blender_2 = { command = "taken", enabled = false }
+[mcp_servers."blender"]
+command = "fake-stdio"
+`;
+    writeFileSync(file, native);
+    const cfg = prepareCodexMcpConfig({
+      instanceId: "inst-codex-native",
+      host: makeHost({ env: { HOME: home, CODEX_HOME: codexHome } }),
+      sdkServers: [],
+      mcpServers: ["blender", "blender_3", "other"].map((name) => ({
+        name, type: "http", url: `http://127.0.0.1:45600/${name}`,
+      })),
+    });
+    try {
+      expect(cfg.args.filter((a) => a !== "-c").map((a) => a.split("=")[0])).toEqual([
+        "mcp_servers.blender_4", "mcp_servers.blender_3", "mcp_servers.other",
+      ]);
+      expect(cfg.serverKeys.get("blender")).toBe("blender_4");
+      expect(readFileSync(file, "utf8")).toBe(native);
+    } finally {
+      await cfg.close();
+    }
+  });
+
   test("forwards ctx.mcpServers and remote sdkServers via -c without leaking tokens in argv, and cleans up on dispose", async () => {
     const dir = makeTempDir();
     const logFile = join(dir, "mcp.jsonl");
+    mkdirSync(join(dir, ".codex"));
+    writeFileSync(join(dir, ".codex", "config.toml"), '[mcp_servers.baocode]\ncommand = "fake-stdio"');
     const fake = writeFakeCodex(dir, logFile, { failModelList: true, autoCompleteTurns: true });
     const receivedMcp: Array<{ server: string; message: Record<string, unknown>; instanceId?: string }> = [];
     const seenStubAuth: string[] = [];
@@ -631,6 +663,7 @@ describe("@baocode/kernel-codex", () => {
     try {
       const host = makeHost({
         config: { binaryPath: fake, extraArgs: "-c model_reasoning_summary=auto" },
+        env: { HOME: dir },
         async mcpCall(server: string, message: Record<string, unknown>, instanceId?: string) {
           receivedMcp.push({ server, message, instanceId });
           return {
@@ -696,7 +729,7 @@ describe("@baocode/kernel-codex", () => {
       }
 
       // Exact valid name `plugin_bdop_db` kept; colliding `plugin:bdop:db` sanitized to `plugin_bdop_db_2`.
-      expect(Object.keys(overrides).sort()).toEqual(["baocode", "plugin_bdop_db", "plugin_bdop_db_2"]);
+      expect(Object.keys(overrides).sort()).toEqual(["baocode_2", "plugin_bdop_db", "plugin_bdop_db_2"]);
       expect(overrides.plugin_bdop_db).toContain('url = "http://127.0.0.1:44444/mcp"');
 
       const extractField = (table: string, field: string) => {
@@ -727,9 +760,10 @@ describe("@baocode/kernel-codex", () => {
       });
       expect(seenStubAuth).toEqual([`Bearer ${stubToken}`]);
 
-      // Remote `sdkServers: ["baocode"]` bridges through host.mcpCall via the token-free relay.
-      const baoUrl = extractField(overrides.baocode, "url")!;
-      const baoEnvVar = extractField(overrides.baocode, "bearer_token_env_var")!;
+      // The alias is only for Codex; the SDK still receives the original server name.
+      const baoUrl = extractField(overrides.baocode_2, "url")!;
+      expect(new URL(baoUrl).pathname).toBe("/mcp/2/baocode_2");
+      const baoEnvVar = extractField(overrides.baocode_2, "bearer_token_env_var")!;
       expect(mcpEnv[baoEnvVar]).toBeTruthy();
       expect(baoUrl).not.toContain(mcpEnv[baoEnvVar]);
       const baoRes = await fetch(baoUrl, {
@@ -1021,6 +1055,7 @@ while (true) {
       sdkServers: ["baocode"],
       host: makeHost({
         config: { binaryPath: fake },
+        env: { HOME: dir },
         async mcpCall() {
           return { jsonrpc: "2.0", id: 1, result: {} };
         },
@@ -1050,6 +1085,7 @@ while (true) {
     const dir = makeTempDir();
     const logFile = join(dir, "codex-mcp.jsonl");
     const fake = join(dir, "fake-codex-mcp");
+    writeFileSync(join(dir, "config.toml"), '[mcp_servers.remote]\ncommand = "fake-stdio"');
     writeFileSync(
       fake,
       `#!${process.execPath}
@@ -1088,7 +1124,7 @@ while (true) {
           item: {
             id: "mcp-1",
             type: "mcpToolCall",
-            server: "remote",
+            server: "remote_2",
             tool: "Read",
             status: "inProgress",
             arguments: { file_path: "/srv/img.png" },
@@ -1107,7 +1143,7 @@ while (true) {
           item: {
             id: "mcp-1",
             type: "mcpToolCall",
-            server: "remote",
+            server: "remote_2",
             tool: "Read",
             status: "completed",
             arguments: { file_path: "/srv/img.png" },
@@ -1130,7 +1166,7 @@ while (true) {
           item: {
             id: "mcp-2",
             type: "mcpToolCall",
-            server: "remote",
+            server: "remote_2",
             tool: "Bash",
             status: "failed",
             arguments: { command: "false" },
@@ -1139,11 +1175,17 @@ while (true) {
           },
         },
       });
+      // A native server must not inherit the host's internal remote approval route.
+      send({
+        id: 7000,
+        method: "item/mcpToolCall/requestApproval",
+        params: { server: "remote", tool: "Bash" },
+      });
       // Request 1: item/mcpToolCall/requestApproval
       send({
         id: 7001,
         method: "item/mcpToolCall/requestApproval",
-        params: { server: "remote", tool: "Bash", arguments: { command: "ls" }, reason: "run ls" },
+        params: { server: "remote_2", tool: "Bash", arguments: { command: "ls" }, reason: "run ls" },
       });
       // Request 2: mcpServer/elicitation/request (empty schema approval)
       send({
@@ -1152,7 +1194,7 @@ while (true) {
         params: {
           threadId: "thr-mcp",
           turnId: tid,
-          serverName: "remote",
+          serverName: "remote_2",
           mode: "form",
           message: "Allow edit?",
           requestedSchema: { type: "object", properties: {} },
@@ -1196,11 +1238,13 @@ while (true) {
       cwd: dir,
       settings: { mode: "agent" },
       workspace: { folders: [], tools: [] },
+      brief: { files: [], skills: [], instructions: "Always use the `remote` MCP server tools" },
       mcpServers: [
         { name: "remote", type: "http", url: "http://127.0.0.1:45600/mcp/t/remote" },
       ],
       sdkServers: [],
       host: makeHost({
+        env: { CODEX_HOME: dir, HOME: dir },
         config: {
           binaryPath: fake,
           sandboxMode: "danger-full-access",
@@ -1222,6 +1266,7 @@ while (true) {
       .map((l) => JSON.parse(l) as Record<string, any>);
     const threadStart = log.find((m) => m.method === "thread/start");
     expect(threadStart?.params?.sandbox).toBe("read-only");
+    expect(threadStart?.params?.developerInstructions).toContain("`remote_2` MCP server tools");
     expect(threadStart?.params?.approvalPolicy).toBe("never");
     const turnStart = log.find((m) => m.method === "turn/start");
     expect(turnStart?.params?.approvalPolicy).toBe("never");
@@ -1264,7 +1309,7 @@ while (true) {
     const approvals = events
       .filter((e): e is Extract<KernelEvent, { type: "interactionRequested" }> => e.type === "interactionRequested")
       .map((e) => (e.request.type === "approval" ? e.request.toolName : null));
-    expect(approvals).toEqual(["mcp__remote__Bash", "mcp__remote__Edit"]);
+    expect(approvals).toEqual(["mcp__codex:remote__Bash", "mcp__remote__Bash", "mcp__remote__Edit"]);
 
     expect(log.find((m) => m.id === 7001)?.result).toEqual({ decision: "accept" });
     expect(log.find((m) => m.id === 7002)?.result).toEqual({
@@ -1277,7 +1322,7 @@ while (true) {
     // `prepareCodexMcpConfig` sets `tool_timeout_sec = 660` only for `remote`.
     const mcpCfg = prepareCodexMcpConfig({
       instanceId: "inst-codex-timeout",
-      host: makeHost(),
+      host: makeHost({ env: { HOME: dir } }),
       sdkServers: [],
       mcpServers: [
         { name: "remote", type: "http", url: "http://127.0.0.1:45601/mcp/tok/remote" },
