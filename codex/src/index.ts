@@ -899,7 +899,24 @@ class CodexSession implements KernelSession {
     const brief = this.ctx.brief;
     if (!brief) return null;
     const ownPrompt = brief.ownPrompt ?? this.ctx.workspace?.ownPrompt;
+    const remote = this.mcpConfig?.serverKeys.get("remote");
+    if (remote && remote !== "remote" && this.disablesBuiltinTools) {
+      const rename = (s?: string) => s?.replaceAll("`remote` MCP", `\`${remote}\` MCP`);
+      return { ...brief, ownPrompt, systemPrompt: rename(brief.systemPrompt), instructions: rename(brief.instructions) };
+    }
     return ownPrompt === brief.ownPrompt ? brief : { ...brief, ownPrompt };
+  }
+
+  private mcpServerName(value: unknown): string | undefined {
+    const key = nonEmptyCodexString(value);
+    const keys = this.mcpConfig?.serverKeys;
+    if (!key || !keys) return key;
+    // Only the bridge may use the host's internal remote approval route.
+    if (keys.has(key)) return keys.get(key) === key ? key : `codex:${key}`;
+    for (const [name, alias] of keys) {
+      if (alias === key) return name;
+    }
+    return key;
   }
 
   private async closeMcpConfig(expected?: CodexMcpConfig): Promise<void> {
@@ -1286,7 +1303,7 @@ class CodexSession implements KernelSession {
         preview = { type: "text", text: `Allow writes under ${params.grantRoot}` };
       }
     } else if (method === "item/mcpToolCall/requestApproval") {
-      const server = nonEmptyCodexString(params.server ?? params.serverName);
+      const server = this.mcpServerName(params.server ?? params.serverName);
       const tool = nonEmptyCodexString(params.tool ?? params.toolName);
       title = server && tool ? `Run MCP tool ${server}/${tool}` : "Run MCP tool";
       toolName =
@@ -1316,7 +1333,7 @@ class CodexSession implements KernelSession {
         params.mode !== "url" &&
         (!hasFormFields || typeof meta?.codex_approval_kind === "string");
       if (isApprovalElicitation) {
-        const server = nonEmptyCodexString(params.serverName ?? params.server);
+        const server = this.mcpServerName(params.serverName ?? params.server);
         const tool = nonEmptyCodexString(
           meta?.tool_name ??
             meta?.toolName ??
@@ -1750,7 +1767,7 @@ class CodexSession implements KernelSession {
     item: Record<string, unknown>,
     completed: boolean,
   ): void {
-    const server = nonEmptyCodexString(item.server) ?? "mcp";
+    const server = this.mcpServerName(item.server) ?? "mcp";
     const tool = nonEmptyCodexString(item.tool) ?? "tool";
     const fullName = `mcp__${server}__${tool}`;
     const rawArgs = item.arguments;
