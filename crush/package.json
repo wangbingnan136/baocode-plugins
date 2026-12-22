@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-crush",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "BaoCode kernel plugin for Charm Crush CLI (native `crush run`)",
   "type": "module",
   "license": "GPL-3.0-only",

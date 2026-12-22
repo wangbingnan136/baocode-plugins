@@ -1,0 +1,28 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: baocode-plugins
+      # The plugins build against the app's kernels and run on its released
+      # host (assets/kernel_host); the Antigravity tests read its Dart model.
+      - uses: actions/checkout@v5
+        with:
+          repository: wangbingnan136/diocode
+          path: baocode
+          sparse-checkout: |
+            kernels
+            assets/kernel_host
+            packages/bao_remote/lib
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun test
+        working-directory: baocode-plugins
