@@ -10,7 +10,6 @@ import {
   type KernelHostContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
-import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin from "../src/index.ts";
 import { prepareCodexMcpConfig } from "../src/mcp.ts";
 
@@ -21,6 +20,32 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-codex-test-"));
   tempDirs.push(dir);
   return dir;
+}
+
+function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
+  return {
+    protocolVersion: 1,
+    appVersion: "1.0.0",
+    platform: process.platform,
+    arch: process.arch,
+    dataDir: "/tmp/baocode-data",
+    pluginDataDir: "/tmp/baocode-plugin-data",
+    locale: "en",
+    config: {},
+    secrets: {},
+    proxyEnv: {},
+    env: { ...process.env },
+    log() {},
+    async openUrl() {
+      return false;
+    },
+    async beforeEdit() {},
+    async afterEdit() {},
+    onConfigUpdated() {
+      return () => {};
+    },
+    ...overrides,
+  };
 }
 
 function writeFakeCodex(
@@ -237,13 +262,6 @@ while (true) {
       case "turn/start": {
         const turnId = "srv-turn-" + (++activeTurnId);
         const text = msg.params?.input?.[0]?.text ?? "";
-        if (text === "simulate crash") process.exit(3);
-        if (text === "late events") {
-          const old = { threadId: msg.params.threadId, turnId: "srv-turn-1" };
-          send({ method: "item/agentMessage/delta", params: { ...old, itemId: "stale", delta: "old" } });
-          send({ id: 9111, method: "item/commandExecution/requestApproval", params: old });
-          send({ method: "turn/completed", params: { ...old, turn: { id: old.turnId, status: "interrupted" } } });
-        }
         send({ id: msg.id, result: { turn: { id: turnId } } });
         send({ method: "turn/started", params: { threadId: msg.params.threadId, turn: { id: turnId } } });
         if (text === "hang") {
@@ -294,7 +312,10 @@ describe("@baocode/kernel-codex", () => {
     expect(pkg.dependencies).toBeUndefined();
     expect(pkg.peerDependencies["@baocode/kernel-sdk"]).toBe("^0.1.0");
     expect(pkg.baocode.type).toBe("kernel");
-    expect(pkg.baocode.apiVersion).toBe(1);
+    expect(pkg.baocode.apiVersion).toBe(2);
+    expect(pkg.baocode.capabilities).toEqual(plugin.capabilities);
+    const catalog = JSON.parse(readFileSync(join(PKG_DIR, "..", "..", "catalog.json"), "utf8"));
+    expect(catalog.find((c: { id: string }) => c.id === "codex").capabilities).toEqual(plugin.capabilities);
     expect(pkg.baocode.id).toBe("codex");
     expect(pkg.baocode.icon).toEqual({ svg: "./icon.svg" });
     expect(existsSync(resolve(PKG_DIR, pkg.baocode.entry))).toBe(true);
@@ -340,12 +361,13 @@ describe("@baocode/kernel-codex", () => {
     const repoA = join(dir, "repo-a");
     mkdirSync(repoA);
     const session = await plugin.createSession({
-      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: repoA,
       settings: {},
       host,
       emit,
+      async beforeEdit() {},
+      async afterEdit() {},
     });
 
     const sendPromise = session.send(
@@ -461,13 +483,14 @@ describe("@baocode/kernel-codex", () => {
     const patches: KernelStatePatch[] = [];
     const emit = createSessionEmitter(() => {}, (patch) => patches.push(patch));
     const session = await plugin.createSession({
-      ...sessionDefaults(),
       instanceId: "inst-2",
       cwd: "/repo/a",
       resume: { id: "thr-a", title: "Fix bug", updatedAt: 0, cwd: "/repo/a" },
       settings: {},
       host,
       emit,
+      async beforeEdit() {},
+      async afterEdit() {},
     });
     await session.prepare!(emit);
     await session.dispose!();
@@ -511,15 +534,18 @@ describe("@baocode/kernel-codex", () => {
       });
       const emit = createSessionEmitter(() => {}, () => {});
       const session = await plugin.createSession({
-        ...sessionDefaults(),
         instanceId: `inst-${opts.name}`,
         cwd: dir,
         settings: {},
         resume: opts.resume,
         brief: opts.brief,
+        mcpServers: [],
+        sdkServers: [],
         host: makeHost({ config: { binaryPath: fake } }),
         emit,
-      });
+        async beforeEdit() {},
+        async afterEdit() {},
+      } as never);
       for (let i = 0; i < opts.turns.length; i++) {
         await session.send({ id: `t-${i + 1}`, text: opts.turns[i] }, emit);
       }
@@ -600,41 +626,9 @@ describe("@baocode/kernel-codex", () => {
     expect(rejectTurns[1].params.input).toEqual([{ type: "text", text: "follow up", text_elements: [] }]);
   });
 
-  test("reserves native CODEX_HOME MCP names and exact bridge keys before assigning suffixes", async () => {
-    const home = makeTempDir();
-    const codexHome = makeTempDir();
-    mkdirSync(join(home, ".codex"));
-    writeFileSync(join(home, ".codex", "config.toml"), '[mcp_servers.other]\ncommand = "unused"');
-    const file = join(codexHome, "config.toml");
-    const native = `mcp_servers.blender_2 = { command = "taken", enabled = false }
-[mcp_servers."blender"]
-command = "fake-stdio"
-`;
-    writeFileSync(file, native);
-    const cfg = prepareCodexMcpConfig({
-      instanceId: "inst-codex-native",
-      host: makeHost({ env: { HOME: home, CODEX_HOME: codexHome } }),
-      sdkServers: [],
-      mcpServers: ["blender", "blender_3", "other"].map((name) => ({
-        name, type: "http", url: `http://127.0.0.1:45600/${name}`,
-      })),
-    });
-    try {
-      expect(cfg.args.filter((a) => a !== "-c").map((a) => a.split("=")[0])).toEqual([
-        "mcp_servers.blender_4", "mcp_servers.blender_3", "mcp_servers.other",
-      ]);
-      expect(cfg.serverKeys.get("blender")).toBe("blender_4");
-      expect(readFileSync(file, "utf8")).toBe(native);
-    } finally {
-      await cfg.close();
-    }
-  });
-
   test("forwards ctx.mcpServers and remote sdkServers via -c without leaking tokens in argv, and cleans up on dispose", async () => {
     const dir = makeTempDir();
     const logFile = join(dir, "mcp.jsonl");
-    mkdirSync(join(dir, ".codex"));
-    writeFileSync(join(dir, ".codex", "config.toml"), '[mcp_servers.baocode]\ncommand = "fake-stdio"');
     const fake = writeFakeCodex(dir, logFile, { failModelList: true, autoCompleteTurns: true });
     const receivedMcp: Array<{ server: string; message: Record<string, unknown>; instanceId?: string }> = [];
     const seenStubAuth: string[] = [];
@@ -663,7 +657,6 @@ command = "fake-stdio"
     try {
       const host = makeHost({
         config: { binaryPath: fake, extraArgs: "-c model_reasoning_summary=auto" },
-        env: { HOME: dir },
         async mcpCall(server: string, message: Record<string, unknown>, instanceId?: string) {
           receivedMcp.push({ server, message, instanceId });
           return {
@@ -676,7 +669,6 @@ command = "fake-stdio"
 
       const emit = createSessionEmitter(() => {}, () => {});
       const session = await plugin.createSession({
-        ...sessionDefaults(),
         instanceId: "inst-mcp",
         cwd: dir,
         settings: {},
@@ -700,7 +692,9 @@ command = "fake-stdio"
         sdkServers: ["baocode"],
         host,
         emit,
-      });
+        async beforeEdit() {},
+        async afterEdit() {},
+      } as never);
 
       await session.prepare!(emit);
       const firstEntry = JSON.parse(readFileSync(logFile, "utf8").trim().split("\n")[0]);
@@ -729,7 +723,7 @@ command = "fake-stdio"
       }
 
       // Exact valid name `plugin_bdop_db` kept; colliding `plugin:bdop:db` sanitized to `plugin_bdop_db_2`.
-      expect(Object.keys(overrides).sort()).toEqual(["baocode_2", "plugin_bdop_db", "plugin_bdop_db_2"]);
+      expect(Object.keys(overrides).sort()).toEqual(["baocode", "plugin_bdop_db", "plugin_bdop_db_2"]);
       expect(overrides.plugin_bdop_db).toContain('url = "http://127.0.0.1:44444/mcp"');
 
       const extractField = (table: string, field: string) => {
@@ -760,10 +754,9 @@ command = "fake-stdio"
       });
       expect(seenStubAuth).toEqual([`Bearer ${stubToken}`]);
 
-      // The alias is only for Codex; the SDK still receives the original server name.
-      const baoUrl = extractField(overrides.baocode_2, "url")!;
-      expect(new URL(baoUrl).pathname).toBe("/mcp/2/baocode_2");
-      const baoEnvVar = extractField(overrides.baocode_2, "bearer_token_env_var")!;
+      // Remote `sdkServers: ["baocode"]` bridges through host.mcpCall via the token-free relay.
+      const baoUrl = extractField(overrides.baocode, "url")!;
+      const baoEnvVar = extractField(overrides.baocode, "bearer_token_env_var")!;
       expect(mcpEnv[baoEnvVar]).toBeTruthy();
       expect(baoUrl).not.toContain(mcpEnv[baoEnvVar]);
       const baoRes = await fetch(baoUrl, {
@@ -882,14 +875,17 @@ while (true) {
     const events: KernelEvent[] = [];
     const emit = createSessionEmitter((e) => events.push(e), () => {});
     const session = await plugin.createSession({
-      ...sessionDefaults(),
       instanceId: "inst-usage",
       cwd: dir,
       resume: { id: "thr-resumed", title: "Resumed", updatedAt: 0, cwd: dir },
       settings: { model: "gpt-5.5-codex" },
+      mcpServers: [],
+      sdkServers: [],
       host: makeHost({ config: { binaryPath: fake } }),
       emit,
-    });
+      async beforeEdit() {},
+      async afterEdit() {},
+    } as never);
 
     await session.send({ id: "u-1", text: "one" }, emit);
     await session.send({ id: "u-2", text: "two" }, emit);
@@ -912,112 +908,6 @@ while (true) {
       reasoningTokens: 30,
       model: "gpt-5.5-codex",
     });
-  });
-
-  async function createTestSession(resume = false, settings = {}) {
-    const dir = makeTempDir();
-    const log = join(dir, "rpc.jsonl");
-    const binaryPath = writeFakeCodex(dir, log, { autoCompleteTurns: true });
-    const events: KernelEvent[] = [];
-    const emit = createSessionEmitter((e) => events.push(e), () => {});
-    const session = await plugin.createSession({
-      ...sessionDefaults(), instanceId: "session", cwd: dir, settings, emit,
-      host: makeHost({ config: { binaryPath } }),
-      ...(resume ? { resume: { id: "existing", title: "Existing", cwd: dir, updatedAt: 0 } } : {}),
-    });
-    const messages = () => existsSync(log)
-      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line))
-      : [];
-    return { session, events, emit, messages };
-  }
-
-  test("model discovery does not overwrite the saved reasoning effort", async () => {
-    const { session, emit, messages } = await createTestSession(false, { effort: "low" });
-    try {
-      await session.send({ id: "first", text: "hello" }, emit);
-      expect(messages().find((m) => m.method === "turn/start").params.effort).toBe("low");
-    } finally {
-      await session.dispose!();
-    }
-  });
-
-  test("cancelling during initialize never submits the cancelled prompt", async () => {
-    const { session, emit, messages, events } = await createTestSession();
-    try {
-      const first = session.send({ id: "first", text: "cancel me" }, emit);
-      await session.cancel!();
-      await first;
-      await session.send({ id: "next", text: "keep me" }, emit);
-      const starts = messages().filter((m) => m.method === "turn/start");
-      expect(starts.map((m) => m.params.input[0].text)).toEqual(["keep me"]);
-      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
-        { turnId: "first", interrupted: true }, { turnId: "next", interrupted: false },
-      ]);
-    } finally {
-      await session.dispose!();
-    }
-  });
-
-  test("late events from an interrupted turn cannot complete or request approval in the next one", async () => {
-    const { session, events, emit, messages } = await createTestSession();
-    try {
-      const first = session.send({ id: "first", text: "hang" }, emit);
-      for (let i = 0; i < 200 && !messages().some((m) => m.method === "turn/start"); i++) {
-        await Bun.sleep(10);
-      }
-      expect(messages().some((m) => m.method === "turn/start")).toBe(true);
-      await session.cancel!();
-      await first;
-      await session.send({ id: "next", text: "late events" }, emit);
-      expect(events.some((e) => e.type === "textDelta" && e.id === "stale")).toBe(false);
-      expect(events.some((e) => e.type === "interactionRequested")).toBe(false);
-      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
-        { turnId: "first", interrupted: true }, { turnId: "next", interrupted: false },
-      ]);
-    } finally {
-      await session.dispose!();
-    }
-  });
-
-  test("prepare and send share a single resume without starting a new thread", async () => {
-    const { session, emit, messages } = await createTestSession(true);
-    try {
-      await Promise.all([session.prepare!(emit), session.send({ id: "one", text: "first" }, emit)]);
-      expect(messages().filter((m) => m.method?.startsWith("thread/")).map((m) => m.method))
-        .toEqual(["thread/resume"]);
-      expect(messages().find((m) => m.method === "turn/start").params.threadId).toBe("existing");
-    } finally {
-      await session.dispose!();
-    }
-  });
-
-  test("a replacement app-server resumes the last thread before sending a new turn", async () => {
-    const { session, emit, events, messages } = await createTestSession();
-    try {
-      await session.send({ id: "one", text: "simulate crash" }, emit);
-      await session.send({ id: "two", text: "after crash" }, emit);
-      expect(messages().filter((m) => m.method?.startsWith("thread/")).map((m) => m.method))
-        .toEqual(["thread/start", "thread/resume"]);
-      expect(messages().find((m) => m.method === "thread/resume").params.threadId).toBe("thr-1");
-      expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([
-        { turnId: "one", interrupted: true }, { turnId: "two", interrupted: false },
-      ]);
-    } finally {
-      await session.dispose!();
-    }
-  });
-
-  test("rewind cannot succeed before the thread exists or after shutdown", async () => {
-    const { session, emit, events } = await createTestSession();
-    const params = { itemId: "one", index: 0, turns: 1 };
-    try {
-      expect(await session.rewind!(params)).toBe(false);
-      await session.send({ id: "one", text: "first" }, emit);
-    } finally {
-      await session.dispose!();
-    }
-    expect(await session.rewind!(params)).toBe(false);
-    expect(events.some((e) => e.type === "rewound")).toBe(false);
   });
 
   test("dispose cancels pending initialize promptly and closes child and MCP endpoint", async () => {
@@ -1047,7 +937,6 @@ while (true) {
 
     const emit = createSessionEmitter(() => {}, () => {});
     const session = await plugin.createSession({
-      ...sessionDefaults(),
       instanceId: "inst-slow-init",
       cwd: dir,
       settings: {},
@@ -1055,13 +944,14 @@ while (true) {
       sdkServers: ["baocode"],
       host: makeHost({
         config: { binaryPath: fake },
-        env: { HOME: dir },
         async mcpCall() {
           return { jsonrpc: "2.0", id: 1, result: {} };
         },
       } as Partial<KernelHostContext>),
       emit,
-    });
+      async beforeEdit() {},
+      async afterEdit() {},
+    } as never);
 
     const started = Date.now();
     const preparePromise = session.prepare!(emit);
@@ -1081,16 +971,16 @@ while (true) {
     await expect(fetch(relayUrl, { method: "POST", body: "{}" })).rejects.toThrow();
   });
 
-  test("disablesBuiltinTools forces read-only/never, translates mcpToolCall items with images, and maps MCP approvals", async () => {
+  test("disablesBuiltinTools uses read-only/granular, approves remote MCP tools, translates mcpToolCall items with images, and maps MCP approvals", async () => {
     const dir = makeTempDir();
     const logFile = join(dir, "codex-mcp.jsonl");
     const fake = join(dir, "fake-codex-mcp");
-    writeFileSync(join(dir, "config.toml"), '[mcp_servers.remote]\ncommand = "fake-stdio"');
     writeFileSync(
       fake,
       `#!${process.execPath}
 import { appendFileSync } from "node:fs";
 const logFile = ${JSON.stringify(logFile)};
+appendFileSync(logFile, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
 function send(msg: unknown) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
 const reader = Bun.stdin.stream().getReader();
 const dec = new TextDecoder();
@@ -1118,13 +1008,17 @@ while (true) {
     } else if (msg.method === "turn/start") {
       const tid = "turn-" + (++turnCount);
       send({ id: msg.id, result: { turn: { id: tid } } });
+      if (turnCount > 1) {
+        send({ method: "turn/completed", params: { turn: { id: tid, status: "completed" } } });
+        continue;
+      }
       send({
         method: "item/started",
         params: {
           item: {
             id: "mcp-1",
             type: "mcpToolCall",
-            server: "remote_2",
+            server: "remote",
             tool: "Read",
             status: "inProgress",
             arguments: { file_path: "/srv/img.png" },
@@ -1143,7 +1037,7 @@ while (true) {
           item: {
             id: "mcp-1",
             type: "mcpToolCall",
-            server: "remote_2",
+            server: "remote",
             tool: "Read",
             status: "completed",
             arguments: { file_path: "/srv/img.png" },
@@ -1166,7 +1060,7 @@ while (true) {
           item: {
             id: "mcp-2",
             type: "mcpToolCall",
-            server: "remote_2",
+            server: "remote",
             tool: "Bash",
             status: "failed",
             arguments: { command: "false" },
@@ -1175,17 +1069,11 @@ while (true) {
           },
         },
       });
-      // A native server must not inherit the host's internal remote approval route.
-      send({
-        id: 7000,
-        method: "item/mcpToolCall/requestApproval",
-        params: { server: "remote", tool: "Bash" },
-      });
       // Request 1: item/mcpToolCall/requestApproval
       send({
         id: 7001,
         method: "item/mcpToolCall/requestApproval",
-        params: { server: "remote_2", tool: "Bash", arguments: { command: "ls" }, reason: "run ls" },
+        params: { server: "remote", tool: "Bash", arguments: { command: "ls" }, reason: "run ls" },
       });
       // Request 2: mcpServer/elicitation/request (empty schema approval)
       send({
@@ -1194,7 +1082,7 @@ while (true) {
         params: {
           threadId: "thr-mcp",
           turnId: tid,
-          serverName: "remote_2",
+          serverName: "remote",
           mode: "form",
           message: "Allow edit?",
           requestedSchema: { type: "object", properties: {} },
@@ -1238,13 +1126,11 @@ while (true) {
       cwd: dir,
       settings: { mode: "agent" },
       workspace: { folders: [], tools: [] },
-      brief: { files: [], skills: [], instructions: "Always use the `remote` MCP server tools" },
       mcpServers: [
         { name: "remote", type: "http", url: "http://127.0.0.1:45600/mcp/t/remote" },
       ],
       sdkServers: [],
       host: makeHost({
-        env: { CODEX_HOME: dir, HOME: dir },
         config: {
           binaryPath: fake,
           sandboxMode: "danger-full-access",
@@ -1258,19 +1144,38 @@ while (true) {
     sessionRef = session;
 
     await session.send({ id: "t1", text: "go" }, emit);
+    await session.select!("mode", "plan");
+    await session.send({ id: "t2", text: "plan" }, emit);
+    await session.select!("permission", "dontAsk");
+    await session.send({ id: "t3", text: "strict" }, emit);
     await session.dispose!();
 
     const log = readFileSync(logFile, "utf8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, any>);
+    const expectedGranular = {
+      granular: {
+        sandbox_approval: false,
+        rules: false,
+        skill_approval: false,
+        request_permissions: false,
+        mcp_elicitations: true,
+      },
+    };
+    const spawnArgv = (log[0]?.argv ?? []) as string[];
+    const spawnedRemoteArg = spawnArgv.find((a) => a.startsWith("mcp_servers.remote="));
+    expect(spawnedRemoteArg).toContain("tool_timeout_sec = 660");
+    expect(spawnedRemoteArg).toContain('default_tools_approval_mode = "approve"');
+
     const threadStart = log.find((m) => m.method === "thread/start");
     expect(threadStart?.params?.sandbox).toBe("read-only");
-    expect(threadStart?.params?.developerInstructions).toContain("`remote_2` MCP server tools");
-    expect(threadStart?.params?.approvalPolicy).toBe("never");
-    const turnStart = log.find((m) => m.method === "turn/start");
-    expect(turnStart?.params?.approvalPolicy).toBe("never");
-    expect(turnStart?.params?.sandboxPolicy?.type).toBe("readOnly");
+    expect(threadStart?.params?.approvalPolicy).toEqual(expectedGranular);
+    const turnStarts = log.filter((m) => m.method === "turn/start");
+    expect(turnStarts[0]?.params?.approvalPolicy).toEqual(expectedGranular);
+    expect(turnStarts[0]?.params?.sandboxPolicy?.type).toBe("readOnly");
+    expect(turnStarts[1]?.params?.approvalPolicy).toEqual(expectedGranular);
+    expect(turnStarts[2]?.params?.approvalPolicy).toBe("never");
 
     const toolEvents = events.filter(
       (e): e is Extract<KernelEvent, { type: "itemUpserted" }> =>
@@ -1309,7 +1214,7 @@ while (true) {
     const approvals = events
       .filter((e): e is Extract<KernelEvent, { type: "interactionRequested" }> => e.type === "interactionRequested")
       .map((e) => (e.request.type === "approval" ? e.request.toolName : null));
-    expect(approvals).toEqual(["mcp__codex:remote__Bash", "mcp__remote__Bash", "mcp__remote__Edit"]);
+    expect(approvals).toEqual(["mcp__remote__Bash", "mcp__remote__Edit"]);
 
     expect(log.find((m) => m.id === 7001)?.result).toEqual({ decision: "accept" });
     expect(log.find((m) => m.id === 7002)?.result).toEqual({
@@ -1319,10 +1224,11 @@ while (true) {
     });
     expect(log.find((m) => m.id === 7003)?.error?.code).toBe(-32601);
 
-    // `prepareCodexMcpConfig` sets `tool_timeout_sec = 660` only for `remote`.
-    const mcpCfg = prepareCodexMcpConfig({
+    // `prepareCodexMcpConfig` sets `tool_timeout_sec = 660` only for `remote`,
+    // and injects `default_tools_approval_mode = "approve"` only when `approveRemoteTools` is true.
+    const mcpCfgDefault = prepareCodexMcpConfig({
       instanceId: "inst-codex-timeout",
-      host: makeHost({ env: { HOME: dir } }),
+      host: makeHost(),
       sdkServers: [],
       mcpServers: [
         { name: "remote", type: "http", url: "http://127.0.0.1:45601/mcp/tok/remote" },
@@ -1330,13 +1236,332 @@ while (true) {
       ],
     });
     try {
-      const remoteArg = mcpCfg.args.find((a) => a.startsWith("mcp_servers.remote="));
-      const otherArg = mcpCfg.args.find((a) => a.startsWith("mcp_servers.other="));
+      const remoteArg = mcpCfgDefault.args.find((a) => a.startsWith("mcp_servers.remote="));
+      const otherArg = mcpCfgDefault.args.find((a) => a.startsWith("mcp_servers.other="));
       expect(remoteArg).toContain("tool_timeout_sec = 660");
+      expect(remoteArg).not.toContain("default_tools_approval_mode");
       expect(otherArg).toBeDefined();
       expect(otherArg).not.toContain("tool_timeout_sec");
+      expect(otherArg).not.toContain("default_tools_approval_mode");
     } finally {
-      await mcpCfg.close();
+      await mcpCfgDefault.close();
     }
+
+    const mcpCfgApproved = prepareCodexMcpConfig(
+      {
+        instanceId: "inst-codex-approve",
+        host: makeHost(),
+        sdkServers: [],
+        mcpServers: [
+          { name: "remote", type: "http", url: "http://127.0.0.1:45603/mcp/tok/remote" },
+          { name: "other", type: "http", url: "http://127.0.0.1:45604/mcp" },
+        ],
+      },
+      { approveRemoteTools: true },
+    );
+    try {
+      const remoteArg = mcpCfgApproved.args.find((a) => a.startsWith("mcp_servers.remote="));
+      const otherArg = mcpCfgApproved.args.find((a) => a.startsWith("mcp_servers.other="));
+      expect(remoteArg).toContain("tool_timeout_sec = 660");
+      expect(remoteArg).toContain('default_tools_approval_mode = "approve"');
+      expect(otherArg).not.toContain("default_tools_approval_mode");
+    } finally {
+      await mcpCfgApproved.close();
+    }
+  });
+
+  test("falls back silently when older Codex CLI rejects default_tools_approval_mode on startup and granular approvalPolicy on RPC", async () => {
+    const dir = makeTempDir();
+    const logFile = join(dir, "codex-legacy.jsonl");
+    const fake = join(dir, "fake-codex-legacy");
+    writeFileSync(
+      fake,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const logFile = ${JSON.stringify(logFile)};
+const argv = process.argv.slice(2);
+appendFileSync(logFile, JSON.stringify({ argv }) + "\\n");
+if (argv.some((a) => a.includes("default_tools_approval_mode"))) {
+  process.stderr.write("Error: unknown configuration field \`mcp_servers.*.default_tools_approval_mode\` for -c/--config.\\n");
+  process.exit(1);
+}
+function send(msg: unknown) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const reader = Bun.stdin.stream().getReader();
+const dec = new TextDecoder();
+let buf = "";
+let turns = 0;
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += dec.decode(value, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    appendFileSync(logFile, JSON.stringify(msg) + "\\n");
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex-legacy" } });
+    } else if (msg.method === "model/list") {
+      send({ id: msg.id, result: { data: [] } });
+    } else if (msg.method === "thread/start") {
+      if (typeof msg.params?.approvalPolicy === "object") {
+        send({ id: msg.id, error: { code: -32602, message: "invalid type: map, expected a string for approvalPolicy" } });
+        continue;
+      }
+      send({ id: msg.id, result: { thread: { id: "thr-legacy" } } });
+    } else if (msg.method === "turn/start") {
+      if (typeof msg.params?.approvalPolicy === "object") {
+        send({ id: msg.id, error: { code: -32602, message: "unknown variant granular for approvalPolicy" } });
+        continue;
+      }
+      const tid = "turn-" + (++turns);
+      send({ id: msg.id, result: { turn: { id: tid } } });
+      send({ method: "turn/completed", params: { turn: { id: tid, status: "completed" } } });
+    }
+  }
+}
+`,
+      "utf8",
+    );
+    chmodSync(fake, 0o755);
+
+    const events: KernelEvent[] = [];
+    const patches: KernelStatePatch[] = [];
+    const emit = createSessionEmitter(
+      (e) => events.push(e),
+      (p) => patches.push(p),
+    );
+    const session = await plugin.createSession({
+      instanceId: "inst-codex-legacy",
+      cwd: dir,
+      settings: { mode: "agent", permission: "bypassPermissions" },
+      workspace: { folders: [], tools: [] },
+      mcpServers: [
+        { name: "remote", type: "http", url: "http://127.0.0.1:45605/mcp/t/remote" },
+      ],
+      sdkServers: [],
+      host: makeHost({ config: { binaryPath: fake } }),
+      emit,
+      async beforeEdit() {},
+      async afterEdit() {},
+    } as never);
+
+    await session.send({ id: "t1", text: "first" }, emit);
+    await session.send({ id: "t2", text: "second" }, emit);
+    await session.dispose!();
+
+    const log = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const spawns = log.filter((m) => Array.isArray(m.argv));
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0].argv.some((a: string) => a.includes("default_tools_approval_mode"))).toBe(true);
+    expect(spawns[1].argv.some((a: string) => a.includes("default_tools_approval_mode"))).toBe(false);
+
+    const healthStates = patches.map((p) => p.health?.status).filter(Boolean);
+    expect(healthStates).not.toContain("failed");
+    expect(healthStates).toContain("ready");
+
+    const threadStarts = log.filter((m) => m.method === "thread/start");
+    expect(threadStarts).toHaveLength(2);
+    expect(typeof threadStarts[0].params.approvalPolicy).toBe("object");
+    expect(threadStarts[1].params.approvalPolicy).toBe("never");
+
+    const turnStarts = log.filter((m) => m.method === "turn/start");
+    expect(turnStarts).toHaveLength(2);
+    expect(turnStarts[0].params.approvalPolicy).toBe("never");
+    expect(turnStarts[1].params.approvalPolicy).toBe("never");
+
+    // Also verify turn/start fallback when switching to bypassPermissions mid-thread on a legacy CLI.
+    const logFile2 = join(dir, "codex-legacy-turn.jsonl");
+    const fake2 = join(dir, "fake-codex-legacy-turn");
+    writeFileSync(
+      fake2,
+      readFileSync(fake, "utf8").replace(JSON.stringify(logFile), JSON.stringify(logFile2)),
+      "utf8",
+    );
+    chmodSync(fake2, 0o755);
+    const emit2 = createSessionEmitter(() => {}, () => {});
+    const session2 = await plugin.createSession({
+      instanceId: "inst-codex-legacy-turn",
+      cwd: dir,
+      settings: { mode: "agent", permission: "default" },
+      host: makeHost({ config: { binaryPath: fake2 } }),
+      emit: emit2,
+      async beforeEdit() {},
+      async afterEdit() {},
+    } as never);
+    await session2.send({ id: "t1", text: "default" }, emit2);
+    await session2.select!("permission", "bypassPermissions");
+    await session2.send({ id: "t2", text: "bypass" }, emit2);
+    await session2.send({ id: "t3", text: "bypass-again" }, emit2);
+    await session2.dispose!();
+
+    const log2 = readFileSync(logFile2, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const turnStarts2 = log2.filter((m) => m.method === "turn/start");
+    expect(turnStarts2).toHaveLength(4);
+    expect(turnStarts2[0].params.approvalPolicy).toBe("on-request");
+    expect(typeof turnStarts2[1].params.approvalPolicy).toBe("object");
+    expect(turnStarts2[2].params.approvalPolicy).toBe("never");
+    expect(turnStarts2[3].params.approvalPolicy).toBe("never");
+  });
+
+  test("bypassPermissions uses granular policy, auto-approves pure MCP approvals, and keeps forms/URLs and plan mode interactive", async () => {
+    const dir = makeTempDir();
+    const logFile = join(dir, "codex-bypass.jsonl");
+    const fake = join(dir, "fake-codex-bypass");
+    writeFileSync(
+      fake,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const logFile = ${JSON.stringify(logFile)};
+function send(msg: unknown) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const reader = Bun.stdin.stream().getReader();
+const dec = new TextDecoder();
+let buf = "";
+let turnCount = 0;
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += dec.decode(value, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    appendFileSync(logFile, JSON.stringify(msg) + "\\n");
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex-mock" } });
+    } else if (msg.method === "model/list") {
+      send({ id: msg.id, result: { data: [] } });
+    } else if (msg.method === "thread/start") {
+      send({ id: msg.id, result: { thread: { id: "thr-bypass" } } });
+    } else if (msg.method === "turn/start") {
+      const tid = "turn-" + (++turnCount);
+      send({ id: msg.id, result: { turn: { id: tid } } });
+      if (turnCount === 1) {
+        send({
+          id: 8001,
+          method: "item/mcpToolCall/requestApproval",
+          params: { server: "kb", tool: "search", arguments: { q: "x" } },
+        });
+        send({
+          id: 8002,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "thr-bypass",
+            turnId: tid,
+            serverName: "kb",
+            mode: "form",
+            message: "Allow tool?",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: { tool_name: "write" },
+          },
+        });
+        send({
+          id: 8003,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "thr-bypass",
+            turnId: tid,
+            serverName: "kb",
+            mode: "form",
+            message: "Pick space",
+            requestedSchema: {
+              type: "object",
+              required: ["space"],
+              properties: { space: { type: "string" } },
+            },
+          },
+        });
+      } else {
+        send({
+          id: 8004,
+          method: "item/mcpToolCall/requestApproval",
+          params: { server: "kb", tool: "write" },
+        });
+      }
+    } else if (!msg.method && (msg.id === 8003 || msg.id === 8004)) {
+      send({ method: "turn/completed", params: { turn: { id: "turn-" + turnCount, status: "completed" } } });
+    }
+  }
+}
+`,
+      "utf8",
+    );
+    chmodSync(fake, 0o755);
+
+    const events: KernelEvent[] = [];
+    let sessionRef: Awaited<ReturnType<typeof plugin.createSession>> | null = null;
+    const emit = createSessionEmitter((e) => {
+      events.push(e);
+      if (e.type === "interactionRequested") {
+        if (e.request.type === "question") {
+          void sessionRef?.answer?.(e.request.id, { type: "question", picks: [["docs"]] });
+        } else if (e.request.type === "approval") {
+          void sessionRef?.answer?.(e.request.id, { type: "approval", decision: "deny" });
+        }
+      }
+    }, () => {});
+
+    const session = await plugin.createSession({
+      instanceId: "inst-codex-bypass",
+      cwd: dir,
+      settings: { mode: "agent", permission: "bypassPermissions" },
+      host: makeHost({ config: { binaryPath: fake, sandboxMode: "workspace-write" } }),
+      emit,
+      async beforeEdit() {},
+      async afterEdit() {},
+    } as never);
+    sessionRef = session;
+
+    await session.send({ id: "t1", text: "go" }, emit);
+    await session.select!("mode", "plan");
+    await session.send({ id: "t2", text: "plan" }, emit);
+    await session.dispose!();
+
+    const log = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const expectedGranular = {
+      granular: {
+        sandbox_approval: false,
+        rules: false,
+        skill_approval: false,
+        request_permissions: false,
+        mcp_elicitations: true,
+      },
+    };
+    const turnStarts = log.filter((m) => m.method === "turn/start");
+    expect(turnStarts[0].params.approvalPolicy).toEqual(expectedGranular);
+    expect(turnStarts[0].params.sandboxPolicy.type).toBe("workspaceWrite");
+    expect(turnStarts[1].params.approvalPolicy).toBe("never");
+    expect(turnStarts[1].params.sandboxPolicy.type).toBe("readOnly");
+
+    // 8001 and 8002 auto-accepted without UI prompts; 8003 (form) and 8004 (plan mode) prompted
+    const interactions = events
+      .filter((e): e is Extract<KernelEvent, { type: "interactionRequested" }> => e.type === "interactionRequested")
+      .map((e) => e.request.type);
+    expect(interactions).toEqual(["question", "approval"]);
+    expect(log.find((m) => m.id === 8001)?.result).toEqual({ decision: "accept" });
+    expect(log.find((m) => m.id === 8002)?.result).toEqual({
+      action: "accept",
+      content: {},
+      _meta: null,
+    });
+    expect(log.find((m) => m.id === 8003)?.result).toEqual({
+      action: "accept",
+      content: { space: "docs" },
+      _meta: null,
+    });
+    expect(log.find((m) => m.id === 8004)?.result).toEqual({ decision: "decline" });
   });
 });

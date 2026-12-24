@@ -1,7 +1,4 @@
 import { timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import {
   buildMcpEnvBindings,
   resolveSessionMcpServers,
@@ -53,7 +50,6 @@ export function formatTomlKey(key: string): string {
 }
 
 function sanitizeCodexKeyBase(name: string): string {
-  if (VALID_CODEX_MCP_NAME.test(name)) return name;
   return (
     name
       .replace(/[^A-Za-z0-9_-]+/g, "_")
@@ -61,31 +57,17 @@ function sanitizeCodexKeyBase(name: string): string {
   );
 }
 
-function nativeCodexServerNames({ env, platform }: KernelSessionContext["host"], cwd = "."): string[] {
-  const home = platform === "windows" || platform === "win32"
-    ? env.USERPROFILE || env.HOME
-    : env.HOME || env.USERPROFILE;
-  const dir = env.CODEX_HOME?.trim() || join(home || homedir(), ".codex");
-  try {
-    const config = Bun.TOML.parse(readFileSync(resolve(cwd, dir, "config.toml"), "utf8"));
-    return "mcp_servers" in config ? Object.keys(config.mcp_servers ?? {}) : [];
-  } catch {
-    // Missing config is normal; leave configuration diagnostics to Codex.
-    return [];
-  }
-}
-
 /**
  * Assigns collision-free Codex MCP server keys matching Codex's strict
  * `^[A-Za-z0-9_-]+$` validation (also valid TOML bare keys). Exact valid names
  * are reserved first so sanitized names cannot steal them.
  */
-function assignCodexServerKeys(names: readonly string[], nativeNames: string[]): Map<string, string> {
+function assignCodexServerKeys(names: readonly string[]): Map<string, string> {
   const assigned = new Map<string, string>();
-  const used = new Set(nativeNames);
+  const used = new Set<string>();
 
   for (const name of names) {
-    if (!used.has(name) && VALID_CODEX_MCP_NAME.test(name)) {
+    if (!assigned.has(name) && VALID_CODEX_MCP_NAME.test(name)) {
       assigned.set(name, name);
       used.add(name);
     }
@@ -232,16 +214,28 @@ function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
  * Resolves `ctx.mcpServers` and `ctx.sdkServers` into Codex CLI `-c` inline
  * table overrides and companion environment variables.
  *
- * - Codex merges inline tables with config.toml. Reserve its keys so a bridge's
- *   `url` never combines with a native server's `command`.
+ * - Uses inline table overrides (`mcp_servers.<key>={...}`) so each bridged
+ *   server cleanly replaces any colliding entry from `~/.codex/config.toml`
+ *   without merging `url` with a pre-existing `command` or mutating disk config.
  * - Keeps bearer tokens and other HTTP header values strictly in environment
  *   variables (`bearer_token_env_var` and `env_http_headers`), never in argv.
  * - When a loopback server URL embeds its bearer token in the path (such as
  *   BaoCode's `/mcp/<token>/<name>` endpoints), exposes a token-free loopback
  *   relay path so the bearer token is also absent from CLI argv.
  */
+export interface PrepareCodexMcpOptions {
+  /**
+   * When true (remote workspaces with builtin tools disabled), injects
+   * `default_tools_approval_mode = "approve"` on the host `remote` MCP server
+   * so Codex delegates authorization to BaoCode's RemoteMcpServer instead of
+   * rejecting tool calls under `never` / read-only approval policies.
+   */
+  approveRemoteTools?: boolean;
+}
+
 export function prepareCodexMcpConfig(
-  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host" | "cwd">,
+  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host">,
+  options?: PrepareCodexMcpOptions,
 ): CodexMcpConfig {
   const resolved = resolveSessionMcpServers(ctx);
   if (resolved.servers.length === 0) {
@@ -257,10 +251,7 @@ export function prepareCodexMcpConfig(
   try {
     const { bindings, env } = buildMcpEnvBindings(resolved.servers);
     const usedEnvVars = new Set(Object.keys(env));
-    const serverKeys = assignCodexServerKeys(
-      resolved.servers.map((s) => s.name),
-      nativeCodexServerNames(ctx.host, ctx.cwd),
-    );
+    const serverKeys = assignCodexServerKeys(resolved.servers.map((s) => s.name));
 
     const relayRoutes = new Map<string, RelayRoute>();
     const relayPathByIndex = new Map<number, string>();
@@ -300,6 +291,9 @@ export function prepareCodexMcpConfig(
       if (server.name === "remote") {
         // Match remote bash's 600s cap plus RPC overhead (Codex defaults to 60s).
         fields.push(`tool_timeout_sec = 660`);
+        if (options?.approveRemoteTools) {
+          fields.push(`default_tools_approval_mode = "approve"`);
+        }
       }
       if (envVar) {
         fields.push(`bearer_token_env_var = ${formatTomlString(envVar)}`);
