@@ -52,10 +52,10 @@ import {
   readLastModels,
   saveLastModels,
 } from "./models.ts";
-import { codexAccountsHandler, resolveCodexHomeForAccount } from "./accounts.ts";
+import { resolveCodexHomeForAccount } from "./accounts.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
-import { prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
+import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
 import {
   GOAL_CHECK_SYSTEM,
   GOAL_CHECK_TIMEOUT_MS,
@@ -429,7 +429,6 @@ export const CODEX_CAPABILITIES = [
   "mcp",
   "subagents",
   "quota",
-  "accounts",
   "auxiliary",
   "remote",
   "auth",
@@ -1933,7 +1932,18 @@ class CodexSession implements KernelSession {
     const brief = this.ctx.brief;
     if (!brief) return null;
     const ownPrompt = brief.ownPrompt ?? this.ctx.workspace?.ownPrompt;
+    // Codex calls the host's server by an alias where the user has a `remote`.
+    const remote = this.mcpConfig?.serverKeys.get("remote");
+    if (remote && remote !== "remote" && this.disablesBuiltinTools) {
+      const rename = (s?: string) => s?.replaceAll("`remote` MCP", `\`${remote}\` MCP`);
+      return { ...brief, ownPrompt, systemPrompt: rename(brief.systemPrompt), instructions: rename(brief.instructions) };
+    }
     return ownPrompt === brief.ownPrompt ? brief : { ...brief, ownPrompt };
+  }
+
+  private mcpServerName(value: unknown): string | undefined {
+    const key = nonEmptyCodexString(value);
+    return key && codexServerName(this.mcpConfig?.serverKeys, key);
   }
 
   private async closeMcpConfig(expected?: CodexMcpConfig): Promise<void> {
@@ -2248,6 +2258,13 @@ class CodexSession implements KernelSession {
                 this.declineAuxRequest(attemptClient, id, method);
                 return;
               }
+              const reqTurnId =
+                nonEmptyCodexString(params.turnId) ?? nonEmptyCodexString(params.turn_id);
+              if (reqTurnId && this.finishedIds.has(reqTurnId)) {
+                // Of a turn the user stopped: not to be asked in the next one.
+                attemptClient.respondError(id, -32600, "Turn is no longer active");
+                return;
+              }
               if (this.interactions && this.activeTurnId) {
                 this.interactions.request(id, method, params);
               } else {
@@ -2345,6 +2362,7 @@ class CodexSession implements KernelSession {
           !this.diffTurn &&
           this.selectedMode === "agent" &&
           this.selectedPermission === "bypassPermissions",
+        (key) => codexServerName(mcpConfig.serverKeys, key),
       );
       this.mcpStatus = new CodexMcpStatus(
         this.ctx,
@@ -3372,7 +3390,7 @@ class CodexSession implements KernelSession {
       case "mcpToolCall": {
         const merged = { ...(this.mcpToolCalls.get(id) ?? {}), ...item };
         this.emitMcpToolCallItem(id, merged, true);
-        const server = nonEmptyCodexString(merged.server) ?? "mcp";
+        const server = this.mcpServerName(merged.server) ?? "mcp";
         const tool = nonEmptyCodexString(merged.tool) ?? "tool";
         const statusRaw = nonEmptyCodexString(merged.status) ?? "completed";
         const { output } = extractCodexMcpContent(merged.result);
@@ -3457,7 +3475,7 @@ class CodexSession implements KernelSession {
   }
 
   private emitMcpToolCallItem(id: string, item: Record<string, unknown>, completed: boolean): void {
-    const server = nonEmptyCodexString(item.server) ?? "mcp";
+    const server = this.mcpServerName(item.server) ?? "mcp";
     const tool = nonEmptyCodexString(item.tool) ?? "tool";
     const fullName = `mcp__${server}__${tool}`;
     const rawArgs = item.arguments;
@@ -3674,7 +3692,9 @@ export default defineKernel({
   capabilities: [...CODEX_CAPABILITIES],
   checkHealth: checkCodexHealth,
   ...codexStatusHooks,
-  accounts: codexAccountsHandler,
+  // No `accounts`: the host asks for them as the first session starts, and
+  // accounts.ts then moves the user off ~/.codex to a copy of its login and
+  // config.toml, away from their threads.
   getModels,
   auxiliaryPrompt,
   catalog: {

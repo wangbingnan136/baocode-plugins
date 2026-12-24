@@ -98,6 +98,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
     const spawnSpec = resolveCodexSpawnCommand(executable, ["--version"], { env: ctx.env });
     const mergedEnv = spawnSpec.env ? { ...ctx.env, ...spawnSpec.env } : ctx.env;
     proc = Bun.spawn([spawnSpec.command, ...spawnSpec.args], {
+      detached: process.platform !== "win32",
       env: cleanSpawnEnv(mergedEnv),
       stdin: "ignore",
       stdout: "pipe",
@@ -113,23 +114,27 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
     };
   }
 
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // Ignore already-exited process.
-    }
-  }, VERSION_TIMEOUT_MS);
-
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    // The deadline covers both output pipes, even when the launcher exits first.
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), VERSION_TIMEOUT_MS);
+    });
+    const result = await Promise.race([
+      Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]),
+      timeout,
     ]);
-    if (timedOut) {
+    if (!result) {
+      try {
+        if (process.platform === "win32") proc.kill("SIGKILL");
+        else process.kill(-proc.pid, "SIGKILL");
+      } catch {
+        // The probe may already have exited.
+      }
       return {
         status: "failed",
         message: `${BINARY} --version timed out`,
@@ -137,6 +142,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
         loginHint: LOGIN_HINT,
       };
     }
+    const [stdout, stderr, code] = result;
     const output = (stdout || stderr).trim();
     if (code !== 0) {
       return {

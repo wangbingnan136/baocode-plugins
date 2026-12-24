@@ -53,16 +53,23 @@ servers may omit background tasks or reject isolated auxiliary requests.
 Codex collaboration uses native subagent events. Antigravity-specific swarm files
 and the Claude stream transport are not part of this plugin.
 
+## In DioCode
+
+DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocode.test.ts` and the repository's `health.test.ts`:
+
+- **No accounts.** BaoCode copies the login and `config.toml` into the plugin's folder as the first session starts, and runs Codex there: without the user's threads and later settings, and with two copies of one login, which can sign each other out. Here `~/.codex` (or `CODEX_HOME`) stays the one in use. `src/accounts.ts` is kept as upstream has it, and not offered.
+- **The user's MCP servers keep their names.** A bridged server of the same name gets a free suffix (`blender_2`) instead of taking its place. The app shows the user's own as `codex:<name>`, so that it is never approved as the app's.
+- **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
+- **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
+
 ## Verification
 
-From the BaoCode repository root, with Bun and project dependencies available:
+From this repository's root, with Bun 1.4.2 and the app's checkout in `../baocode`:
 
 ```sh
-(cd kernels && bun test --timeout 15000 plugins/codex host sdk)
-dart run tool/bundle_kernel_host.dart --check
-dart run tool/publish_plugins.dart --no-sign --smoke --out /tmp/baocode-plugins
-bun kernels/plugins/codex/test/live.ts --replay
-bun kernels/plugins/codex/test/live.ts --codex /absolute/path/to/codex
+bun test --timeout 15000 codex health.test.ts smoke.test.ts catalog.test.ts
+bun codex/test/live.ts --replay
+bun codex/test/live.ts --codex /absolute/path/to/codex
 ```
 
 The regular suite includes real subprocess pipes, scripted RPC responses and

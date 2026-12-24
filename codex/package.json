@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-codex",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "BaoCode kernel plugin for OpenAI Codex CLI (native app-server JSON-RPC)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -19,6 +19,7 @@
   "baocode": {
     "type": "kernel",
     "apiVersion": 2,
+    "minAppVersion": "0.8.0",
     "id": "codex",
     "label": "Codex",
     "description": {
@@ -49,7 +50,6 @@
       "mcp",
       "subagents",
       "quota",
-      "accounts",
       "auxiliary",
       "remote",
       "auth",
@@ -61,20 +61,6 @@
       "windows",
       "linux"
     ],
-    "accounts": {
-      "strategies": [
-        "manual",
-        "fill-first",
-        "round-robin",
-        "most-remaining"
-      ],
-      "defaultStrategy": "manual",
-      "canToggle": true,
-      "canActivate": true,
-      "canRename": true,
-      "canReorder": true,
-      "supportsConcurrent": true
-    },
     "supportsRemote": true,
     "cli": {
       "binary": "codex",

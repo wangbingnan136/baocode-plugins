@@ -26,6 +26,7 @@ export function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHost
     onConfigUpdated() { return () => {}; },
     reportActionProgress() {},
     reportQuotaUpdated() {},
+    reportAccountsUpdated() {},
     reportStatusUpdated() {},
     reportModelsUpdated() {},
     async promptInput() { return null; },

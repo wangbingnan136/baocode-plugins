@@ -192,6 +192,7 @@ export class CodexInteractions {
     private readonly canGrantPermissions: () => boolean = () => true,
     private readonly openUrl?: (url: string) => Promise<boolean>,
     private readonly autoApproveMcp: () => boolean = () => false,
+    private readonly serverName: (key: string) => string = (key) => key,
   ) {}
 
   /** v2 approval requests refer to the proposed patch only by itemId. */
@@ -213,7 +214,8 @@ export class CodexInteractions {
     );
     const invalid = () => this.client.respondError(rpcId, -32602, `Invalid params for ${method}`);
     const reason = text(params.reason);
-    const server = text(params.serverName ?? params.server);
+    const serverKey = text(params.serverName ?? params.server);
+    const server = serverKey && this.serverName(serverKey);
 
     if (method === "item/tool/requestUserInput" || method === "tool/requestUserInput") {
       if (!Array.isArray(params.questions) || !params.questions.length) return invalid();

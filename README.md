@@ -71,11 +71,11 @@ Tests need the BaoCode checkout next to this folder (`../baocode`): the plugins 
 bun test
 ```
 
-`smoke.test.ts` checks each agent kernel against the app as released, `../baocode/assets/kernel_host`: it starts through the runner, and imports nothing its `sdk.js` and `acp.js` lack. Nothing ties a plugin to an app version, and every installed app takes `main`, so a change here must keep working on apps without the newest host: read what a new host sends only when it is there. CI runs all of it against diocode's `main` on every push.
+`smoke.test.ts` checks each agent kernel against the app as released, `../baocode/assets/kernel_host`: it starts through the runner, and imports nothing its `sdk.js` and `acp.js` lack. Every installed app takes `main`, so a change here must keep working on apps without the newest host: read what a new host sends only when it is there. A plugin that cannot do without it says so with `minAppVersion` in its `baocode` manifest: DioCode 0.6.0 and later refuse it on an older app and keep the version installed. 0.5.0 and earlier do not know the field, and an update there breaks the plugin. CI runs all of it against diocode's `main` on every push.
 
 ## Taking upstream's plugin changes
 
-The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`); there upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
+The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), and Codex's up to 2.0.17 (its 0.2.8); in 2.0.15 upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
 
 ```sh
 # in ../baocode
@@ -86,6 +86,8 @@ git am /tmp/upstream-plugins/*.patch
 ```
 
 Then raise the version of each plugin they change, and the commit above to the last one taken.
+
+Codex is upstream's own files with a few changes on them: take a new version whole, then `codex/test/diocode.test.ts` and `health.test.ts` say what is missing.
 
 Upstream's `kernels/catalog.json` is not part of that; copy new entries into `catalog.json` by hand, with the `source` above.
 

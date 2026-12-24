@@ -176,6 +176,7 @@ export class CodexClient {
     const spawnSpec = resolveCodexSpawnCommand(opts.executable, rawArgs, { env: opts.env });
     const mergedEnv = spawnSpec.env ? { ...opts.env, ...spawnSpec.env } : opts.env;
     this.proc = Bun.spawn([spawnSpec.command, ...spawnSpec.args], {
+      detached: process.platform !== "win32",
       ...(opts.cwd && existsSync(opts.cwd) ? { cwd: opts.cwd } : {}),
       env: cleanEnv(mergedEnv),
       stdin: "pipe",
@@ -255,19 +256,21 @@ export class CodexClient {
     } catch {
       // Already closed.
     }
+    this.signal("SIGTERM");
+    if (!(await settledWithin(this.proc.exited, EXIT_GRACE_MS))) this.signal("SIGKILL");
+    await settledWithin(this.exited, EXIT_GRACE_MS);
+    // A launcher can be gone while a child of it still holds the RPC pipes.
+    if (process.platform !== "win32") this.signal("SIGKILL");
+  }
+
+  /** To Codex and what it started; nothing where they are gone. */
+  private signal(signal: "SIGTERM" | "SIGKILL"): void {
     try {
-      this.proc.kill("SIGTERM");
+      if (process.platform === "win32") this.proc.kill(signal);
+      else process.kill(-this.proc.pid, signal);
     } catch {
       // Already exited.
     }
-    if (!(await settledWithin(this.proc.exited, EXIT_GRACE_MS))) {
-      try {
-        this.proc.kill("SIGKILL");
-      } catch {
-        // The process exited during the grace period.
-      }
-    }
-    await settledWithin(this.exited, EXIT_GRACE_MS);
   }
 
   private async write(message: Record<string, unknown>, requestId?: RpcId): Promise<void> {

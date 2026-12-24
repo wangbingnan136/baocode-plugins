@@ -5,7 +5,7 @@ import type {
   SessionEmitter,
 } from "@baocode/kernel-sdk";
 import { CodexRpcError, type CodexClient } from "./client.ts";
-import type { CodexMcpConfig } from "./mcp.ts";
+import { codexServerName, type CodexMcpConfig } from "./mcp.ts";
 
 const QUERY_TIMEOUT_MS = 3_000;
 type Fields = Record<string, unknown>;
@@ -55,7 +55,7 @@ export class CodexMcpStatus {
   constructor(
     private readonly ctx: KernelSessionContext,
     private readonly client: CodexClient,
-    config: CodexMcpConfig,
+    private readonly config: CodexMcpConfig,
     private readonly threadId: () => string | null,
     private readonly emit: () => SessionEmitter,
   ) {
@@ -67,7 +67,7 @@ export class CodexMcpStatus {
   }
 
   private decode(key: string, row: Fields): Server {
-    const name = this.names.get(key) ?? key;
+    const name = codexServerName(this.config.serverKeys, key);
     const status = statusOf(row);
     const scope = this.names.has(key)
       ? this.ctx.sdkServers?.includes(name) ? "sdk" : "host"
