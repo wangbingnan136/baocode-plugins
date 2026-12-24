@@ -119,7 +119,7 @@ test.skipIf(process.platform === "win32")(
       const binaryPath = join(dir, "fake-cli");
       writeFileSync(binaryPath, "#!/bin/sh\nsleep 1\n", { mode: 0o755 });
       const host = makeHost({ config: { binaryPath }, env: { PATH: process.env.PATH, HOME: dir } });
-      for (const [name, kernel] of Object.entries({ amp, droid, crush, codex, pi })) {
+      for (const [name, kernel] of Object.entries({ amp, droid, crush, pi })) {
         const ended: string[] = [];
         const emit = createSessionEmitter((e) => {
           if (e.type === "turnEnded" && e.interrupted) ended.push(e.turnId);

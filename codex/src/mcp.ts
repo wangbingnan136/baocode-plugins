@@ -76,6 +76,23 @@ function nativeCodexServerNames({ env, platform }: KernelSessionContext["host"],
 }
 
 /**
+ * The name the app knows the server Codex calls `key` by: a bridged one's own,
+ * not its alias. One of the user's with a bridged one's name is told apart, so
+ * that it never passes for the app's (`remote` is approved as the host's).
+ */
+export function codexServerName(
+  serverKeys: ReadonlyMap<string, string> | undefined,
+  key: string,
+): string {
+  if (!serverKeys) return key;
+  if (serverKeys.has(key)) return serverKeys.get(key) === key ? key : `codex:${key}`;
+  for (const [name, alias] of serverKeys) {
+    if (alias === key) return name;
+  }
+  return key;
+}
+
+/**
  * Assigns collision-free Codex MCP server keys matching Codex's strict
  * `^[A-Za-z0-9_-]+$` validation (also valid TOML bare keys). Exact valid names
  * are reserved first so sanitized names cannot steal them.
@@ -240,8 +257,19 @@ function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
  *   BaoCode's `/mcp/<token>/<name>` endpoints), exposes a token-free loopback
  *   relay path so the bearer token is also absent from CLI argv.
  */
+export interface PrepareCodexMcpOptions {
+  /**
+   * When true (remote workspaces with builtin tools disabled), injects
+   * `default_tools_approval_mode = "approve"` on the host `remote` MCP server
+   * so Codex delegates authorization to BaoCode's RemoteMcpServer instead of
+   * rejecting tool calls under `never` / read-only approval policies.
+   */
+  approveRemoteTools?: boolean;
+}
+
 export function prepareCodexMcpConfig(
-  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host" | "cwd">,
+  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host"> & { cwd?: string },
+  options?: PrepareCodexMcpOptions,
 ): CodexMcpConfig {
   const resolved = resolveSessionMcpServers(ctx);
   if (resolved.servers.length === 0) {
@@ -300,6 +328,9 @@ export function prepareCodexMcpConfig(
       if (server.name === "remote") {
         // Match remote bash's 600s cap plus RPC overhead (Codex defaults to 60s).
         fields.push(`tool_timeout_sec = 660`);
+        if (options?.approveRemoteTools) {
+          fields.push(`default_tools_approval_mode = "approve"`);
+        }
       }
       if (envVar) {
         fields.push(`bearer_token_env_var = ${formatTomlString(envVar)}`);
