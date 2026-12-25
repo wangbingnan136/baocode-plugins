@@ -105,3 +105,18 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
     }
   }
 });
+
+test("the swarm's part is one the app reads: else it silently keeps its own", () => {
+  const { feature } = catalog.find((entry) => entry.id === "swarm")!;
+  expect(feature.api).toBe(1);
+  expect(feature.maxLiveWorkers).toBeGreaterThan(0);
+  for (const key of ["denyModels", "workerTools", "worker", "coordinator"]) {
+    expect(feature[key].length, key).toBeGreaterThan(0);
+    for (const line of feature[key]) expect(line, key).toBeTypeOf("string");
+  }
+  // DioCode's rule: no worker is on one of these.
+  expect(feature.denyModels).toEqual(expect.arrayContaining(["opus", "gpt", "neon", "carbon"]));
+  const worker: string = feature.worker.join("\n");
+  for (const part of ["{name}", "{boss}", "{copy}"]) expect(worker).toContain(part);
+  expect(worker.replaceAll(/\{(name|boss|copy)\}/g, "")).not.toMatch(/\{\w+\}/);
+});
