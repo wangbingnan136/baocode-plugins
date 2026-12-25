@@ -17,7 +17,7 @@ An entry of `catalog.json` says what it is with `type`; one without is a `kernel
 | --- | --- | --- | --- |
 | `kernel` | An agent the app talks to | Its folder here, run by the app's Bun host | `source`, and what the list shows of it |
 | `tool` | A command line the app keeps and adds to its Claude Code sessions (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
-| `feature` | A part of the app turned on and off as a whole (the scheduled tasks) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own |
+| `feature` | A part of the app turned on and off as a whole (the scheduled tasks, the swarm) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own; `feature`: what of it changes without a new app |
 
 A `tool` entry:
 
@@ -44,6 +44,16 @@ A `tool` entry:
 - `release.base` is a repository's releases on GitHub, over HTTPS; the app takes `<base>/<asset>` and checks it against `<base>/<checksums>` (as `sha256sum` prints them). `assets` is by `<os>-<arch>` (`darwin`, `linux`, `win`; `arm64`, `x64`), or `<os>-<arch>-<libc>` (`gnu`, `musl`) where the libc tells builds apart. The archive holds `binary` at its top, and `<binary> --version` prints the version last on its first line.
 - `hooks` are Claude Code's, and each command runs `binary` itself (`rtk …`): the app refuses an entry whose hook runs anything else, so the catalog names no command of its own.
 - A tool is off until the user turns it on.
+
+A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
+
+- `api`: the engine the rest is written for, `1`. An app with another one ignores the whole object and keeps its own.
+- `maxLiveWorkers`: how many workers may be alive at once.
+- `denyModels`: words in the names of models no worker may be on. A routing group is refused when a model it picks from is.
+- `workerTools`: the built-in tools a worker has.
+- `coordinator`, `worker`: the text of the `/swarm` command and of a worker's system prompt, one string a line. `{name}`, `{boss}` and `{copy}` are filled in by the app.
+
+What is missing or malformed stays as the app has it. A change here reaches conversations started afterwards; keep the app's own copy in step, as that is what an offline app uses.
 
 Rules for every entry that is not a `kernel`:
 
