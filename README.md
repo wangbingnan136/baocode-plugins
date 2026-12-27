@@ -47,8 +47,7 @@ A `tool` entry:
 
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
-- `api`: the engine the rest is written for, `1`. An app with another one ignores the whole object and keeps its own.
-- `maxLiveWorkers`: how many workers may be alive at once.
+- `api`: the engine the rest is written for, `2`. An app with another one ignores the whole object and keeps its own.
 - `denyModels`: words in the names of models no worker may be on. A routing group is refused when a model it picks from is.
 - `workerTools`: the built-in tools a worker has.
 - `coordinator`, `worker`: the text of the `/swarm` command and of a worker's system prompt, one string a line. `{name}`, `{boss}` and `{copy}` are filled in by the app.
