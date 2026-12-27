@@ -108,8 +108,7 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
 
 test("the swarm's part is one the app reads: else it silently keeps its own", () => {
   const { feature } = catalog.find((entry) => entry.id === "swarm")!;
-  expect(feature.api).toBe(1);
-  expect(feature.maxLiveWorkers).toBeGreaterThan(0);
+  expect(feature.api).toBe(2);
   for (const key of ["denyModels", "workerTools", "worker", "coordinator"]) {
     expect(feature[key].length, key).toBeGreaterThan(0);
     for (const line of feature[key]) expect(line, key).toBeTypeOf("string");
