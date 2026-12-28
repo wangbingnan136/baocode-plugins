@@ -699,6 +699,16 @@ export function readTargetTokenMeta(geminiDir: string): LocalAgyCredential | nul
   return parseAgyCredentialJson(hit.bytes);
 }
 
+/** When the login kept in `geminiDir` runs out and agy asks for a new one; null if it does not say. */
+export function tokenExpiryMs(geminiDir: string): number | null {
+  try {
+    const kept = JSON.parse(Buffer.from(readDirTokenFile(geminiDir)!.bytes).toString("utf8"));
+    return Date.parse(kept.token?.expiry ?? kept.expiry) || null;
+  } catch {
+    return null;
+  }
+}
+
 function defaultRestrictFile(filePath: string): boolean {
   try {
     chmodSync(filePath, 0o600);

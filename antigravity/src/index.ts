@@ -184,7 +184,10 @@ export function createAntigravityKernel(
     const factory =
       options.createRuntime ??
       ((hostCtx, opts) => new AgyRuntimeManager(hostCtx, opts));
-    runtime = factory(ctx, options.runtimeOptions);
+    runtime = factory(ctx, {
+      inUse: () => AgyTransport.running.size > 0,
+      ...options.runtimeOptions,
+    });
     lastBinaryPath =
       typeof ctx.config.binaryPath === "string" ? ctx.config.binaryPath : null;
     lastPreferSystemCli = Boolean(ctx.config.preferSystemCli);

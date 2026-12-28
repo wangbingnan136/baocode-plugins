@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
@@ -76,6 +76,7 @@ import {
   readTargetTokenMeta,
   syncUserFileTokens,
   usesFileTokenStorage,
+  tokenExpiryMs,
 } from "./credentials.ts";
 import {
   AGY_HELLO,
@@ -788,6 +789,8 @@ export interface AgyRuntimeOptions {
   downloadsPrefix?: string;
   remoteProbeTimeoutMs?: number;
   spareForMs?: number;
+  /** Whether a conversation is open, for a spare process to be kept ready. */
+  inUse?: () => boolean;
   waitMs?: number;
   signInTimeoutMs?: number;
   quotaMaxAgeMs?: number;
@@ -867,6 +870,7 @@ export class AgyRuntimeManager {
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
+  private systemVersion: { file: string; version: string } | null = null;
   private remoteSignIn: AbortController | null = null;
 
   private cacheLoaded = false;
@@ -1078,8 +1082,16 @@ export class AgyRuntimeManager {
     // On Windows an `antigravity.exe` may be the editor.
     if (asked !== undefined || this.isRemote || this.isWindows) return null;
     const system = this.managed.locateSystem(env);
-    const version = system && (await runVersionCommand(system, env));
-    if (!system || !version) return null;
+    if (!system) return null;
+    // Asked before each start, and it takes as long as that: once for each file.
+    const { mtimeMs, size } = statSync(system);
+    const file = `${system}:${mtimeMs}:${size}`;
+    if (this.systemVersion?.file !== file) {
+      const version = await runVersionCommand(system, env);
+      if (!version) return null;
+      this.systemVersion = { file, version };
+    }
+    const { version } = this.systemVersion;
     const own = await this.managed.version();
     return own === null || Bun.semver.order(version, own) > 0
       ? { path: system, version }
@@ -1179,7 +1191,7 @@ export class AgyRuntimeManager {
         modelProvider: "gemini",
       };
       await mkdir(settingsDir, { recursive: true });
-      const tmp = `${settingsPath}.tmp.${process.pid}.${Date.now()}`;
+      const tmp = `${settingsPath}.tmp.${randomUUID()}`;
       await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
       if (!this.isWindows) {
         await chmod(tmp, 0o600).catch(() => {});
@@ -1191,7 +1203,7 @@ export class AgyRuntimeManager {
     if (!existing || existing.modelProvider !== "gemini") return;
     const next: Record<string, unknown> = { ...existing };
     delete next.modelProvider;
-    const tmp = `${settingsPath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${settingsPath}.tmp.${randomUUID()}`;
     await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
     if (!this.isWindows) {
       await chmod(tmp, 0o600).catch(() => {});
@@ -1939,6 +1951,10 @@ export class AgyRuntimeManager {
     this.evictIfNeeded();
     const has = await this.syncAddons();
     const addons = has && opts?.addons !== false;
+    // One still warming up is ahead of any started now: Google is asked already.
+    if (addons === has && this.warmInFlight) {
+      await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
+    }
     const spare = addons === has ? this.takeSpare() : null;
     if (spare) {
       spare.idle = false;
@@ -2129,8 +2145,30 @@ export class AgyRuntimeManager {
     }
     transport.idle = true;
     this.spare = transport;
+    this.watchSpare();
+  }
+
+  /**
+   * Keeps the spare for as long as a conversation is open: one that was left
+   * for a while has its process ended, and a new one asks Google for seconds
+   * before the first word. As the login runs out the spare is made anew, for
+   * that to be renewed ahead of the next message as well.
+   */
+  private watchSpare(): void {
     if (this.spareTimer) clearTimeout(this.spareTimer);
-    this.spareTimer = setTimeout(() => this.dropSpare(), this.spareForMs);
+    const expiry = this.isApiKeyMode ? null : tokenExpiryMs(this.home);
+    const left = expiry === null ? Infinity : expiry - this.now().getTime();
+    // One that has run out already tells nothing: agy did not write the new one.
+    const renew = left > 0 && left <= this.spareForMs;
+    this.spareTimer = setTimeout(
+      () => {
+        const inUse = this.options.inUse?.() ?? false;
+        if (inUse && !renew) return this.watchSpare();
+        this.dropSpare();
+        if (inUse) this.warm();
+      },
+      renew ? Math.max(left, Math.min(60_000, this.spareForMs)) : this.spareForMs,
+    );
     this.spareTimer.unref?.();
   }
 

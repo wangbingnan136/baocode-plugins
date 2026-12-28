@@ -2230,6 +2230,71 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
+  test("a process is ready for as long as a conversation is open, and made anew as the login runs out", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    const workDir = path.join(dir, "work");
+    for (const folder of [dataDir, homeDir, workDir]) mkdirSync(folder);
+    const fakeAgy = path.join(dir, "fake-acp");
+    writeExecutable(
+      fakeAgy,
+      `#!${process.execPath}
+for await (const line of console) {
+  const msg = JSON.parse(line);
+  if (msg.method === "session/list") await Bun.sleep(150);
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+}
+`,
+    );
+    let inUse = true;
+    const runtime = new AgyRuntimeManager(createMockHost({ dataDir, homeDir }).ctx, {
+      binaryPath: fakeAgy,
+      autoWarm: false,
+      adoptLegacy: false,
+      probeCredential: async () => null,
+      spareForMs: 60,
+      inUse: () => inUse,
+    });
+    const spare = (): number | undefined =>
+      (runtime as unknown as { spare: { pid: number } | null }).spare?.pid;
+    try {
+      // A message sent while one warms up gets that one, not a second.
+      void runtime.warmAndWait();
+      while (runtime.liveCount === 0) await Bun.sleep(5);
+      const first = await runtime.start(workDir);
+      expect(runtime.liveCount).toBe(1);
+      await first.close();
+
+      await runtime.warmAndWait();
+      const kept = spare();
+      expect(kept).toBeDefined();
+      await Bun.sleep(200);
+      expect(spare()).toBe(kept);
+
+      const login = path.join(runtime.home, "antigravity-cli", "antigravity-oauth-token-unified");
+      mkdirSync(path.dirname(login), { recursive: true });
+      writeFileSync(
+        login,
+        JSON.stringify({ token: { expiry: new Date(Date.now() + 100).toISOString() } }),
+      );
+      writeFileSync(`${login}-session`, "");
+      for (let i = 0; i < 100 && (spare() ?? kept) === kept; i++) await Bun.sleep(20);
+      const renewed = spare();
+      expect(renewed).toBeDefined();
+      expect(renewed).not.toBe(kept);
+      // Its login says it has run out still: not made anew for ever.
+      await Bun.sleep(200);
+      expect(spare()).toBe(renewed);
+
+      inUse = false;
+      await Bun.sleep(150);
+      expect(runtime.hasSpare).toBe(false);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
   test("models/quota caching, cooldown, credential switch, and host notifications", async () => {
     const dir = makeTempDir();
     const dataDir = path.join(dir, "data");
