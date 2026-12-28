@@ -84,7 +84,7 @@ bun test
 
 ## Taking upstream's plugin changes
 
-The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), and Codex's up to 2.0.17 (its 0.2.8); in 2.0.15 upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
+The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), and Codex's up to `6448d879`, after 2.0.18 (its 0.2.10); in 2.0.15 upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
 
 ```sh
 # in ../baocode

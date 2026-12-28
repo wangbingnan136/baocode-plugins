@@ -64,16 +64,23 @@ Codex collaboration uses native child-thread events for the swarm view. Reopenin
 a conversation restores direct children visible to the current account. A removed
 account must be reselected before its session can be started again.
 
+## In DioCode
+
+DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocode.test.ts` and the repository's `health.test.ts`:
+
+- **No accounts.** BaoCode copies the login and `config.toml` into the plugin's folder as the first session starts, and runs Codex there: without the user's threads and later settings, and with two copies of one login, which can sign each other out. Here `~/.codex` (or `CODEX_HOME`) stays the one in use. `src/accounts.ts` is kept as upstream has it, and not offered.
+- **The user's own `remote` MCP server is not the app's.** Where `config.toml` has one, upstream gives the app's an alias (`remote_baocode`). Here the app also shows the user's as `codex:remote`, so that it is never approved as its own, and the agent is told the alias.
+- **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
+- **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
+
 ## Verification
 
-From the BaoCode repository root, with Bun and project dependencies available:
+From this repository's root, with Bun 1.4.2 and the app's checkout in `../baocode`:
 
 ```sh
-(cd kernels && bun test --timeout 15000 plugins/codex host sdk)
-dart run tool/bundle_kernel_host.dart --check
-dart run tool/publish_plugins.dart --no-sign --smoke --out /tmp/baocode-plugins
-bun kernels/plugins/codex/test/live.ts --replay
-bun kernels/plugins/codex/test/live.ts --codex /absolute/path/to/codex
+bun test --timeout 15000 codex health.test.ts smoke.test.ts catalog.test.ts
+bun codex/test/live.ts --replay
+bun codex/test/live.ts --codex /absolute/path/to/codex
 ```
 
 The regular suite includes real subprocess pipes, scripted RPC responses and
