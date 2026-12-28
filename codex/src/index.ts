@@ -56,6 +56,7 @@ import {
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
+import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
 import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
@@ -531,9 +532,18 @@ function toSessionRecord(thread: CodexThreadEntry): SessionRecord | null {
 }
 
 async function listCodexThreads(ctx: KernelHostContext, cwd?: string): Promise<SessionRecord[]> {
+  const lists = await Promise.all(listedHomes(ctx).map((home) => listThreadsIn(home, ctx, cwd)));
+  return lists.flat().sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+async function listThreadsIn(
+  codexHome: string | undefined,
+  ctx: KernelHostContext,
+  cwd?: string,
+): Promise<SessionRecord[]> {
   let client: CodexClient | undefined;
   try {
-    client = await openCodex(ctx);
+    client = await openCodex(ctx, undefined, { codexHome });
     const records: SessionRecord[] = [];
     const cursors = new Set<string>();
     const ids = new Set<string>();
@@ -639,6 +649,7 @@ class CodexSession implements KernelSession {
   private readonly editHooks = new Set<Promise<void>>();
   private disposed = false;
   private clientProxyKey: string | null = null;
+  private clientHome?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
   private readonly briefInjectedThreads = new Set<string>();
@@ -1378,6 +1389,10 @@ class CodexSession implements KernelSession {
         emit.state({ sessionId: null });
         emit.notice(turn.id + ":new", "command", "Started a new Codex conversation.");
         this.endTurn(turn.id, false);
+        // The next one goes where the switch says, not where this one was kept.
+        if (this.client && this.clientHome !== threadsHome(this.ctx.host)) {
+          await this.recycleHungClient(this.client);
+        }
         return;
       }
 
@@ -2537,6 +2552,8 @@ class CodexSession implements KernelSession {
         throw new Error(message);
       }
 
+      const ownHome = threadsHome(this.ctx.host, this.resumeId);
+      this.clientHome = ownHome;
       emit.health({ status: "starting" });
       await this.closeMcpConfig();
       if (this.disposed || this.generation !== generation) {
@@ -2570,6 +2587,7 @@ class CodexSession implements KernelSession {
             // Keep all `-c` overrides after `app-server --stdio` (alongside user
             // extraArgs) so Codex's clap parser never drops pre-subcommand `-c`.
             extraArgs: [
+              ...separateArgs(this.ctx.host, ownHome),
               ...attemptMcpConfig.args,
               ...resolveExtraArgs(this.ctx.host),
               ...[...this.mcpOverrides].flatMap(([name, enabled]) => [
@@ -2579,7 +2597,7 @@ class CodexSession implements KernelSession {
             ],
             cwd: this.ctx.cwd,
             env: {
-              ...codexEnvironment(this.ctx.host, accountCodexHome),
+              ...codexEnvironment(this.ctx.host, ownHome ?? accountCodexHome),
               ...attemptMcpConfig.env,
             },
             onNotification: (method, params) => {
@@ -4160,7 +4178,9 @@ export default defineKernel({
   readSwarmTranscript,
   catalog: {
     async delete(id: string, ctx: KernelHostContext): Promise<void> {
-      const client = await openCodex(ctx);
+      // Kept apart, one of the Codex app's is not to go there for being removed here.
+      const codexHome = threadsHome(ctx) ?? threadsHome(ctx, id);
+      const client = await openCodex(ctx, undefined, { codexHome });
       try {
         await client.request("thread/archive", { threadId: id });
       } finally {

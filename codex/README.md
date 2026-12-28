@@ -22,6 +22,7 @@ existing directory on that host.
 | `binaryPath` | empty | An explicit path takes precedence. Otherwise the plugin tries PATH, its managed installation and known macOS desktop app paths in order. A broken explicit path is reported. |
 | `contextWindow` | empty | Optional default `model_context_window` token limit (for example `872000`) used when the model picker context is set to Default. |
 | `extraArgs` | empty | Additional quoted arguments for app-server, such as `-c model_reasoning_summary=auto`. Avoid secrets in process arguments. |
+| `separateThreads` | off | DioCode only. New conversations stay out of the Codex app's list, and the app's out of this one. See [In DioCode](#in-diocode). |
 
 Sandbox and approval policies are controlled directly by BaoCode's chat mode and permission selector (`Full access` unlocks `danger-full-access`; `Ask` and `Plan` stay `read-only`).
 
@@ -72,6 +73,12 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 - **The user's own `remote` MCP server is not the app's.** Where `config.toml` has one, upstream gives the app's an alias (`remote_baocode`). Here the app also shows the user's as `codex:remote`, so that it is never approved as its own, and the agent is told the alias.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
 - **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
+- **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills and plugins are links to the user's:
+  - A conversation goes on where it is kept, whatever the switch says by then. Turned off again, those of the plugin's folder stay in the list.
+  - Memories are each folder's own.
+  - A relative path in `config.toml` is not found from there: write it in full.
+  - Uninstalling the plugin together with its data deletes these conversations.
+  - Windows allows the links only in Developer Mode.
 
 ## Verification
 
