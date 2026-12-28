@@ -1,7 +1,9 @@
 // What DioCode's Codex does and BaoCode's does not: kept apart from upstream's
 // tests, so that a new version of theirs can be taken whole and checked here.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -79,7 +81,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
       break;
     }
-    case "thread/rollback": case "turn/interrupt": reply({}); break;
+    case "thread/list": reply({ data: [{ id: process.env.CODEX_HOME ? "ours" : "the app's", cwd: "/p", updatedAt: 1 }] }); break;
+    case "thread/archive": case "thread/rollback": case "turn/interrupt": reply({}); break;
     default: send({ id, error: { code: -32601, message: "unknown" } });
   }
 }
@@ -256,5 +259,147 @@ command = "fake-stdio"
     await session.dispose!();
     expect(await session.rewind!(params)).toBe(false);
     expect(events.some((e) => e.type === "rewound")).toBe(false);
+  });
+});
+
+describe("conversations kept apart from the Codex app's", () => {
+  function setUp() {
+    const dir = realpathSync(tempDir());
+    const shared = join(dir, ".codex");
+    const own = join(dir, "data", "codex-home");
+    const binaryPath = fakeCodex(dir);
+    const host = (separateThreads: boolean) => makeHost({
+      env: { PATH: process.env.PATH, HOME: dir }, pluginDataDir: join(dir, "data"),
+      config: { binaryPath, separateThreads },
+    });
+    /** Codex's file of a conversation, by then compressed. */
+    const keep = (home: string, id: string) => {
+      mkdirSync(join(home, "sessions/2026/12/28"), { recursive: true });
+      writeFileSync(join(home, "sessions/2026/12/28", `rollout-2026-12-28T08-00-00-${id}.jsonl.zst`), "");
+    };
+    /** The CODEX_HOME a conversation runs in, and what Codex is started with. */
+    const start = async (separateThreads: boolean, id?: string) => {
+      const { session, emit, rpc } = await open({
+        dir, host: host(separateThreads),
+        ...(id ? { session: { resume: { id, title: "", cwd: "/", updatedAt: 0 } } } : {}),
+      });
+      await session.send({ id: "one", text: "hello" }, emit);
+      return rpc().findLast((m) => m.argv)!;
+    };
+    /** The CODEX_HOME Codex was last started with. */
+    const lastHome = () => readFileSync(join(dir, "rpc.jsonl"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line)).findLast((m) => m.argv).codexHome;
+    return { dir, shared, own, host, keep, start, lastHome };
+  }
+
+  test("a new one runs in a folder of its own, with the user's settings, login and trusted hooks", async () => {
+    const { shared, own, start } = setUp();
+    mkdirSync(join(shared, "skills"), { recursive: true });
+    writeFileSync(join(shared, "config.toml"), `
+[hooks.state."${shared}/hooks.json:stop:0:0"]
+trusted_hash = "sha256:abc"
+enabled = false
+[hooks.state."/repo/.codex/hooks.json:stop:0:0"]
+trusted_hash = "sha256:def"
+[marketplaces.openai-bundled]
+source = "${shared}/.tmp/bundled-marketplaces/openai-bundled"
+[marketplaces.mine]
+source = "/elsewhere/mine"
+`);
+    expect((await start(false)).codexHome).toBeNull();
+    expect(existsSync(own)).toBe(false);
+
+    const { codexHome, argv } = await start(true);
+    expect(codexHome).toBe(own);
+    // Also those not there yet: a login made later is then found.
+    for (const name of ["config.toml", "auth.json", "skills", "plugins"]) {
+      expect(readlinkSync(join(own, name))).toBe(join(shared, name));
+    }
+    for (const name of ["sessions", "memories"]) expect(existsSync(join(own, name))).toBe(false);
+    expect(argv).toContain(`hooks.state={"${own}/hooks.json:stop:0:0"={trusted_hash="sha256:abc",enabled=false}}`);
+    expect(argv).toContain(`marketplaces.openai-bundled.source="${own}/.tmp/bundled-marketplaces/openai-bundled"`);
+    expect(argv.join(" ")).not.toContain("elsewhere");
+  });
+
+  test("its links follow the user's files, and a file of its own stays", async () => {
+    const { shared, own, start } = setUp();
+    const linked = (name: string) => { try { return readlinkSync(join(own, name)); } catch { return null; } };
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, "AGENTS.md"), "its own");
+    await start(true);
+    // Codex warns in every conversation of a link to a hooks.json that is not there.
+    expect(linked("hooks.json")).toBeNull();
+    writeFileSync(join(shared, "hooks.json"), "{}");
+    await start(true);
+    expect(linked("hooks.json")).toBe(join(shared, "hooks.json"));
+    rmSync(join(shared, "hooks.json"));
+    await start(true);
+    expect(linked("hooks.json")).toBeNull();
+    writeFileSync(join(own, "hooks.json"), "its own");
+    await start(true);
+    for (const name of ["AGENTS.md", "hooks.json"]) expect(readFileSync(join(own, name), "utf8")).toBe("its own");
+  });
+
+  test("one goes on where it is kept, whatever the switch says by now", async () => {
+    const { shared, own, keep, start } = setUp();
+    keep(shared, "before");
+    expect((await start(true, "before")).codexHome).toBeNull();
+    keep(own, "ours");
+    expect((await start(false, "ours")).codexHome).toBe(own);
+    // Kept in neither: a new one takes its place, where the switch says.
+    expect((await start(true, "gone")).codexHome).toBe(own);
+    expect((await start(false, "gone")).codexHome).toBeNull();
+  });
+
+  test("the lists do not mix, and what is deleted here stays in the Codex app", async () => {
+    const { shared, own, host, keep, lastHome } = setUp();
+    const { projects, delete: remove } = plugin.catalog!;
+    const listed = async (on: boolean) => (await projects!(host(on))).flatMap((p) => p.sessions.map((s) => s.id));
+    expect(await listed(false)).toEqual(["the app's"]);
+    expect(await listed(true)).toEqual(["ours"]);
+    // Turned off again, ours would be nowhere to be seen.
+    expect((await listed(false)).sort()).toEqual(["ours", "the app's"]);
+
+    keep(own, "ours");
+    keep(shared, "the app's");
+    await remove!("the app's", host(true));
+    expect(lastHome()).toBe(own);
+    await remove!("ours", host(false));
+    expect(lastHome()).toBe(own);
+    await remove!("the app's", host(false));
+    expect(lastHome()).toBeNull();
+  });
+
+  test("/new in one the Codex app keeps starts the next out of it, and keeps what is queued", async () => {
+    const { dir, shared, own, host, keep, lastHome } = setUp();
+    keep(shared, "before");
+    const { session, emit, prompts } = await open({
+      dir, host: host(true), session: { resume: { id: "before", title: "", cwd: "/", updatedAt: 0 } },
+    });
+    await session.send({ id: "one", text: "hello" }, emit);
+    expect(lastHome()).toBeNull();
+    await Promise.all([
+      session.send({ id: "two", text: "/new" }, emit),
+      session.send({ id: "three", text: "afresh" }, emit),
+    ]);
+    expect(lastHome()).toBe(own);
+    expect(prompts().at(-1)).toContain("afresh");
+  });
+
+  test("a worker's records are read where its conversation is kept", async () => {
+    const { shared, own, host, keep, lastHome } = setUp();
+    keep(own, "ours");
+    keep(shared, "before");
+    for (const [id, home] of [["ours", own], ["before", null]] as const) {
+      await plugin.restoreSwarm!(host(true), { sessionId: id });
+      expect(lastHome()).toBe(home);
+      await plugin.readSwarmTranscript!(host(true), { conversationId: id }).catch(() => {});
+      expect(lastHome()).toBe(home);
+    }
+  });
+
+  test("the switch is in the plugin's settings, off until the user turns it on", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).baocode;
+    expect(manifest.configSchema.separateThreads).toMatchObject({ type: "boolean", default: false });
   });
 });
