@@ -16,8 +16,8 @@ An entry of `catalog.json` says what it is with `type`; one without is a `kernel
 | `type` | What it is | Where its code is | What the entry holds |
 | --- | --- | --- | --- |
 | `kernel` | An agent the app talks to | Its folder here, run by the app's Bun host | `source`, and what the list shows of it |
-| `tool` | A command line the app keeps and adds to its Claude Code sessions (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
-| `addon` | A plugin of another agent's own (agy's agy-fast), loaded by that agent while it is on | Its own repository on GitHub | `addon`: whose it is and where from |
+| `tool` | A command line the app keeps and adds to its Claude Code sessions, and to other agents' (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
+| `addon` | A plugin of another agent's own (agy's agy-fast), loaded by that agent while it is on; or words several agents are told (Ponytail) | Its own repository on GitHub; the words are in the entry | `addon`: whose it is and where from, or the words and for whom |
 | `feature` | A part of the app turned on and off as a whole (the scheduled tasks, the swarm) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own; `feature`: what of it changes without a new app |
 
 A `tool` entry:
@@ -44,14 +44,27 @@ A `tool` entry:
 
 - `release.base` is a repository's releases on GitHub, over HTTPS; the app takes `<base>/<asset>` and checks it against `<base>/<checksums>` (as `sha256sum` prints them). `assets` is by `<os>-<arch>` (`darwin`, `linux`, `win`; `arm64`, `x64`), or `<os>-<arch>-<libc>` (`gnu`, `musl`) where the libc tells builds apart. The archive holds `binary` at its top, and `<binary> --version` prints the version last on its first line.
 - `hooks` are Claude Code's, and each command runs `binary` itself (`rtk …`): the app refuses an entry whose hook runs anything else, so the catalog names no command of its own.
+- `agents`: the same `hooks` for other agents, by the `id` of each one's plugin and with that agent's names for its tools (`{ "codex": { "PreToolUse": […] } }`). See "What an agent's plugin is given" below.
 - A tool is off until the user turns it on.
 
-An `addon` entry's `addon` object has two keys:
+An `addon` entry's `addon` object is one of two:
 
-- `kernel`: the `id` of the agent that loads it. The app gives that agent's plugin the add-ons that are on as its setting `addons` (`{ "<id>": "<source>" }`), and all else is the plugin's: only Antigravity's does it so far (`antigravity/README.md`, "In DioCode").
-- `source`: its repository, `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest.
+- `kernel` and `source`: a plugin of the agent of that `id`, from `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest.
+- `agents` and `instructions`: words each of those agents is told, `claude-code` or a kernel's `id`. Claude Code is told by the app, but for a user whose own Claude Code runs a plugin of that `id` already.
 
 It is off until the user turns it on. A DioCode that does not know the type does not list it.
+
+**What an agent's plugin is given.** The app keeps what is on for an agent in its plugin's setting `addons`, by the entry's `id`, and the plugin does the rest:
+
+```json
+{
+  "agy-fast": "https://github.com/INK-Q/agy-fast",
+  "rtk": { "path": "/…/tools/rtk/bin", "hooks": { "PreToolUse": ["…"] }, "instructions": "…" },
+  "ponytail": { "instructions": "…" }
+}
+```
+
+Antigravity's and Codex's plugins read it (each one's README, "In DioCode"); others do not know it. A project of another machine gets the words alone: programs and agents' own plugins work on this one's files.
 
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
@@ -78,7 +91,7 @@ An agent kernel:
 
 A tool: add its entry to `catalog.json` as above, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
 
-An add-on: add its entry, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
+An add-on: add its entry, and a folder `<id>/` with its icon. Nothing changes in the app.
 
 A feature: its code goes in the app and is released with it; add its entry here so that the catalog has its name and description.
 
