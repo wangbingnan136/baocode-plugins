@@ -247,6 +247,7 @@ export function classifyAgyFailoverError(
   const hasExplicitQuotaHint =
     lower.includes("quota_exhausted") ||
     lower.includes("exhausted your capacity") ||
+    lower.includes("exhausted your quota") ||
     lower.includes("quota will reset") ||
     lower.includes("insufficient_g1_credits_balance") ||
     lower.includes("out of quota") ||

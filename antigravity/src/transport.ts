@@ -4,7 +4,9 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -43,6 +45,7 @@ import type {
 } from "@baocode/kernel-sdk";
 import {
   classifyAgyFailoverError,
+  parseGoDurationMs,
   type AgyFailoverErrorKind,
 } from "./accounts.ts";
 import { agyContextUsage, agyTokens } from "./context.ts";
@@ -215,6 +218,18 @@ const SLASH_COMMAND_PATTERN =
 const BRAIN_ARTIFACT_PATTERN =
   /[/\\]antigravity-cli[/\\]brain[/\\]([^/\\]+)[/\\](.+)$/;
 
+/**
+ * What agy says when Google fails it (quota gone, signed out, servers busy):
+ * a text by itself, the last of a turn that then ends as if all went well.
+ */
+const FAILURE_PATTERN = /^\n⚠ ([^]+)\n$/;
+
+/** What agy writes to its log when it is to send a request again. */
+const RETRY_PATTERN = /Run: attempt (\d+) failed \((.*)\), retrying in (\S+)/g;
+
+/** How often it does (1.6.4), before it says that Google failed it. */
+const AGY_RETRIES = 8;
+
 const REMINDERS_PATTERN = /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g;
 
 /** Inline handoff budget in UTF-8 bytes (~40k-55k tokens). */
@@ -238,6 +253,7 @@ export interface AgyTransportTimings {
   maxFinishReadBytes?: number;
   maxSearchStepOutputBytes?: number;
   fallbackTranscriptRetryDelayMs?: number;
+  retryPollIntervalMs?: number;
   subagentIdlePollsToStop?: number;
   subagentMissingPollsToStop?: number;
   swarmPollIntervalMs?: number;
@@ -258,6 +274,7 @@ export interface ResolvedAgyTransportTimings {
   maxFinishReadBytes: number;
   maxSearchStepOutputBytes: number;
   fallbackTranscriptRetryDelayMs: number;
+  retryPollIntervalMs: number;
   subagentIdlePollsToStop: number;
   subagentMissingPollsToStop: number;
   swarmPollIntervalMs: number;
@@ -278,6 +295,7 @@ export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
   maxFinishReadBytes: 512 * 1024,
   maxSearchStepOutputBytes: 128 * 1024,
   fallbackTranscriptRetryDelayMs: 40,
+  retryPollIntervalMs: 1000,
   subagentIdlePollsToStop: 4,
   subagentMissingPollsToStop: 25,
   swarmPollIntervalMs: 1200,
@@ -426,6 +444,15 @@ function withTimeout<T>(
       },
     );
   });
+}
+
+/** The failure agy tells as `text`, as if it had been thrown. */
+function failureSaid(text: string | null): Error | null {
+  const said = FAILURE_PATTERN.exec(text ?? "")?.[1];
+  if (!said) return null;
+  return isAgySignInRequired(said)
+    ? new AgyUnavailable(said, { signIn: true })
+    : new AcpError(ACP_INTERNAL_ERROR, said);
 }
 
 function saidError(message: string, data: unknown): string {
@@ -989,6 +1016,7 @@ export interface AgyAcpTransport {
   close(): void | Promise<void>;
   readonly exited: Promise<AcpExitInfo | number>;
   readonly ended?: boolean;
+  readonly pid?: number;
   idle?: boolean;
   touch?(): void;
   onMessage(cb: (message: Record<string, unknown>) => void): () => void;
@@ -1444,6 +1472,8 @@ interface ActiveTurn {
   planPath: string | null;
   planContent: string | null;
   prompt: Promise<Record<string, unknown>> | null;
+  /** A text that is a failure if it is the last (see [FAILURE_PATTERN]). */
+  held: string | null;
   readonly calls: Set<string>;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -1469,6 +1499,7 @@ function createTurn(uuid: string): ActiveTurn {
     planPath: null,
     planContent: null,
     prompt: null,
+    held: null,
     calls: new Set(),
     inputTokens: null,
     outputTokens: null,
@@ -2775,11 +2806,16 @@ export class AgyTransport implements KernelSession {
     const triedAccounts = new Set<string>();
     let refreshedExhausted = false;
     let resumeMidTurn = false;
+    // Told by agy itself: its session has the turn, up to the failure.
+    let failedInSession = false;
 
     try {
       for (let attempt = 0; ; attempt++) {
         error = null;
         stopReason = null;
+        failedInSession = false;
+        turn.held = null;
+        let stopWatching = (): void => {};
         try {
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
@@ -2876,6 +2912,7 @@ export class AgyTransport implements KernelSession {
             this.handedOff += agyTokens(handoff);
           }
 
+          stopWatching = this.watchRetries();
           turn.prompt = this.connection.request(
             "session/prompt",
             {
@@ -2897,12 +2934,19 @@ export class AgyTransport implements KernelSession {
                 : null;
             break;
           }
+          await this.drainNotifications();
+          const failure = failureSaid(turn.held);
+          if (failure && stopReason !== "cancelled") {
+            failedInSession = true;
+            throw failure;
+          }
           break;
         } catch (caught) {
           if (caught instanceof AgyUnavailable) {
             error = caught.signIn
               ? "Sign in to Antigravity in Plugins → Antigravity."
               : caught.toString();
+            if (caught.signIn) this.dropConnection();
           } else if (caught instanceof AcpError) {
             error =
               caught.closed && turn.cancelled
@@ -3010,6 +3054,8 @@ export class AgyTransport implements KernelSession {
             error = `All enabled Antigravity accounts are out of quota (next reset around ${resetAt}): ${error}`;
           }
           break;
+        } finally {
+          stopWatching();
         }
       }
     } finally {
@@ -3062,8 +3108,12 @@ export class AgyTransport implements KernelSession {
       }
     }
 
-    // Record sync marker only on clean non-error, non-interrupted turns when agySession is known.
-    if (error === null && !interrupted && this.agySession !== null) {
+    // Record sync marker only on turns agy's session has whole, not interrupted, when agySession is known.
+    if (
+      (error === null || failedInSession) &&
+      !interrupted &&
+      this.agySession !== null
+    ) {
       this.synced = this.leaf;
       const syncNote: Record<string, unknown> = {
         type: AGY_SYNC_TYPE,
@@ -5679,10 +5729,15 @@ export class AgyTransport implements KernelSession {
     if (params.sessionId !== this.agySession) return null;
 
     switch (update.sessionUpdate) {
-      case "agent_message_chunk":
-        this.chunk("text", AgyTransport.textOf(update.content));
+      case "agent_message_chunk": {
+        const text = AgyTransport.textOf(update.content);
+        this.tellHeld();
+        if (this.turn && FAILURE_PATTERN.test(text)) this.turn.held = text;
+        else this.chunk("text", text);
         break;
+      }
       case "agent_thought_chunk":
+        this.tellHeld();
         this.chunk("thinking", AgyTransport.textOf(update.content));
         break;
       case "user_message_chunk":
@@ -5692,7 +5747,10 @@ export class AgyTransport implements KernelSession {
       case "tool_call_update": {
         const toolCallId =
           typeof update.toolCallId === "string" ? update.toolCallId : null;
-        if (!this.isChildCallId(toolCallId)) this.closeOpen();
+        if (!this.isChildCallId(toolCallId)) {
+          if (update.sessionUpdate === "tool_call") this.tellHeld();
+          this.closeOpen();
+        }
         const call = this.trackToolCall(update);
         if (
           call &&
@@ -5740,6 +5798,60 @@ export class AgyTransport implements KernelSession {
       }
     }
     return null;
+  }
+
+  /** Something came after the text held back, so it was no failure. */
+  private tellHeld(): void {
+    const held = this.turn?.held;
+    if (!held) return;
+    this.turn!.held = null;
+    this.chunk("text", held);
+  }
+
+  /**
+   * Tells the user when Google turns a request down and agy waits to send it
+   * again, for minutes at times: only its log says so. Until the returned
+   * function is called.
+   */
+  private watchRetries(): () => void {
+    const pid = this.connection?.transport.pid;
+    if (this.brainDir === null || pid === undefined) return () => {};
+    const dir = join(dirname(this.brainDir), "log");
+    let file: string;
+    let at: number;
+    try {
+      // `acp-server-<date>-<pid>.log`: the newest, a pid being used again.
+      const own = readdirSync(dir).filter((name) => name.endsWith(`-${pid}.log`));
+      file = join(dir, own.sort().at(-1)!);
+      at = statSync(file).size;
+    } catch {
+      return () => {}; // An agy that keeps its log elsewhere.
+    }
+    let watching = true;
+    void (async () => {
+      while (watching) {
+        await delay(this.timings.retryPollIntervalMs);
+        const news = Buffer.from(
+          await Bun.file(file).slice(at).arrayBuffer().catch(() => new ArrayBuffer(0)),
+        );
+        const whole = news.subarray(0, news.lastIndexOf("\n") + 1);
+        at += whole.length;
+        for (const [, attempt, why, wait] of whole.toString().matchAll(RETRY_PATTERN)) {
+          if (!watching) return;
+          this.emitStream({
+            type: "system",
+            subtype: "api_retry",
+            attempt: Number(attempt),
+            max_retries: Math.max(AGY_RETRIES, Number(attempt)),
+            retry_delay_ms: parseGoDurationMs(wait) ?? 0,
+            error_status: Number(/\b(?:HTTP|Error) (\d{3})\b/.exec(why!)?.[1]) || null,
+          });
+        }
+      }
+    })();
+    return () => {
+      watching = false;
+    };
   }
 
   private handleConfigOptionUpdate(update: Record<string, unknown>): void {
@@ -6728,6 +6840,7 @@ export async function runAgyAuxiliaryPrompt(
     let connection: AgyTransportConnection | null = null;
     let sessionId: string | null = null;
     let reply = "";
+    let lastText = "";
 
     const onAbort = () => {
       cancelled = true;
@@ -6795,6 +6908,7 @@ export async function runAgyAuxiliaryPrompt(
               if (firstTextMs === null) firstTextMs = elapsed;
               lastTextMs = elapsed;
               reply += text;
+              lastText = text;
             }
           } else if (update.sessionUpdate === "usage_update") {
             const output = toIntOrNull(update.outputTokens);
@@ -6872,6 +6986,11 @@ export async function runAgyAuxiliaryPrompt(
       );
       if (cancelled) throw cancelledError();
 
+      const failure = failureSaid(lastText);
+      if (failure) {
+        reply = reply.slice(0, -lastText.length);
+        throw failure;
+      }
       if (!reply.trim()) {
         throw new Error("Antigravity gave no answer.");
       }

@@ -5763,4 +5763,142 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
     await transport.end();
   });
+
+  // As agy 1.6.4 says it: a text by itself, and the turn "ends" well.
+  const QUOTA_GONE = "\n⚠ You have exhausted your quota on this model.\n";
+
+  /** An agy whose prompts are answered with the next of `turns`, a chunk each. */
+  function agentSaying(turns: string[][], prompts: string[] = []): FakeAgentHandler {
+    return (agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      prompts.push((params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n"));
+      turns.shift()!.forEach((text, step) =>
+        agent.say("agy-1", {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text },
+          messageId: `step-${step}`,
+        }),
+      );
+      return { stopReason: "end_turn", usage: { inputTokens: 9, outputTokens: 1 } };
+    };
+  }
+
+  function harnessOf(rt: AgyTransportRuntime) {
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd, model: "gemini-4-neon" });
+    const transport = new AgyTransport(ctx, {
+      runtime: rt,
+      brainDir,
+      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10 },
+    });
+    const texts = () =>
+      stream
+        .filter((m) => m.type === "assistant")
+        .flatMap((m) => (m.message as { content: { text?: string }[] }).content.map((b) => b.text));
+    return { h: new KernelHarness(transport, stream, onStream), stream, texts, transport };
+  }
+
+  test("a failure agy tells as its last words is an error, not an answer", async () => {
+    const prompts: string[] = [];
+    const turns = [
+      ["Let me look.", QUOTA_GONE],
+      ["\n⚠ Mind the gap.\n", "All done."],
+      ["\n⚠ Authentication expired. Please log back in.\n"],
+      ["Signed in again."],
+    ];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(agentSaying(turns, prompts)));
+    const { h, texts, transport } = harnessOf(rt);
+
+    const gone = await h.send("one");
+    expect(gone.is_error).toBe(true);
+    expect(gone.result).toBe("You have exhausted your quota on this model.");
+    expect(texts()).toEqual(["Let me look."]);
+
+    // With more after it, it was the model's own. agy's session has the turn
+    // that failed, so nothing of it is told again.
+    expect((await h.send("two")).is_error).toBe(false);
+    expect(texts().at(-1)).toBe("\n⚠ Mind the gap.\nAll done.");
+    expect(prompts[1]).toBe("two");
+
+    const signedOut = await h.send("three");
+    expect(signedOut.is_error).toBe(true);
+    expect(signedOut.result).toBe("Sign in to Antigravity in Plugins → Antigravity.");
+    // A new agy, which reads the new login.
+    expect((await h.send("four")).is_error).toBe(false);
+    expect(rt.started.length).toBe(2);
+    await transport.end();
+  });
+
+  test("a quota told as gone moves the turn, and a helper's prompt, to another account", async () => {
+    const told: string[] = [];
+    const runtime = () => {
+      let account = "alpha";
+      const rt = new FakeRuntime(
+        () => new FakeAcpTransport(agentSaying(account === "alpha" ? [[QUOTA_GONE]] : [["From beta."]])),
+      );
+      (rt as AgyTransportRuntime).failoverAccount = async ({ reason, error }) => {
+        told.push(`${reason}: ${error}`);
+        account = "beta";
+        return {
+          switched: true,
+          fromAccountId: "a",
+          fromAccount: "alpha",
+          toAccountId: "b",
+          toAccount: "beta",
+          toFingerprint: "fp-beta",
+        };
+      };
+      return rt;
+    };
+    const { h, texts, transport } = harnessOf(runtime());
+    expect((await h.send("go")).is_error).toBe(false);
+    expect(texts()).toEqual(["From beta."]);
+    await transport.end();
+
+    const helper = await runAgyAuxiliaryPrompt(runtime(), { prompt: "A title", cwd }, new AbortController().signal);
+    expect(helper.text).toBe("From beta.");
+    expect(told).toEqual(Array(2).fill("quota: You have exhausted your quota on this model."));
+
+    // With no other account the helper fails: no title is made of the failure.
+    const alone = new FakeRuntime(() => new FakeAcpTransport(agentSaying([[QUOTA_GONE]])));
+    await expect(
+      runAgyAuxiliaryPrompt(alone, { prompt: "A title", cwd }, new AbortController().signal),
+    ).rejects.toThrow("exhausted your quota");
+  });
+
+  test("tells of the retries agy only writes to its log", async () => {
+    const log = join(root, "log");
+    mkdirSync(log);
+    const line = (n: number, why: string, wait: string) =>
+      `I1228 20:05:14.023075     333 machine_generate.go:599] Run: attempt ${n} failed (${why}), retrying in ${wait}\n`;
+    const file = join(log, "acp-server-20261228_200701-4242.log");
+    writeFileSync(file, line(7, "an earlier turn's", "1s"));
+    writeFileSync(join(log, "acp-server-20261228_200702-4243.log"), line(8, "another agy's", "1s"));
+    const { h, stream, transport } = harnessOf(
+      new FakeRuntime(() => {
+        const agent = new FakeAcpTransport(async (_, method, params) => {
+          if (method === "session/prompt") {
+            const half = line(2, "Error 503, Message: Überlastet", "13.7s");
+            appendFileSync(file, line(1, "transport error (ResourceExhausted, HTTP 429): Rate limit", "4s") + half.slice(0, 90));
+            await waitFor(() => stream.some((m) => m.subtype === "api_retry"));
+            appendFileSync(file, half.slice(90));
+            await waitFor(() => stream.filter((m) => m.subtype === "api_retry").length === 2);
+          }
+          return defaultAgent()(agent, method, params);
+        });
+        return Object.assign(agent, { pid: 4242 });
+      }),
+    );
+    expect((await h.send("go")).is_error).toBe(false);
+    const retries = () => stream.filter((m) => m.subtype === "api_retry");
+    expect(retries()).toMatchObject([
+      { attempt: 1, max_retries: 8, retry_delay_ms: 4000, error_status: 429 },
+      { attempt: 2, max_retries: 8, retry_delay_ms: 13700, error_status: 503 },
+    ]);
+
+    // Not looked at between the turns.
+    appendFileSync(file, line(3, "HTTP 429", "1s"));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(retries()).toHaveLength(2);
+    await transport.end();
+  });
 });

@@ -65,7 +65,7 @@ export const AGY_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as cons
 
 /** Matches CLI / ACP error text saying Antigravity is not signed in. */
 export const AGY_SIGN_IN_HINT_PATTERN =
-  /auth(?:entication)?\s+required|log ?in|sign ?in|logged\s+(?:in|out)|not\s+authenticated/i;
+  /auth(?:entication)?\s+required|log (?:back )?in|login|sign ?in|logged\s+(?:in|out)|not\s+authenticated/i;
 
 export function isAgySignInRequired(text: string): boolean {
   return AGY_SIGN_IN_HINT_PATTERN.test(text);
