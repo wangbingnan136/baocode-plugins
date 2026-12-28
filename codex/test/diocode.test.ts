@@ -5,7 +5,7 @@ import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   createSessionEmitter,
   type KernelEvent,
@@ -32,7 +32,10 @@ function tempDir(): string {
 const needed = NEEDS.flatMap(([, ...names]) => names);
 
 /** An app-server that logs what it is asked and does what the prompt says. */
-function fakeCodex(dir: string, { version = "", gone = [] as string[] } = {}): string {
+function fakeCodex(
+  dir: string,
+  { version = "", gone = [] as string[], hooks = undefined as unknown[] | undefined } = {},
+): string {
   const file = join(dir, "fake-codex");
   const listed = JSON.stringify(["initialize", ...needed].filter((name) => !gone.includes(name)));
   writeFileSync(file, `#!${process.execPath}
@@ -41,7 +44,7 @@ import { createInterface } from "node:readline";
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 const log = (msg) => appendFileSync(${JSON.stringify(join(dir, "rpc.jsonl"))}, JSON.stringify(msg) + "\\n");
 if (process.argv.includes("--version")) { console.log("codex-cli 0.179.0"); process.exit(0); }
-log({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME ?? null });
+log({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME ?? null, path: process.env.PATH });
 if (process.argv.includes("generate-json-schema")) {
   for (const name of ["ClientRequest", "ServerRequest", "ServerNotification"]) {
     writeFileSync(process.argv.at(-1) + "/" + name + ".json", ${JSON.stringify(listed)});
@@ -62,6 +65,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "initialize": reply({ userAgent: ${JSON.stringify(version ? `baocode/${version} (Test)` : "fake")} }); break;
     case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "GPT Test", isDefault: true,
       defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] }] }); break;
+    case "hooks/list": {
+      const hooks = ${JSON.stringify(hooks ?? null)};
+      if (hooks) reply({ data: [{ cwd: params.cwds[0], hooks }] });
+      else send({ id, error: { code: -32601, message: "unknown" } });
+      break;
+    }
     case "thread/start": threadId = "thr-1"; reply({ thread: { id: threadId } }); break;
     case "thread/resume": threadId = params.threadId; reply({ thread: { id: threadId } }); break;
     case "turn/start": {
@@ -311,7 +320,7 @@ describe("a Codex the plugin does not fit", () => {
     // Not compared: the app never gets to these, or does without. A new one of
     // upstream's belongs in NEEDS, or here.
     expect([...asked].filter((name) => !needed.includes(name)).sort()).toEqual([
-      "fuzzyFileSearch", "initialize", "thread/archive", "thread/fork", "thread/name/set", "thread/revert",
+      "fuzzyFileSearch", "hooks/list", "initialize", "thread/archive", "thread/fork", "thread/name/set", "thread/revert",
       "thread/rollback", "thread/turns/list", "thread/unsubscribe", "turn/steer",
     ]);
   });
@@ -321,6 +330,99 @@ describe("a Codex the plugin does not fit", () => {
     const logged: unknown[] = [];
     const host = makeHost({ config: { binaryPath: real }, log: (...line) => void logged.push(line) });
     expect([await mismatch(host, "real"), logged]).toEqual([undefined, []]);
+  });
+});
+
+describe("what is switched on in the app for Codex too", () => {
+  const command = "rtk hook codex";
+  const hook = (key: string, more: object = {}) => ({
+    key, command: "/u/check.sh", source: "user", pluginId: null, enabled: true, currentHash: `sha256:${key.replaceAll("/", "")}`, trustStatus: "trusted", ...more,
+  });
+  const ours = hook("/<session-flags>/config.toml:pre_tool_use:0:0", { command, source: "sessionFlags", trustStatus: "untrusted" });
+  const trust = (...hooks: ReturnType<typeof hook>[]) =>
+    Object.fromEntries(hooks.map((h) => [h.key, { trusted_hash: h.currentHash, ...(h.enabled ? {} : { enabled: false }) }]));
+
+  /** A conversation with both on: how Codex was started, and the thread opened. */
+  async function start({ hooks, session, resume }: {
+    hooks?: unknown[]; session?: Partial<KernelSessionContext>; resume?: string;
+  } = {}) {
+    const dir = tempDir();
+    const addons = {
+      rtk: { path: dir, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 10 }] }] }, instructions: "Output is condensed." },
+      ponytail: { instructions: "Be lazy." },
+    };
+    const { session: opened, emit, rpc } = await open({
+      dir,
+      codex: { hooks },
+      host: { config: { binaryPath: join(dir, "fake-codex"), addons } },
+      session: {
+        brief: { instructions: "The app's own." } as KernelSessionContext["brief"],
+        ...(resume ? { resume: { id: resume, title: "", cwd: "/", updatedAt: 0 } } : {}),
+        ...session,
+      },
+    });
+    await opened.send({ id: "one", text: "hello" }, emit);
+    const started = rpc().findLast((m) => m.argv)!;
+    const thread = rpc().find((m) => m.method === "thread/start" || m.method === "thread/resume")!;
+    return { dir, args: started.argv as string[], path: started.path as string, thread: thread.params as Record<string, any> };
+  }
+
+  test("a hook is given for the conversation and trusted with what the user trusts by now, and the words told", async () => {
+    const theirs = [hook("a"), hook("b", { enabled: false }), hook("c", { trustStatus: "untrusted" }), hook("d", { trustStatus: "managed" })];
+    const { dir, args, path, thread } = await start({ hooks: [...theirs, ours] });
+    expect(args.join(" ")).toContain(`-c hooks.PreToolUse=[{"matcher"="Bash","hooks"=[{"type"="command","command"="${command}","timeout"=10}]}]`);
+    expect(path.split(delimiter)[0]).toBe(dir);
+    // The one it has not looked at stays so; a policy's needs no word of ours.
+    expect(thread.config).toEqual({ "hooks.state": trust(theirs[0]!, theirs[1]!, ours) });
+    expect(thread.developerInstructions).toMatch(/The app's own\.[^]*\n\nOutput is condensed\.\n\nBe lazy\.$/);
+
+    // A plugin's has two: of what it runs, and of its files.
+    const plugin = hook("p", { pluginId: "other@market", source: "plugin", currentHash: "sha256:run/sha256:files" });
+    const beside = await start({ hooks: [plugin, ours] });
+    expect(beside.thread.config["hooks.state"].p).toEqual({ trusted_hash: "sha256:run", trusted_content_hash: "sha256:files" });
+
+    // Ours, trusted by the user as well: still ours, words and all.
+    const known = await start({ hooks: [{ ...ours, trustStatus: "trusted" }] });
+    expect(known.thread.config).toEqual({ "hooks.state": trust(ours) });
+    expect(known.thread.developerInstructions).toMatch(/condensed/);
+
+    const resumed = await start({ hooks: [ours], resume: "thr-9" });
+    expect(resumed.thread.config).toEqual({ "hooks.state": trust(ours) });
+  });
+
+  test("what the user's own Codex has is left to it", async () => {
+    const plugin = hook("p", { pluginId: "ponytail@market" });
+    const same = hook("s", { command });
+    const { thread } = await start({ hooks: [plugin, same, ours] });
+    expect(thread.config).toBeUndefined();
+    expect(thread.developerInstructions).not.toMatch(/condensed|lazy/);
+
+    // Turned off there, or never trusted, it does nothing.
+    const off = [{ ...plugin, enabled: false }, { ...same, trustStatus: "modified" }];
+    const added = await start({ hooks: [...off, ours] });
+    expect(added.thread.config["hooks.state"][ours.key]).toBeDefined();
+    expect(added.thread.developerInstructions).toMatch(/condensed[^]*lazy/);
+  });
+
+  test("words about a hook are not told where it does not run", async () => {
+    // A Codex that cannot say what to trust.
+    const old = await start();
+    expect(old.thread.config).toBeUndefined();
+    expect(old.thread.developerInstructions).toMatch(/lazy/);
+    expect(old.thread.developerInstructions).not.toMatch(/condensed/);
+
+    // A project of another machine: Codex works on it through the app's tools.
+    const far = await start({ hooks: [], session: { workspace: { folders: [], tools: [] } } as Partial<KernelSessionContext> });
+    expect(far.args.join(" ")).not.toContain("hooks.");
+    expect(far.path.split(delimiter)[0]).not.toBe(far.dir);
+    expect(far.thread.developerInstructions).toMatch(/lazy/);
+    expect(far.thread.developerInstructions).not.toMatch(/condensed/);
+  });
+
+  test("nothing on: nothing is asked of Codex for it", async () => {
+    const { session, emit, rpc } = await open();
+    await session.send({ id: "one", text: "hello" }, emit);
+    expect(rpc().some((m) => m.method === "hooks/list")).toBe(false);
   });
 });
 

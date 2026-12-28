@@ -79,6 +79,11 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
   - A relative path in `config.toml` is not found from there: write it in full.
   - Uninstalling the plugin together with its data deletes these conversations.
   - Windows allows the links only in Developer Mode.
+- **Add-ons: what the user has switched on in the app for Codex too** (the setting `addons`, `src/addons.ts`; see the repository's README). Nothing is written into `CODEX_HOME`:
+  - Hooks (RTK's) are given on the command line. Codex runs a hook only once it is trusted, so `hooks/list` is asked for the fingerprint of these, and `thread/start` and `thread/resume` say they are trusted, for that conversation. `--dangerously-bypass-hook-trust` would run every hook the user has not looked at as well. What is trusted by then is said again, as this takes the place of what the command line says of it.
+  - Words (Ponytail's, RTK's) are told after the app's instructions.
+  - What the user's own Codex runs, by the same hook or as a plugin of that name, is left to it. One it has stopped, as it changed since it was trusted, does not count.
+  - A project of another machine gets the words alone: Codex runs no command of its own there.
 - **A Codex the plugin does not fit is told of** (`src/compat.ts`). Codex comes with the ChatGPT app and is updated with it, and a request it has dropped fails without saying why. With the first message to each version, what the chat needs is compared with what `codex app-server generate-json-schema` lists (0.1 s), and a line in the chat names the features that are out. Only names are compared: a request that is still there but does something else goes unnoticed. `BAOCODE_CODEX_TEST_BINARY=/path/to/codex bun test codex/test/diocode.test.ts` compares a Codex before its users get it.
 
 ## Verification
