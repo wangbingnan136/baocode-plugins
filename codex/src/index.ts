@@ -56,8 +56,8 @@ import {
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
-import { addonArgs, addonEnv, addonsForThread } from "./addons.ts";
-import { mismatch } from "./compat.ts";
+import { addonArgs, addonEnv, addonsForThread, threadAddons } from "./addons.ts";
+import { compatibility, mismatch } from "./compat.ts";
 import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
@@ -655,7 +655,8 @@ class CodexSession implements KernelSession {
   private mismatchTold?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
-  private readonly pendingBriefReminders = new Map<string, string>();
+  private pendingBrief?: { text: string; remember?: () => void };
+  private addonContext?: Record<string, { kind: string; value: string }>;
 
   private models: KernelOption[] = [...DEFAULT_MODELS];
   private selectedModel: string;
@@ -1512,7 +1513,7 @@ class CodexSession implements KernelSession {
       this.turnPrevTotalKey = null;
 
       const review =
-        !this.pendingBriefReminders.has(threadId) &&
+        !this.pendingBrief &&
         /^\/review(?:\s+([\s\S]+))?$/.exec(command);
       if (command === "/compact" || review) {
         if (review && (this.policy().sandbox === "read-only" || this.selectedMode !== "agent")) {
@@ -1549,8 +1550,10 @@ class CodexSession implements KernelSession {
         if (this.activeTurnId !== turn.id) return;
       }
 
-      const fallbackReminder = this.pendingBriefReminders.get(threadId) ?? null;
-      this.pendingBriefReminders.delete(threadId);
+      const pending = this.pendingBrief;
+      const fallbackReminder = pending && formatForeignBriefReminder({
+        files: [], skills: [], instructions: pending.text,
+      });
 
       let continuationReason: string | null = null;
       let iteration = 0;
@@ -1608,6 +1611,7 @@ class CodexSession implements KernelSession {
         const params: Record<string, unknown> = {
           threadId,
           input: built.input,
+          ...(this.addonContext && { additionalContext: this.addonContext }),
           model: requestedModel,
           approvalPolicy,
           sandboxPolicy: toSandboxPolicy(
@@ -1639,6 +1643,10 @@ class CodexSession implements KernelSession {
           this.subTurnResolver = resolve;
         });
         const started = await this.startCodexSubTurn(client, params, built.fallbackInput);
+        if (pending && this.pendingBrief === pending) {
+          pending.remember?.();
+          this.pendingBrief = undefined;
+        }
         if (params.serviceTier !== undefined) {
           this.appliedServiceTier =
             typeof params.serviceTier === "string" ? params.serviceTier : null;
@@ -2223,7 +2231,8 @@ class CodexSession implements KernelSession {
       this.currentEmit.state({ loadingHistory: false, loadingEarlier: false });
     }
     this.currentEmit.state({ canFork: false, hasEarlierHistory: false });
-    this.pendingBriefReminders.clear();
+    this.pendingBrief = undefined;
+    this.addonContext = undefined;
     this.goalTranscript = [];
     this.goalCheckTokens = 0;
   }
@@ -3020,7 +3029,14 @@ class CodexSession implements KernelSession {
       client,
       this.ctx.cwd,
     );
+    const brief = this.resolveBrief();
+    const rules = brief?.ownPrompt ? [] : addons.instructions;
+    const native = rules.length > 0 &&
+      (await compatibility(this.ctx.host, client.version, client.executable)).additionalContext;
     if (client !== this.client) throw Error("Codex session released");
+    const context = native ? Object.fromEntries(rules.map((value, i) =>
+      [`diocode.addon.${i}`, { kind: "application", value }])) : undefined;
+    const legacy = native ? [] : rules;
     const resumeId = this.resumeId;
     if (resumeId) {
       const params: Record<string, unknown> = {
@@ -3164,7 +3180,12 @@ class CodexSession implements KernelSession {
         this.threadHasRollout = true;
         void this.terminals?.refresh();
         void this.mcpStatus?.refresh();
-        this.pendingBriefReminders.delete(this.threadId);
+        this.addonContext = context;
+        // Older clients replay the original instructions even when new ones are supplied.
+        if (legacy.length) {
+          const { missing, remember } = threadAddons(this.ctx.host, this.threadId, legacy);
+          if (missing.length) this.pendingBrief = { text: missing.join("\n\n"), remember };
+        }
         emit.state({ sessionId: this.threadId });
         return this.threadId;
       } catch (err) {
@@ -3203,12 +3224,8 @@ class CodexSession implements KernelSession {
     }
 
     if (this.ctx.persist === false) params.ephemeral = true;
-    const brief = this.resolveBrief();
     const briefText = brief ? formatForeignBriefBody(brief) : null;
-    const briefBody =
-      brief?.ownPrompt === true
-        ? briefText
-        : [briefText, ...addons.instructions].filter(Boolean).join("\n\n") || null;
+    const briefBody = [briefText, ...legacy].filter(Boolean).join("\n\n") || null;
     let usedNativeBrief = false;
     if (briefBody) {
       if (brief?.ownPrompt === true) {
@@ -3322,12 +3339,12 @@ class CodexSession implements KernelSession {
     this.resumeId = this.ctx.persist === false ? undefined : id;
     void this.mcpStatus?.refresh();
     this.lastTotalUsage = zeroCodexBreakdown();
-    if (briefBody && !usedNativeBrief) {
-      // Use the exact rejected instructions, including add-ons, once on the first turn.
-      const reminder = formatForeignBriefReminder({
-        systemPrompt: briefBody, ownPrompt: true, files: [], skills: [],
-      });
-      if (reminder) this.pendingBriefReminders.set(id, reminder);
+    this.addonContext = context;
+    const record = legacy.length && this.ctx.persist !== false
+      ? threadAddons(this.ctx.host, id, legacy) : undefined;
+    if (usedNativeBrief) record?.remember();
+    else if (briefBody) {
+      this.pendingBrief = { text: briefBody, remember: record?.remember };
     }
     emit.state({ sessionId: id });
     return id;

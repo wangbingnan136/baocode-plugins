@@ -30,25 +30,36 @@ export const NEEDS: [LocalizedText, ...string[]][] = [
 ];
 
 /** A custom binary can have the same version as the bundled one. */
-const checks = new Map<string, Promise<LocalizedText[]>>();
+interface Compatibility {
+  missing: LocalizedText[];
+  additionalContext: boolean;
+}
+const unknown: Compatibility = { missing: [], additionalContext: false };
+const checks = new Map<string, Promise<Compatibility>>();
+
+export async function compatibility(
+  ctx: KernelHostContext, version?: string, executable = resolveCodexBinary(ctx),
+): Promise<Compatibility> {
+  if (!version || !executable) return unknown;
+  const key = executable + "\n" + version;
+  let check = checks.get(key);
+  if (!check) {
+    check = inspectSchema(ctx, executable).catch((error) => {
+      ctx.log("warn", "Could not compare the plugin with this Codex", {
+        version, error: redactDiagnostics(String(error)),
+      });
+      return unknown;
+    });
+    checks.set(key, check);
+  }
+  return check;
+}
 
 /** A line for the user on what this Codex lacks; none when the two fit, or it cannot be told. */
 export async function mismatch(
   ctx: KernelHostContext, version?: string, executable = resolveCodexBinary(ctx),
 ): Promise<string | undefined> {
-  if (!version || !executable) return undefined;
-  const key = executable + "\n" + version;
-  let check = checks.get(key);
-  if (!check) {
-    check = lacking(ctx, executable).catch((error) => {
-      ctx.log("warn", "Could not compare the plugin with this Codex", {
-        version, error: redactDiagnostics(String(error)),
-      });
-      return [];
-    });
-    checks.set(key, check);
-  }
-  const features = await check;
+  const { missing: features } = await compatibility(ctx, version, executable);
   if (!features.length) return undefined;
   const say = (text: LocalizedText) => resolveLocalized(text, ctx.locale);
   const list = features.map(say).join(say({ en: ", ", zh: "、" }));
@@ -60,7 +71,7 @@ export async function mismatch(
 
 // shortcut: compares names alone; compare the params too, which the same files
 // describe, once a request that kept its name breaks.
-async function lacking(ctx: KernelHostContext, executable: string): Promise<LocalizedText[]> {
+async function inspectSchema(ctx: KernelHostContext, executable: string): Promise<Compatibility> {
   const dir = await mkdtemp(join(tmpdir(), "codex-schema-"));
   try {
     const { command, args, env } = resolveCodexSpawnCommand(
@@ -78,13 +89,17 @@ async function lacking(ctx: KernelHostContext, executable: string): Promise<Loca
     }).exited;
     if (code !== 0) throw new Error("Codex schema generation failed (exit " + code + ")");
     const files = ["ClientRequest", "ServerRequest", "ServerNotification"];
-    const listed = (
-      await Promise.all(files.map((file) => readFile(join(dir, `${file}.json`), "utf8")))
-    ).join("\n");
+    const schemas = await Promise.all(files.map((file) => readFile(join(dir, `${file}.json`), "utf8")));
+    const listed = schemas.join("\n");
     const has = (name: string) => listed.includes(`"${name}"`);
     // The chat has just used it: not listed, the list is what changed.
     if (!has("initialize")) throw new Error("Codex lists its requests in another way");
-    return NEEDS.filter(([, ...names]) => !names.every(has)).map(([feature]) => feature);
+    const defs = JSON.parse(schemas[0]).definitions;
+    return {
+      missing: NEEDS.filter(([, ...names]) => !names.every(has)).map(([feature]) => feature),
+      additionalContext: !!defs?.TurnStartParams?.properties?.additionalContext &&
+        defs.AdditionalContextKind?.enum?.includes("application") === true,
+    };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -136,7 +136,7 @@ async function open(options: {
   const rpc = () => {
     const log = join(dir, "rpc.jsonl");
     return existsSync(log)
-      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, any>)
+      ? readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line) as Record<string, any>)
       : [];
   };
   const prompts = () => rpc().filter((m) => m.method === "turn/start")
@@ -369,7 +369,7 @@ describe("what is switched on in the app for Codex too", () => {
       rtk: { path: dir, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 10 }] }] }, instructions: "Output is condensed." },
       ponytail: { instructions: "Be lazy." },
     };
-    const { session: opened, emit, rpc } = await open({
+    const { session: opened, emit, rpc, prompts } = await open({
       dir,
       codex: { hooks },
       host: { config: { binaryPath: join(dir, "fake-codex"), addons } },
@@ -380,9 +380,10 @@ describe("what is switched on in the app for Codex too", () => {
       },
     });
     await opened.send({ id: "one", text: "hello" }, emit);
+    if (resume) await opened.send({ id: "two", text: "again" }, emit);
     const started = rpc().findLast((m) => m.argv)!;
     const thread = rpc().find((m) => m.method === "thread/start" || m.method === "thread/resume")!;
-    return { dir, args: started.argv as string[], path: started.path as string, thread: thread.params as Record<string, any> };
+    return { dir, prompts: prompts(), args: started.argv as string[], path: started.path as string, thread: thread.params as Record<string, any> };
   }
 
   test("a hook is given for the conversation and trusted with what the user trusts by now, and the words told", async () => {
@@ -406,6 +407,9 @@ describe("what is switched on in the app for Codex too", () => {
 
     const resumed = await start({ hooks: [ours], resume: "thr-9" });
     expect(resumed.thread.config).toEqual({ "hooks.state": trust(ours) });
+    expect(resumed.prompts[0]).toContain("Output is condensed.\n\nBe lazy.");
+    expect(resumed.prompts[0]).not.toContain("The app's own.");
+    expect(resumed.prompts[1]).toBe("again");
   });
 
   test("a disabled session hook cannot condense output", async () => {

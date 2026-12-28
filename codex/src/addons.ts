@@ -2,8 +2,9 @@
 // setting `addons`): a program with hooks (RTK), or words alone (Ponytail).
 // Nothing is written into the user's CODEX_HOME: the hooks are given on the
 // command line, and trusted for the conversation, these alone.
-import { existsSync } from "node:fs";
-import { delimiter } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import type { CodexClient } from "./client.ts";
 
@@ -135,4 +136,29 @@ export async function addonsForThread(
     ];
   });
   return { config: { "hooks.state": Object.fromEntries(state) }, instructions };
+}
+
+// Codex replays instructions from its own history. Keep only fingerprints here.
+const fingerprint = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export function threadAddons(ctx: KernelHostContext, id: string, instructions: string[]) {
+  const dir = join(ctx.pluginDataDir, "thread-addons");
+  const file = join(dir, fingerprint(id));
+  let known = new Set<string>();
+  try {
+    known = new Set(readFileSync(file, "utf8").split("\n"));
+  } catch { /* First use, or no local record. */ }
+  const missing = instructions.filter((text) => !known.has(fingerprint(text)));
+  return {
+    missing,
+    remember() {
+      if (!missing.length) return;
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file, [...known, ...missing.map(fingerprint)].join("\n"));
+      } catch {
+        ctx.log?.("warn", "Could not remember add-on instructions for the next resume");
+      }
+    },
+  };
 }
