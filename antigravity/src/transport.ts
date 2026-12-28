@@ -1212,6 +1212,7 @@ export interface AgyTransportRuntime {
   readonly isApiKeyMode?: boolean;
   readonly brainDir?: string | null;
   readonly addonServers?: readonly string[];
+  readonly addonInstructions?: readonly string[];
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -4621,6 +4622,7 @@ export class AgyTransport implements KernelSession {
       this.appendedSystemPrompt ?? DEFAULT_APPENDED_SYSTEM_PROMPT,
     ];
     if (this.instructions) parts.push(this.instructions);
+    parts.push(...(this.runtime.addonInstructions ?? []));
     if (briefText) parts.push(briefText);
     parts.push(
       "Notes from BaoCode, the app you run in, come in <system-reminder> " +

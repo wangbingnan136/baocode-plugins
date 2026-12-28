@@ -218,6 +218,7 @@ class FakeRuntime implements AgyTransportRuntime {
 
   readonly withAddons: (boolean | undefined)[] = [];
   addonServers: string[] = [];
+  addonInstructions: string[] = [];
 
   async start(_cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport> {
     this.withAddons.push(opts?.addons);
@@ -977,11 +978,15 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
   test("DioCode: a project of another machine has none of the add-ons, whose tools are for this one's files", async () => {
     const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    runtime.addonInstructions = ["Be lazy."];
     const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
     ctx.workspace = { folders: [], tools: [] };
     const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
     await new KernelHarness(transport, stream, onStream).send("hello");
     expect(runtime.withAddons).toEqual([false]);
+    // Words are for any machine's files.
+    const opened = runtime.started[0].requests.find((r) => r.method === "session/new");
+    expect(JSON.stringify(opened)).toContain("Be lazy.");
     await transport.end();
   });
 

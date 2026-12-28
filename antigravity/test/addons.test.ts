@@ -27,7 +27,7 @@ let runtime: AgyRuntimeManager;
 let config: Record<string, unknown>;
 
 /** What the fake agy was run with, in order. */
-const runs = (): { args: string[]; home: string }[] =>
+const runs = (): { args: string[]; home: string; path: string }[] =>
   existsSync(`${agy}.log`)
     ? readFileSync(`${agy}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     : [];
@@ -86,7 +86,7 @@ beforeEach(() => {
     `#!${process.execPath}
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME }) + "\\n");
+appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME, path: process.env.PATH }) + "\\n");
 if (args[0] === "plugin") {
   if (existsSync(${JSON.stringify(agy)} + ".offline")) {
     console.error("Error: failed to clone plugin: no network");
@@ -205,6 +205,51 @@ test("a repository of another plugin is refused, not installed over and over", a
   expect(installs()).toHaveLength(1);
   expect(readdirSync(path.dirname(linked()))).toEqual([]);
   expect(await open()).toEqual(plain());
+});
+
+test("one of the app's own, with a program and hooks, is written out as an agy plugin, for this machine's projects", async () => {
+  const program = path.join(dir, "tools");
+  mkdirSync(program);
+  const hooks = {
+    PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "rtk hook antigravity" }] }],
+  };
+  const rtk = { path: program, hooks, instructions: "Output is condensed." };
+  config = { addons: { rtk } };
+  const at = path.join(runtime.root, "addons", "config", "plugins", "rtk");
+  const file = (name: string) => readFileSync(path.join(at, name), "utf8");
+
+  // Two at once, as a conversation and the warm-up after it.
+  const both = await Promise.all([runtime.start(project), runtime.start(project)]);
+  await waitFor(() => acpRuns().length === 2);
+  await Promise.all(both.map((transport) => transport.close()));
+  expect(acpRuns()).toEqual([withAddons(), withAddons()]);
+  expect(runs().at(-1)!.path.split(path.delimiter)[0]).toBe(program);
+  expect(JSON.parse(file("plugin.json"))).toEqual({ name: "rtk" });
+  expect(JSON.parse(file("hooks.json"))).toEqual({ rtk: hooks });
+  expect(file("rules/AGENTS.md")).toBe("Output is condensed.");
+  // Told by the plugin's rules, not twice.
+  expect(runtime.addonInstructions).toEqual([]);
+
+  opened = 2;
+  expect(await open({ addons: false })).toEqual(plain());
+  expect(runs().at(-1)!.path.split(path.delimiter)[0]).not.toBe(program);
+
+  config = { addons: { rtk: { ...rtk, instructions: "Said anew." } } };
+  await open();
+  expect(file("rules/AGENTS.md")).toBe("Said anew.");
+
+  // Its program is not on this machine: every command would fail in its hook.
+  config = { addons: { rtk: { ...rtk, path: path.join(dir, "elsewhere") } } };
+  expect(await open()).toEqual(plain());
+  expect(existsSync(at)).toBe(false);
+});
+
+test("one that is words alone is told in every conversation, with no plugin for it", async () => {
+  config = { addons: { ponytail: { instructions: "Be lazy." } } };
+  expect(runtime.addonInstructions).toEqual(["Be lazy."]);
+  expect(await open()).toEqual(plain());
+  config = {};
+  expect(runtime.addonInstructions).toEqual([]);
 });
 
 test("what is no plugin of a GitHub repository is not taken for one", async () => {

@@ -767,6 +767,15 @@ export async function fetchGeminiGatewayModels(opts: {
   }
 }
 
+/**
+ * One of the app's setting `addons`: an agy plugin, by its GitHub repository,
+ * or what the app has of one itself: its program's folder, hooks as agy's
+ * `hooks.json` has them, and what the agent is told.
+ */
+export type AgyAddon =
+  | string
+  | { path?: string; hooks?: Record<string, unknown>; instructions?: string };
+
 export interface AgyRuntimeOptions {
   /** Override `<dataDir>/antigravity` root (primarily for tests). */
   root?: string;
@@ -873,6 +882,7 @@ export class AgyRuntimeManager {
   private installInFlight: Promise<AgyBuild> | null = null;
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
+  private addonSync: Promise<boolean> = Promise.resolve(false);
 
   private lastCredentialFingerprint: string | null = null;
   private lastCredentialAccount: string | null = null;
@@ -1192,21 +1202,55 @@ export class AgyRuntimeManager {
     await rename(tmp, settingsPath);
   }
 
-  /**
-   * The agy plugins the app has on for this agent (its catalog's `addon`
-   * entries): name to GitHub repository.
-   */
-  private get wantedAddons(): Map<string, string> {
+  /** The add-ons the app has on for this agent, by name. */
+  private get addons(): [name: string, addon: AgyAddon][] {
     const raw = this.ctx.config.addons;
-    if (typeof raw !== "object" || raw === null) return new Map();
-    return new Map(
-      Object.entries(raw).filter(
-        ([name, source]) =>
-          /^[A-Za-z0-9][\w.-]*$/.test(name) &&
-          typeof source === "string" &&
-          /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(source),
-      ) as [string, string][],
+    if (typeof raw !== "object" || raw === null) return [];
+    return Object.entries(raw).filter(
+      ([name, addon]) =>
+        /^[A-Za-z0-9][\w.-]*$/.test(name) &&
+        (typeof addon === "string"
+          ? /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(addon)
+          : typeof addon === "object" && addon !== null),
     );
+  }
+
+  /**
+   * Those that are agy plugins here: of a repository, or with hooks whose
+   * program is on this machine.
+   */
+  private get wantedAddons(): Map<string, AgyAddon> {
+    return new Map(
+      this.addons.filter(([, addon]) =>
+        typeof addon === "string"
+          ? true
+          : addon.hooks !== undefined && existsSync(addon.path ?? ""),
+      ),
+    );
+  }
+
+  /**
+   * What those that are words alone tell the agent, in a conversation about
+   * any machine's files.
+   */
+  get addonInstructions(): string[] {
+    return this.addons.flatMap(([, addon]) =>
+      typeof addon === "object" && addon.hooks === undefined && addon.instructions
+        ? [addon.instructions]
+        : [],
+    );
+  }
+
+  /** `environment` with the add-ons' programs first on its `PATH`. */
+  private withAddonPaths(environment: Record<string, string>): Record<string, string> {
+    const folders = [...this.wantedAddons.values()].flatMap((addon) =>
+      typeof addon === "object" && addon.path ? [addon.path] : [],
+    );
+    if (folders.length === 0) return environment;
+    // Windows names it `Path`.
+    const key = Object.keys(environment).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    const value = [...folders, environment[key]].filter(Boolean).join(this.isWindows ? ";" : ":");
+    return { ...environment, [key]: value };
   }
 
   /** What agy takes its add-ons from, laid out as `~/.gemini` is. */
@@ -1238,14 +1282,20 @@ export class AgyRuntimeManager {
 
   /**
    * Puts the wanted add-ons into [addonsDir], and what is not wanted any more
-   * out of it: a link to the copy the user's own agy keeps, so that one update
-   * serves both, else one agy installs there in the background. Whether there
-   * is any to load.
+   * out of it. Of a repository's, a link to the copy the user's own agy keeps,
+   * so that one update serves both, else one agy installs there in the
+   * background; the app's own is written out as agy has them. Whether there is
+   * any to load.
    *
    * shortcut: a copy installed here stays at its version until switched off
    * and on; install again once in a while if people without their own ask.
    */
-  private async syncAddons(): Promise<boolean> {
+  private syncAddons(): Promise<boolean> {
+    // One after the other: a conversation and a warm-up begin at once.
+    return (this.addonSync = this.addonSync.then(() => this.putAddons()));
+  }
+
+  private async putAddons(): Promise<boolean> {
     const wanted = this.wantedAddons;
     const dir = path.dirname(this.addonAt("x"));
     if (wanted.size === 0 && !existsSync(dir)) return false;
@@ -1263,6 +1313,22 @@ export class AgyRuntimeManager {
       const userHome = appHome(this.ctx.env, this.isWindows).trim();
       for (const [name, source] of wanted) {
         const at = this.addonAt(name);
+        if (typeof source === "object") {
+          const files = [
+            ["hooks.json", JSON.stringify({ [name]: source.hooks })],
+            [path.join("rules", "AGENTS.md"), source.instructions ?? ""],
+            // Last: with it there, the plugin is one.
+            ["plugin.json", JSON.stringify({ name })],
+          ] as const;
+          const kept = await Promise.all(
+            files.map(([file]) => readFile(path.join(at, file), "utf8").catch(() => null)),
+          );
+          if (files.every(([, text], i) => text === kept[i])) continue;
+          await remove(at);
+          await mkdir(path.join(at, "rules"), { recursive: true });
+          for (const [file, text] of files) await writeFile(path.join(at, file), text, "utf8");
+          continue;
+        }
         const own = path.join(userHome, ".gemini", "config", "plugins", name);
         if (userHome && existsSync(path.join(own, "plugin.json"))) {
           if ((await readlink(at).catch(() => null)) === own) continue;
@@ -2002,7 +2068,8 @@ export class AgyRuntimeManager {
       const geminiDir = opts?.geminiDir ?? this.home;
       await mkdir(geminiDir, { recursive: true });
       await this.syncProviderSettings(geminiDir);
-      const processEnv = opts?.processEnvironment ?? resolvedEnv;
+      const given = opts?.processEnvironment ?? resolvedEnv;
+      const processEnv = opts?.addons ? this.withAddonPaths(given) : given;
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
       }
@@ -3985,11 +4052,13 @@ export class AgyRuntimeManager {
       authMode: this.authMode,
       apiKeyConfigured: Boolean(this.apiKey),
       apiBaseUrl: this.apiBaseUrl,
-      addons: [...this.wantedAddons.keys()].map((name) => ({
-        name,
-        version: this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version ?? null,
-        error: this.addonInstalls.get(name) ?? null,
-      })),
+      addons: this.addons
+        .filter(([, addon]) => typeof addon === "string")
+        .map(([name]) => ({
+          name,
+          version: this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version ?? null,
+          error: this.addonInstalls.get(name) ?? null,
+        })),
       now: this.now(),
     };
   }
