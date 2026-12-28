@@ -5,7 +5,8 @@
 Turned on in the app's Plugins page, the app:
 
 - downloads the release named under `tool.release` for the machine's platform, checks it against the release's `checksums.txt`, keeps it in its data folder, and looks for a new release once a day;
-- puts that folder first on the `PATH` of each Claude Code session started on the machine, adds `tool.hooks` to the session's hooks, and tells the agent `tool.instructions`.
+- puts that folder first on the `PATH` of each Claude Code session started on the machine, adds `tool.hooks` to the session's hooks, and tells the agent `tool.instructions`;
+- gives the same to the plugins of the agents in `tool.agents`, Codex and Antigravity, each with RTK's own hook for it (`rtk hook codex`, `rtk hook antigravity`). Codex is left alone where the user's own Codex runs that hook already.
 
 The user's own RTK, if they have one set up, is not touched.
 

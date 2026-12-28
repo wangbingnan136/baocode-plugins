@@ -16,7 +16,8 @@ An entry of `catalog.json` says what it is with `type`; one without is a `kernel
 | `type` | What it is | Where its code is | What the entry holds |
 | --- | --- | --- | --- |
 | `kernel` | An agent the app talks to | Its folder here, run by the app's Bun host | `source`, and what the list shows of it |
-| `tool` | A command line the app keeps and adds to its Claude Code sessions (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
+| `tool` | A command line the app keeps and adds to its Claude Code sessions, and to other agents' (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
+| `addon` | A plugin of another agent's own (agy's agy-fast), loaded by that agent while it is on; or words several agents are told (Ponytail) | Its own repository on GitHub; the words are in the entry | `addon`: whose it is and where from, or the words and for whom |
 | `feature` | A part of the app turned on and off as a whole (the scheduled tasks, the swarm) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own; `feature`: what of it changes without a new app |
 
 A `tool` entry:
@@ -43,7 +44,27 @@ A `tool` entry:
 
 - `release.base` is a repository's releases on GitHub, over HTTPS; the app takes `<base>/<asset>` and checks it against `<base>/<checksums>` (as `sha256sum` prints them). `assets` is by `<os>-<arch>` (`darwin`, `linux`, `win`; `arm64`, `x64`), or `<os>-<arch>-<libc>` (`gnu`, `musl`) where the libc tells builds apart. The archive holds `binary` at its top, and `<binary> --version` prints the version last on its first line.
 - `hooks` are Claude Code's, and each command runs `binary` itself (`rtk …`): the app refuses an entry whose hook runs anything else, so the catalog names no command of its own.
+- `agents`: the same `hooks` for other agents, by the `id` of each one's plugin and with that agent's names for its tools (`{ "codex": { "PreToolUse": […] } }`). See "What an agent's plugin is given" below.
 - A tool is off until the user turns it on.
+
+An `addon` entry's `addon` object is one of two:
+
+- `kernel` and `source`: a plugin of the agent of that `id`, from `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest.
+- `agents` and `instructions`: words each of those agents is told, `claude-code` or a kernel's `id`. Claude Code is told by the app, but for a user whose own Claude Code runs a plugin of that `id` already.
+
+It is off until the user turns it on. A DioCode that does not know the type does not list it.
+
+**What an agent's plugin is given.** The app keeps what is on for an agent in its plugin's setting `addons`, by the entry's `id`, and the plugin does the rest:
+
+```json
+{
+  "agy-fast": "https://github.com/INK-Q/agy-fast",
+  "rtk": { "path": "/…/tools/rtk/bin", "hooks": { "PreToolUse": ["…"] }, "instructions": "…" },
+  "ponytail": { "instructions": "…" }
+}
+```
+
+Antigravity's and Codex's plugins read it (each one's README, "In DioCode"); others do not know it. A project of another machine gets the words alone: programs and agents' own plugins work on this one's files.
 
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
@@ -70,6 +91,8 @@ An agent kernel:
 
 A tool: add its entry to `catalog.json` as above, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
 
+An add-on: add its entry, and a folder `<id>/` with its icon. Nothing changes in the app.
+
 A feature: its code goes in the app and is released with it; add its entry here so that the catalog has its name and description.
 
 ## Developing
@@ -84,19 +107,20 @@ bun test
 
 ## Taking upstream's plugin changes
 
-The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), and Codex's up to `6448d879`, after 2.0.18 (its 0.2.10); in 2.0.15 upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
+The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), where it dropped every plugin but Antigravity and Codex (`9bdd1e06`): a merge or a `git subtree split` of its `main` would delete the others here. Those two are taken since, Codex up to `6448d879` (its 0.2.10) and Antigravity up to `6a56f03b` (its 0.1.6 and twelve fixes after it).
+
+Both are upstream's own files with a few changes on them. Take a new version whole, as a commit of its own:
 
 ```sh
 # in ../baocode
 git fetch upstream
-git format-patch --relative=kernels/plugins -o /tmp/upstream-plugins 845971ee..upstream/main -- kernels/plugins
+git log --oneline 6a56f03b..upstream/main -- kernels/plugins/antigravity
 # here
-git am /tmp/upstream-plugins/*.patch
+rm -r antigravity
+git -C ../baocode archive upstream/main kernels/plugins/antigravity | tar -x --strip-components=2
 ```
 
-Then raise the version of each plugin they change, and the commit above to the last one taken.
-
-Codex is upstream's own files with a few changes on them: take a new version whole, then `codex/test/diocode.test.ts` and `health.test.ts` say what is missing.
+Then put DioCode's changes back, listed in each readme under "In DioCode": `git merge-file` with the version taken before as the base does most of it, and the plugin's tests with `health.test.ts` say what is missing. Raise the plugin's version, and the commits above to the last one taken.
 
 Upstream's `kernels/catalog.json` is not part of that; copy new entries into `catalog.json` by hand, with the `source` above.
 

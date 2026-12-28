@@ -10,6 +10,8 @@ const catalog: Entry[] = JSON.parse(
 const at = (path: string) => new URL(path, import.meta.url);
 const typeOf = (entry: Entry) => entry.type ?? "kernel";
 const name = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const isKernel = (id: string) =>
+  catalog.some((entry) => entry.id === id && typeOf(entry) === "kernel");
 
 test("each entry has an id of its own, a label, and a type the app knows", () => {
   const ids = catalog.map((entry) => entry.id);
@@ -18,7 +20,7 @@ test("each entry has an id of its own, a label, and a type the app knows", () =>
     expect(entry.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/);
     expect(entry.id).not.toBe("claude-code");
     expect(entry.label, entry.id).toBeTruthy();
-    expect(["kernel", "tool", "feature"], entry.id).toContain(typeOf(entry));
+    expect(["kernel", "tool", "feature", "addon"], entry.id).toContain(typeOf(entry));
   }
 });
 
@@ -92,7 +94,9 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
       expect(platform, id).toMatch(/^(darwin|linux|win)-(arm64|x64)(-(gnu|musl))?$/);
       expect(file, id).toMatch(name);
     }
-    for (const matchers of Object.values(tool.hooks ?? {}) as Entry[][]) {
+    for (const agent of Object.keys(tool.agents ?? {})) expect(isKernel(agent), id).toBe(true);
+    const hooks = [tool.hooks ?? {}, ...Object.values(tool.agents ?? {})] as Entry[];
+    for (const matchers of hooks.flatMap((of) => Object.values(of)) as Entry[][]) {
       for (const matcher of matchers) {
         expect(matcher.hooks.length, id).toBeGreaterThan(0);
         for (const hook of matcher.hooks as Array<{ type: string; command: string }>) {
@@ -101,6 +105,24 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
           expect(hook.command === tool.binary || hook.command.startsWith(`${tool.binary} `), id).toBe(true);
           expect(hook.command, id).not.toMatch(/[;&|<>`$\n\r]/);
         }
+      }
+    }
+  }
+});
+
+test("an addon is a plugin of one agent here, from GitHub, or words for several", () => {
+  const addons = catalog.filter((entry) => typeOf(entry) === "addon");
+  expect(addons.length).toBeGreaterThan(0);
+  for (const { id, addon } of addons) {
+    if (addon.instructions === undefined) {
+      expect(isKernel(addon.kernel), id).toBe(true);
+      // As the app and the agent's plugin check it: neither takes another.
+      expect(addon.source, id).toMatch(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/);
+    } else {
+      expect(addon.instructions.trim().length, id).toBeGreaterThan(0);
+      expect(addon.agents.length, id).toBeGreaterThan(0);
+      for (const agent of addon.agents) {
+        expect(agent === "claude-code" || isKernel(agent), `${id} ${agent}`).toBe(true);
       }
     }
   }

@@ -258,6 +258,12 @@ export class AcpToolCall {
    * what is now.
    */
   get diff(): AcpToolDiff | null {
+    return this.diffs[0] ?? null;
+  }
+
+  /** All of it: agy asks leave for an edit of several places with one of each. */
+  get diffs(): AcpToolDiff[] {
+    const diffs: AcpToolDiff[] = [];
     for (const block of this.content) {
       if (
         isRecord(block) &&
@@ -265,14 +271,14 @@ export class AcpToolCall {
         typeof block.path === "string" &&
         typeof block.newText === "string"
       ) {
-        return {
+        diffs.push({
           path: normalizeAcpPath(block.path),
           oldText: typeof block.oldText === "string" ? block.oldText : null,
           newText: block.newText,
-        };
+        });
       }
     }
-    return null;
+    return diffs;
   }
 
   /** The file it is about, as its input or its locations name it. */
@@ -623,13 +629,18 @@ export function claudeToolUse(
             input: { file_path: diff.path, content: diff.newText },
           };
         }
-        const hunk = computeHunk(diff.oldText, diff.newText, 0);
+        const edits = call.diffs
+          .filter((d) => d.path === diff.path)
+          .flatMap((d) => computeHunks(d.oldText ?? "", d.newText, 0))
+          .map((h) => ({ old_string: h.before, new_string: h.after }));
+        if (edits.length > 1) {
+          return { name: "MultiEdit", input: { file_path: diff.path, edits } };
+        }
         return {
           name: "Edit",
           input: {
             file_path: diff.path,
-            old_string: hunk?.before ?? diff.oldText,
-            new_string: hunk?.after ?? diff.newText,
+            ...(edits[0] ?? { old_string: diff.oldText, new_string: diff.newText }),
           },
         };
       }
@@ -786,7 +797,8 @@ export function claudeToolResult(
       };
     }
     case "Write":
-    case "Edit": {
+    case "Edit":
+    case "MultiEdit": {
       if (call.failed) break;
       const diff = call.diff;
       if (diff === null) break;
@@ -811,16 +823,16 @@ export function claudeToolResult(
           if (fileText.charCodeAt(i) === 0x0a) offset++;
         }
       }
-      const hunk = computeHunk(before, diff.newText, offset);
+      const hunks = computeHunks(before, diff.newText, offset);
       const structured: Record<string, unknown> = {
         filePath: diff.path,
-        oldString: hunk?.before ?? before,
-        newString: hunk?.after ?? diff.newText,
+        oldString: hunks[0]?.before ?? before,
+        newString: hunks[0]?.after ?? diff.newText,
       };
       if (fileText === diff.newText) {
         structured.originalFile = before;
       }
-      structured.structuredPatch = hunk === null ? [] : [hunk.patch];
+      structured.structuredPatch = hunks.map((h) => h.patch);
       return {
         content: `The file ${diff.path} has been updated successfully.`,
         isError: false,
@@ -844,49 +856,111 @@ interface PatchHunk {
   };
 }
 
-function computeHunk(
-  before: string,
-  after: string,
-  offset: number,
-): PatchHunk | null {
-  const a = before.split("\n");
-  const b = after.split("\n");
+/** Lines `from`..`to` of the old text, where lines `at`..`until` of the new are. */
+interface Change {
+  from: number;
+  to: number;
+  at: number;
+  until: number;
+}
+
+/**
+ * What changed from `a` to `b`, place by place (Myers' shortest edit). Past
+ * `most` changed lines all of it is one: the cost grows with their square.
+ */
+function changedPlaces(a: string[], b: string[], most = 300): Change[] {
   let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) {
-    start++;
-  }
-  if (start === a.length && start === b.length) return null;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let end = 0;
   while (
-    end < a.length - start &&
-    end < b.length - start &&
+    end < Math.min(a.length, b.length) - start &&
     a[a.length - 1 - end] === b[b.length - 1 - end]
   ) {
     end++;
   }
-  const context = 3;
-  const from = start < context ? 0 : start - context;
-  const tail = end < context ? end : context;
-  const oldLines = a.slice(from, a.length - end + tail);
-  const newLines = b.slice(from, b.length - end + tail);
-  const lines: string[] = [];
-  for (const line of a.slice(from, start)) lines.push(` ${line}`);
-  for (const line of a.slice(start, a.length - end)) lines.push(`-${line}`);
-  for (const line of b.slice(start, b.length - end)) lines.push(`+${line}`);
-  for (const line of a.slice(a.length - end, a.length - end + tail)) {
-    lines.push(` ${line}`);
+  const n = a.length - end;
+  const m = b.length - end;
+  if (start === n && start === m) return [];
+
+  // How far down `a` each diagonal gets with `d` changes, for each `d`.
+  const reached: Map<number, number>[] = [];
+  let reach = new Map([[1, start]]);
+  const goesDown = (r: Map<number, number>, k: number, d: number): boolean =>
+    k === -d || (k !== d && r.get(k - 1)! < r.get(k + 1)!);
+  search: for (let d = 0; ; d++) {
+    if (d > most) return [{ from: start, to: n, at: start, until: m }];
+    reached.push(reach);
+    reach = new Map(reach);
+    for (let k = -d; k <= d; k += 2) {
+      let x = goesDown(reach, k, d) ? reach.get(k + 1)! : reach.get(k - 1)! + 1;
+      while (x < n && x - k < m && a[x] === b[x - k]) x++;
+      reach.set(k, x);
+      if (x >= n && x - k >= m) break search;
+    }
   }
-  return {
-    before: oldLines.join("\n"),
-    after: newLines.join("\n"),
-    patch: {
-      oldStart: offset + from + 1,
-      oldLines: oldLines.length,
-      newStart: offset + from + 1,
-      newLines: newLines.length,
-      lines,
-    },
-  };
+
+  // Back along it: what is not a line kept is a change.
+  const changes: Change[] = [];
+  let x = n;
+  let y = m;
+  for (let d = reached.length - 1; d > 0; d--) {
+    const k = x - y;
+    const before = goesDown(reached[d]!, k, d) ? k + 1 : k - 1;
+    const px = reached[d]!.get(before)!;
+    const py = px - before;
+    while (x > px && y > py) x--, y--;
+    const next = changes[0];
+    if (next && next.from === x && next.at === y) {
+      next.from = px;
+      next.at = py;
+    } else {
+      changes.unshift({ from: px, to: x, at: py, until: y });
+    }
+    x = px;
+    y = py;
+  }
+  return changes;
+}
+
+/** [changedPlaces], each with the lines around it; close ones are one hunk. */
+function computeHunks(before: string, after: string, offset: number): PatchHunk[] {
+  const context = 3;
+  const a = before.split("\n");
+  const b = after.split("\n");
+  const groups: Change[][] = [];
+  for (const change of changedPlaces(a, b)) {
+    const group = groups.at(-1);
+    if (group && change.from - group.at(-1)!.to <= 2 * context) group.push(change);
+    else groups.push([change]);
+  }
+  return groups.map((group) => {
+    const first = group[0]!;
+    const last = group.at(-1)!;
+    const from = Math.max(0, first.from - context);
+    const to = Math.min(a.length, last.to + context);
+    const newFrom = from + first.at - first.from;
+    const newTo = to + last.until - last.to;
+    const lines: string[] = [];
+    let kept = from;
+    for (const change of group) {
+      for (const line of a.slice(kept, change.from)) lines.push(` ${line}`);
+      for (const line of a.slice(change.from, change.to)) lines.push(`-${line}`);
+      for (const line of b.slice(change.at, change.until)) lines.push(`+${line}`);
+      kept = change.to;
+    }
+    for (const line of a.slice(kept, to)) lines.push(` ${line}`);
+    return {
+      before: a.slice(from, to).join("\n"),
+      after: b.slice(newFrom, newTo).join("\n"),
+      patch: {
+        oldStart: offset + from + 1,
+        oldLines: to - from,
+        newStart: offset + newFrom + 1,
+        newLines: newTo - newFrom,
+        lines,
+      },
+    };
+  });
 }
 
 /**
