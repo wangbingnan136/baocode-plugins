@@ -17,7 +17,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PromptInputOptions } from "@baocode/kernel-sdk";
-import { usesFileTokenStorage } from "./credentials.ts";
+import { ensurePrimaryFileToken, usesFileTokenStorage } from "./credentials.ts";
 import {
   AGY_EFFORTS,
   AgyUnavailable,
@@ -61,6 +61,105 @@ export interface AgyModelsCache {
   account: string | null;
 }
 
+const AGY_EFFORT_ID_SUFFIX = new RegExp(`-(${AGY_EFFORTS.join("|")})$`);
+const AGY_EFFORT_LABEL_SUFFIX =
+  /\s*\((Minimal|Extra Low|Low|Medium|High|Extra High|XHigh)\)$/i;
+
+function sortAgyEfforts(efforts: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  const extras: string[] = [];
+  for (const effort of efforts) {
+    if (!effort || seen.has(effort)) continue;
+    seen.add(effort);
+    if (!(AGY_EFFORTS as readonly string[]).includes(effort)) {
+      extras.push(effort);
+    }
+  }
+  return [
+    ...AGY_EFFORTS.filter((level) => seen.has(level)),
+    ...extras,
+  ];
+}
+
+/**
+ * Collapses thinking-level variants (`-minimal`, `-low`, `-medium`, `-high`,
+ * `-xhigh`) into their base model entry. Handles both raw `agy models` entries
+ * and legacy `account_cache.json` files where newer levels (such as `-xhigh`)
+ * were cached separately from an already-collapsed base model.
+ */
+export function normalizeAgyModels(models: readonly AgyModel[]): AgyModel[] {
+  const baseModels = new Map<string, AgyModel>();
+  const variantsByBase = new Map<string, Array<{ model: AgyModel; level: string }>>();
+
+  for (const model of models) {
+    const match = AGY_EFFORT_ID_SUFFIX.exec(model.id);
+    if (match?.[1]) {
+      const base = model.id.slice(0, match.index);
+      const list = variantsByBase.get(base) ?? [];
+      list.push({ model, level: match[1] });
+      variantsByBase.set(base, list);
+    } else if (!baseModels.has(model.id)) {
+      baseModels.set(model.id, model);
+    }
+  }
+
+  const out: AgyModel[] = [];
+  const done = new Set<string>();
+
+  const emitFamily = (base: string, fallbackLabel: string): void => {
+    if (done.has(base)) return;
+    done.add(base);
+    const primary = baseModels.get(base);
+    const variants = variantsByBase.get(base) ?? [];
+    const efforts = sortAgyEfforts([
+      ...(primary?.efforts ?? []),
+      ...variants.flatMap((v) => [v.level, ...v.model.efforts]),
+    ]);
+    const rawLabel = primary?.label || fallbackLabel;
+    out.push({
+      id: base,
+      label: rawLabel.replace(AGY_EFFORT_LABEL_SUFFIX, ""),
+      efforts,
+    });
+  };
+
+  for (const model of models) {
+    const match = AGY_EFFORT_ID_SUFFIX.exec(model.id);
+    if (match?.[1]) {
+      const base = model.id.slice(0, match.index);
+      const variants = variantsByBase.get(base) ?? [];
+      if (baseModels.has(base) || variants.length > 1) {
+        emitFamily(base, model.label);
+        continue;
+      }
+      if (!done.has(model.id)) {
+        done.add(model.id);
+        out.push({
+          id: model.id,
+          label: model.label,
+          efforts: sortAgyEfforts(model.efforts),
+        });
+      }
+      continue;
+    }
+
+    if ((variantsByBase.get(model.id)?.length ?? 0) > 0) {
+      emitFamily(model.id, model.label);
+      continue;
+    }
+    if (!done.has(model.id)) {
+      done.add(model.id);
+      out.push({
+        id: model.id,
+        label: model.label,
+        efforts: sortAgyEfforts(model.efforts),
+      });
+    }
+  }
+
+  return out;
+}
+
 export function agyModelsCacheFromJson(
   json: Record<string, unknown>,
 ): AgyModelsCache {
@@ -76,7 +175,7 @@ export function agyModelsCacheFromJson(
     typeof rawAccount === "string" && rawAccount.trim().length > 0
       ? rawAccount.trim()
       : null;
-  return { models, account };
+  return { models: normalizeAgyModels(models), account };
 }
 
 export function agyModelsCacheToJson(
@@ -93,51 +192,23 @@ export function agyModelsCacheToJson(
 
 /**
  * Parses `agy models` lines (`<id>\t<label>`), collapsing models that differ
- * only by a thinking-level suffix (`-low`, `-medium`, `-high`) into one entry.
+ * only by a thinking-level suffix (`-minimal`, `-low`, `-medium`, `-high`,
+ * `-xhigh`) into one entry.
  */
 export function parseAgyModels(output: string): AgyModel[] {
-  const rows: Array<[string, string]> = [];
+  const rows: AgyModel[] = [];
   for (const line of output.split("\n")) {
     const parts = line.split("\t");
     if (parts.length < 2) continue;
     const id = parts[0]!.trim();
     if (!id || id.includes(" ")) continue;
-    rows.push([id, parts.slice(1).join("\t").trim()]);
+    rows.push({
+      id,
+      label: parts.slice(1).join("\t").trim(),
+      efforts: [],
+    });
   }
-  const levels = new RegExp(`-(${AGY_EFFORTS.join("|")})$`);
-  const byBase = new Map<string, Array<[string, string, string]>>();
-  for (const [id, label] of rows) {
-    const match = levels.exec(id);
-    if (!match || !match[1]) continue;
-    const base = id.slice(0, match.index);
-    const list = byBase.get(base) ?? [];
-    list.push([id, label, match[1]]);
-    byBase.set(base, list);
-  }
-  const models: AgyModel[] = [];
-  const done = new Set<string>();
-  for (const [id, label] of rows) {
-    const match = levels.exec(id);
-    const base = match ? id.slice(0, match.index) : null;
-    if (base !== null && (byBase.get(base)?.length ?? 0) > 1) {
-      if (done.has(base)) continue;
-      done.add(base);
-      const variants = byBase.get(base)!;
-      models.push({
-        id: base,
-        label: label.replace(/\s*\((Low|Medium|High)\)$/, ""),
-        efforts: AGY_EFFORTS.filter((level) =>
-          variants.some((v) => v[2] === level),
-        ),
-      });
-      continue;
-    }
-    if (!done.has(id)) {
-      done.add(id);
-      models.push({ id, label, efforts: [] });
-    }
-  }
-  return models;
+  return normalizeAgyModels(rows);
 }
 
 const APPLY_AUTH_EMAIL_PATTERN = /applyAuthResult:\s*email=([^,\s]+)/g;
@@ -204,7 +275,7 @@ export async function withAgyGeminiHome<T>(opts: {
   const win = opts.isWindows ?? isWindowsPlatform();
   const target = opts.geminiDir?.trim();
 
-  if (win || !target || !usesFileTokenStorage(baseEnv, win)) {
+  if (!target || !usesFileTokenStorage(baseEnv, win)) {
     return opts.action(baseEnv);
   }
 
@@ -212,23 +283,36 @@ export async function withAgyGeminiHome<T>(opts: {
   let geminiLink: string | null = null;
   try {
     await mkdir(target, { recursive: true });
+    if (!baseEnv.GEMINI_API_KEY) ensurePrimaryFileToken(target, win);
     tempHome = await mkdtemp(path.join(tmpdir(), "baocode-agy-home-"));
     geminiLink = path.join(tempHome, ".gemini");
-    await symlink(target, geminiLink);
-    const adjusted: Record<string, string> = { ...baseEnv };
-    const origHome = (baseEnv.HOME ?? "").trim();
-    if (origHome) {
-      if (!adjusted.XDG_CONFIG_HOME) {
-        adjusted.XDG_CONFIG_HOME = path.join(origHome, ".config");
+    await symlink(target, geminiLink, win ? "junction" : undefined);
+    const adjusted: Record<string, string> = {};
+    for (const [k, v] of Object.entries(baseEnv)) {
+      if (win) {
+        const upper = k.toUpperCase();
+        if (upper === "HOME" || upper === "USERPROFILE") continue;
       }
-      if (!adjusted.XDG_CACHE_HOME) {
-        adjusted.XDG_CACHE_HOME = path.join(origHome, ".cache");
-      }
-      if (!adjusted.XDG_DATA_HOME) {
-        adjusted.XDG_DATA_HOME = path.join(origHome, ".local", "share");
+      adjusted[k] = v;
+    }
+    if (!win) {
+      const origHome = (baseEnv.HOME ?? "").trim();
+      if (origHome) {
+        if (!adjusted.XDG_CONFIG_HOME) {
+          adjusted.XDG_CONFIG_HOME = path.join(origHome, ".config");
+        }
+        if (!adjusted.XDG_CACHE_HOME) {
+          adjusted.XDG_CACHE_HOME = path.join(origHome, ".cache");
+        }
+        if (!adjusted.XDG_DATA_HOME) {
+          adjusted.XDG_DATA_HOME = path.join(origHome, ".local", "share");
+        }
       }
     }
     adjusted.HOME = tempHome;
+    if (win) {
+      adjusted.USERPROFILE = tempHome;
+    }
     return await opts.action(adjusted);
   } finally {
     if (geminiLink) {
@@ -258,6 +342,7 @@ async function execCli(opts: {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
   } catch (error) {
     throw new AgyUnavailable("Antigravity could not start", {
@@ -288,6 +373,47 @@ async function execCli(opts: {
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/**
+ * Has agy install the plugin of the GitHub repository `source` into
+ * `<geminiDir>/config/plugins/`. The file token storage is what gives it a home
+ * of its own ([withAgyGeminiHome]): without it agy would install over the
+ * plugins the user keeps in `~/.gemini`.
+ */
+export async function installAgyPlugin(opts: {
+  executable: string;
+  source: string;
+  environment: Record<string, string | undefined>;
+  geminiDir: string;
+  timeoutMs?: number;
+  isWindows?: boolean;
+}): Promise<void> {
+  await withAgyGeminiHome({
+    environment: {
+      ...opts.environment,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    geminiDir: opts.geminiDir,
+    isWindows: opts.isWindows,
+    action: async (environment) => {
+      const { stdout, stderr, exitCode } = await execCli({
+        executable: opts.executable,
+        args: ["plugin", "install", opts.source],
+        environment,
+        timeoutMs: opts.timeoutMs ?? 120_000,
+        timeoutMessage: `${opts.source} did not download in time`,
+      });
+      if (exitCode !== 0) {
+        const said = `${stderr}\n${stdout}`.trim().split("\n");
+        throw new AgyUnavailable(
+          said.find((line) => line.startsWith("Error:"))?.slice(7) ??
+            `agy plugin install failed (${exitCode})`,
+        );
+      }
+    },
+  });
 }
 
 export interface RunAgyModelsResult {
@@ -916,7 +1042,7 @@ export function agyQuotaLimitedUntil(
   return latest;
 }
 
-function groupsForModel(
+export function groupsForModel(
   groups: readonly AgyQuotaGroup[],
   model: string,
   models: ReadonlyArray<{ id: string; label?: string | null }>,
@@ -1522,6 +1648,7 @@ export function killProcessBestEffort(
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
+        windowsHide: true,
       });
     } else {
       proc.kill("SIGTERM");
@@ -1541,24 +1668,31 @@ async function readLines(
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  let buffer = "";
+  const parts: string[] = [];
+  const emit = (raw: string) => {
+    onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+  };
+  const flush = (tail: string) => {
+    if (parts.length === 0) return emit(tail);
+    if (tail.length > 0) parts.push(tail);
+    emit(parts.splice(0).join(""));
+  };
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx = buffer.indexOf("\n");
+      const text = decoder.decode(value, { stream: true });
+      let start = 0;
+      let idx = text.indexOf("\n");
       while (idx !== -1) {
-        const raw = buffer.slice(0, idx);
-        onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
-        buffer = buffer.slice(idx + 1);
-        idx = buffer.indexOf("\n");
+        flush(text.slice(start, idx));
+        start = idx + 1;
+        idx = text.indexOf("\n", start);
       }
+      if (start < text.length) parts.push(text.slice(start));
     }
-    buffer += decoder.decode();
-    if (buffer.length > 0) {
-      onLine(buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer);
-    }
+    const tail = decoder.decode();
+    if (parts.length > 0 || tail.length > 0) flush(tail);
   } catch {
     // Stream cancelled on kill.
   } finally {
@@ -1611,6 +1745,7 @@ export async function runHeadlessRemoteSignIn(
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        windowsHide: true,
       },
     );
   } catch (error) {

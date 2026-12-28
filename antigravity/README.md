@@ -15,8 +15,32 @@ BaoCode agent plugin for **Google Antigravity CLI** (`antigravity` / `agy`), com
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `authMode` | enum (`oauth` \| `apiKey`) | `oauth` | Switch between Google Account (OAuth) and Gemini API Key / custom gateway authentication without signing out of saved Google accounts. |
+| `apiKey` | string (secret) | *(empty)* | Gemini API Key stored in the OS keychain and injected as `GEMINI_API_KEY` when `authMode` is `apiKey`. |
+| `apiBaseUrl` | string | *(empty)* | Optional custom Gemini-compatible gateway URL injected as `GOOGLE_GEMINI_BASE_URL` when `authMode` is `apiKey`. |
 | `binaryPath` | string | *(empty)* | Optional override path to a custom Antigravity CLI executable. |
-| `autoWarm` | boolean | `true` | Keep one idle pre-warmed process ready for faster conversation startup. |
+| `preferSystemCli` | boolean | *(unset)* | Use the `agy` / `antigravity` already on this machine in place of a managed copy (`false`: never). Unset, the newer of the two. |
+| `autoWarm` | boolean | `true` | Keep one idle pre-warmed process (about 100 MB) ready for the next message, for as long as a conversation is open. |
+
+## In DioCode
+
+DioCode 0.8.0 or later. The files are upstream's, with these changes, held by the tests in `test/` and the repository's `health.test.ts`:
+
+- **agy goes with what it started.** Closing a session, a query that times out or a cancelled sign-in ends the whole process group.
+- **A newer sign-in on a remote host takes the older one's place**, also one that has not started its CLI yet.
+- **A session that fails to open leaves no CLI behind.**
+- **A worker or command the agent stopped is told as stopped**, once, and only when the stop went through.
+- **An older agy reads the terminal's login too.** Upstream brings it over under the file names of agy 1.6; one such as 1.5.18, kept from before, knows only the first name and said it was signed out.
+- **The terminal's agy runs when the copy kept here is missing or older**, unless `preferSystemCli` says otherwise (not on Windows). Google turns old ones away: 1.5.18 got a 403 for every message.
+- **Add-ons: what the user has switched on in the app** (the setting `addons`, see the repository's README). agy's home here is its own, so nothing of `~/.gemini` loads. Plugins are put into a second folder, `addons/`, and agy is started with that as its `--gemini-dir` and `home/antigravity-cli` as its `--app-data-dir`: same login, same conversations. One of a repository is installed there by agy, also where the user's own agy has it: the user's Antigravity and its `~/.gemini` are kept apart from this one. One with hooks (RTK) is written out as the agy plugin its own installer makes, its program first on the `PATH`. `home/` is as it was, and is what agy is started with when there is none, or for a project of another machine, whose files their tools do not see. Words alone (Ponytail) are told in every conversation, after the app's instructions.
+- **Google's failures are told as such.** agy (1.6.4) ends such a turn as if all went well, with the failure as its last text (`⚠ You have exhausted your quota on this model.`). It is held back until the turn's end and then handled as an error: the turn goes on with another account, or fails, saying why or where to sign in; a title or commit message is not made of it. While agy waits to send a request again, which only its log says, the user is told how long and why.
+- **Going back keeps agy's own record.** After an earlier message is edited, or the conversation forked in the app, agy's session is forked after the last turn left (`session/fork`, agy 1.5.28 on): its calls, results and thoughts stay as they were. Upstream starts a new session and tells it the history as text, as another model's; that is left for turns whose step agy did not tell. The marker `antigravity-fork` says which session is to be forked, and where: an app or plugin that does not know it goes the old way.
+- **A turn the user stopped is not told a second time**, as another model's: agy has it, but for the reply that was cut off, which is told.
+- **What agy does of its own accord is a turn too.** A program it left running ends after its turn, and it looks why: that shows, asks for leave and ends as any turn does. Upstream's went on for ever in the app, and what needed leave was refused.
+- **An edit of several places shows as several**, also where leave is asked for it, not as one change from the first to the last, or the first alone.
+- **A process is ready for whoever comes back.** One idle for ten minutes is ended, and a new one asks Google for seconds before the first word goes out. The spare is kept while a conversation is open, and made anew as the login runs out; a message sent while one warms up waits for that one, not for a second.
+- **Every file of agy-fast's `apply_edits` can be undone.** It is an MCP tool, so agy tells of no edit; the app is told of each file before the call is let through, and after.
+- **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout
 
@@ -27,6 +51,7 @@ BaoCode agent plugin for **Google Antigravity CLI** (`antigravity` / `agy`), com
 │   └── current
 ├── home/
 │   └── antigravity-cli/brain/
+├── addons/config/plugins/
 ├── account_cache.json
 └── quota_cache.json
 ```

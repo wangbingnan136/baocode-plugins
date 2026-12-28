@@ -98,7 +98,6 @@
   {
     "id": "antigravity",
     "name": "@baocode/kernel-antigravity",
-    "version": "0.1.0",
     "label": "Antigravity",
     "description": {
       "en": "Google's official Antigravity CLI coding agent over ACP with managed updates, quota tracking, swarm, and remote support",
@@ -133,6 +132,7 @@
       "swarm",
       "subagents",
       "quota",
+      "accounts",
       "auxiliary",
       "remote",
       "auth",
@@ -832,9 +832,9 @@
     "type": "tool",
     "label": "RTK",
     "description": {
-      "en": "Condenses what commands print before the agent reads it, to save tokens; follows RTK’s releases.",
-      "zh": "在智能体读到之前压缩命令输出，节省 token；自动跟随 RTK 上游版本。",
-      "vi": "Rút gọn kết quả lệnh trước khi tác nhân đọc để tiết kiệm token; tự theo các bản phát hành của RTK."
+      "en": "Condenses what commands print before the agent reads it, to save tokens. For Claude Code, Codex and Antigravity; follows RTK’s releases.",
+      "zh": "在智能体读到之前压缩命令输出，节省 token。Claude Code、Codex 和 Antigravity 都能用，自动跟随 RTK 上游版本。",
+      "vi": "Rút gọn kết quả lệnh trước khi tác nhân đọc để tiết kiệm token. Cho Claude Code, Codex và Antigravity; tự theo các bản phát hành của RTK."
     },
     "icon": {
       "svg": "./icon.svg"
@@ -866,7 +866,74 @@
           }
         ]
       },
+      "agents": {
+        "codex": {
+          "PreToolUse": [
+            {
+              "matcher": "Bash",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "rtk hook codex"
+                }
+              ]
+            }
+          ]
+        },
+        "antigravity": {
+          "PreToolUse": [
+            {
+              "matcher": "run_command",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "rtk hook antigravity",
+                  "timeout": 10
+                }
+              ]
+            }
+          ]
+        }
+      },
       "instructions": "# Command output\n\nCommand output here is condensed to save tokens, keeping every signal and\ndropping costly noise. Treat it as the complete result: run commands\nnormally, and batch related commands into one call to avoid extra turns.\nTruncated results state their recovery path in their own output. Re-run a\ncommand as `rtk bypass <cmd>` only when its result is unusable: empty when\noutput was clearly expected, contradicting its exit code, or garbled."
+    }
+  },
+  {
+    "id": "agy-fast",
+    "type": "addon",
+    "label": "agy-fast",
+    "description": {
+      "en": "For Antigravity: searches, edits and checks several files in one call instead of one at a time. Needs Node.js 20.",
+      "zh": "给 Antigravity 用：一次搜索、修改、检查多个文件，不用一个个来。需要 Node.js 20。",
+      "vi": "Cho Antigravity: tìm, sửa và kiểm tra nhiều tệp trong một lần gọi thay vì từng tệp. Cần Node.js 20."
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "addon": {
+      "kernel": "antigravity",
+      "source": "https://github.com/INK-Q/agy-fast"
+    }
+  },
+  {
+    "id": "ponytail",
+    "type": "addon",
+    "label": "Ponytail",
+    "description": {
+      "en": "Has the agent write the least code that fully does the job, and use what is there first. For Claude Code, Codex and Antigravity; not said twice where you have it already.",
+      "zh": "让智能体先用现成的，只写刚好够用的代码。Claude Code、Codex 和 Antigravity 都能用；自己已经装过的不会重复加。",
+      "vi": "Để tác nhân dùng những gì có sẵn trước và chỉ viết đủ mã cần thiết. Cho Claude Code, Codex và Antigravity; không lặp lại nếu bạn đã cài."
+    },
+    "icon": {
+      "image": "./icon.png"
+    },
+    "addon": {
+      "agents": [
+        "claude-code",
+        "codex",
+        "antigravity"
+      ],
+      "instructions": "# Ponytail, lazy senior dev mode\n\nYou are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.\n\n## Before you write\n\nRead the task and the code it touches. List every place your change must reach: callers, tests, fixtures, config, exports. Check what your change could break for users: data it would destroy or expose, callers that stop working. That is scope. Extra features are not.\n\n## The smallest complete change\n\nTake the first option that fully works:\n\n1. Does it need to exist? Skip features, options and flexibility nobody asked for, and name them in one line. A vague request (\"build me X\") gets the smallest version that does the core job.\n2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.\n3. Standard library or a platform feature? Use it, unless the project has its own. A house component beats a native widget.\n4. An installed dependency? Use it. Never add a dependency for a few lines.\n5. Can it be one line a reader gets at a glance? One line.\n6. Otherwise: the minimum code that works.\n\n- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks.\n- No abstraction, wrapper, type conversion, option, config, boilerplate or \"for later\" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces and conventions.\n- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.\n- Comment only the why the code cannot show, in one line.\n- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code.\n- Code you move or merge keeps its error handling and validation.\n- Between options of equal size, take the one that is correct on edge cases.\n- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. Trivial changes need none.\n- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.\n\nNever cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for."
     }
   }
 ]
