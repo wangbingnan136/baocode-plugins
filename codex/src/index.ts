@@ -56,6 +56,7 @@ import {
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
+import { mismatch } from "./compat.ts";
 import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
@@ -650,6 +651,7 @@ class CodexSession implements KernelSession {
   private disposed = false;
   private clientProxyKey: string | null = null;
   private clientHome?: string;
+  private mismatchTold?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
   private readonly briefInjectedThreads = new Set<string>();
@@ -1495,7 +1497,12 @@ class CodexSession implements KernelSession {
       }
 
       const client = await this.ensureConnected(emit);
+      const unfit = await mismatch(this.ctx.host, client.version);
       if (this.activeTurnId !== turn.id) return;
+      if (unfit && unfit !== this.mismatchTold) {
+        this.mismatchTold = unfit;
+        emit.notice("codex:mismatch", "warning", unfit);
+      }
       const threadId = await this.ensureThread(emit);
       if (this.activeTurnId !== turn.id) return;
       this.turnBaselineTotal = this.lastTotalUsage ? { ...this.lastTotalUsage } : null;

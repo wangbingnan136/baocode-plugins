@@ -164,7 +164,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
 }
 
 export async function initializeCodex(client: CodexClient, ctx: KernelHostContext): Promise<void> {
-  await client.request(
+  const answer = await client.request<{ userAgent?: string }>(
     "initialize",
     {
       clientInfo: { name: "baocode", title: "BaoCode", version: ctx.appVersion || "0.1.0" },
@@ -172,6 +172,8 @@ export async function initializeCodex(client: CodexClient, ctx: KernelHostContex
     },
     CATALOG_TIMEOUT_MS,
   );
+  // "baocode/0.180.0-alpha.5.1 (Mac OS 27.0.1; arm64) …"
+  client.version = /\/(\d\S*)/.exec(String(answer?.userAgent))?.[1];
   client.notify("initialized");
 }
 

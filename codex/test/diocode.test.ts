@@ -2,7 +2,7 @@
 // tests, so that a new version of theirs can be taken whole and checked here.
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
   type KernelSessionContext,
 } from "@baocode/kernel-sdk";
 import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
+import { mismatch, NEEDS } from "../src/compat.ts";
 import plugin from "../src/index.ts";
 import { prepareCodexMcpConfig } from "../src/mcp.ts";
 
@@ -28,16 +29,25 @@ function tempDir(): string {
   return dir;
 }
 
+const needed = NEEDS.flatMap(([, ...names]) => names);
+
 /** An app-server that logs what it is asked and does what the prompt says. */
-function fakeCodex(dir: string): string {
+function fakeCodex(dir: string, { version = "", gone = [] as string[] } = {}): string {
   const file = join(dir, "fake-codex");
+  const listed = JSON.stringify(["initialize", ...needed].filter((name) => !gone.includes(name)));
   writeFileSync(file, `#!${process.execPath}
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 const log = (msg) => appendFileSync(${JSON.stringify(join(dir, "rpc.jsonl"))}, JSON.stringify(msg) + "\\n");
 if (process.argv.includes("--version")) { console.log("codex-cli 0.179.0"); process.exit(0); }
 log({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME ?? null });
+if (process.argv.includes("generate-json-schema")) {
+  for (const name of ["ClientRequest", "ServerRequest", "ServerNotification"]) {
+    writeFileSync(process.argv.at(-1) + "/" + name + ".json", ${JSON.stringify(listed)});
+  }
+  process.exit(0);
+}
 let turns = 0, threadId = "";
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params, result, error } = JSON.parse(line);
@@ -49,7 +59,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   const reply = (value) => send({ id, result: value });
   switch (method) {
-    case "initialize": reply({ userAgent: "fake" }); break;
+    case "initialize": reply({ userAgent: ${JSON.stringify(version ? `baocode/${version} (Test)` : "fake")} }); break;
     case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "GPT Test", isDefault: true,
       defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] }] }); break;
     case "thread/start": threadId = "thr-1"; reply({ thread: { id: threadId } }); break;
@@ -95,6 +105,7 @@ async function open(options: {
   session?: Partial<KernelSessionContext>;
   host?: Partial<KernelHostContext>;
   dir?: string;
+  codex?: Parameters<typeof fakeCodex>[1];
   onEvent?: (event: KernelEvent, session: () => KernelSession) => void;
 } = {}) {
   const dir = options.dir ?? tempDir();
@@ -109,7 +120,7 @@ async function open(options: {
     ...options.session,
     host: makeHost({
       env: { PATH: process.env.PATH, HOME: dir }, pluginDataDir: join(dir, "data"),
-      config: { binaryPath: fakeCodex(dir) }, ...options.host,
+      config: { binaryPath: fakeCodex(dir, options.codex) }, ...options.host,
     }),
   } as KernelSessionContext);
   cleanup.push(() => session.dispose!());
@@ -259,6 +270,57 @@ command = "fake-stdio"
     await session.dispose!();
     expect(await session.rewind!(params)).toBe(false);
     expect(events.some((e) => e.type === "rewound")).toBe(false);
+  });
+});
+
+describe("a Codex the plugin does not fit", () => {
+  const told = (events: KernelEvent[]) =>
+    events.flatMap((e) => e.type === "itemUpserted" && e.item.t === "notice" ? [e.item.text] : []);
+
+  test("is told of once in each conversation, by the features that are out, and asked once", async () => {
+    const dir = tempDir();
+    const codex = { version: "9.9.1", gone: ["turn/interrupt", "item/plan/delta"] };
+    const one = await open({ dir, codex, host: { locale: "zh-Hans" } });
+    await one.session.send({ id: "one", text: "hello" }, one.emit);
+    await one.session.send({ id: "two", text: "again" }, one.emit);
+    expect(told(one.events)).toEqual([expect.stringMatching(/^Codex 9\.9\.1 .*：停止回复、计划。/)]);
+    expect(one.ended()).toEqual([["one", false], ["two", false]]);
+
+    const other = await open({ dir, codex });
+    await other.session.send({ id: "one", text: "hello" }, other.emit);
+    expect(told(other.events)).toEqual([expect.stringContaining(": stopping a reply, plans.")]);
+    expect(other.rpc().filter((m) => m.argv?.includes("generate-json-schema"))).toHaveLength(1);
+  });
+
+  test("nothing is said of one that has it all, nor of one whose list cannot be read", async () => {
+    for (const codex of [{ version: "9.9.2" }, { version: "9.9.3", gone: ["initialize", "turn/start"] }]) {
+      const { session, emit, events, ended } = await open({ codex });
+      await session.send({ id: "one", text: "hello" }, emit);
+      expect(told(events)).toEqual([]);
+      expect(ended()).toEqual([["one", false]]);
+    }
+  });
+
+  test("what the plugin asks of Codex is what is compared", () => {
+    const src = new URL("../src/", import.meta.url);
+    const code = readdirSync(src).filter((file) => file !== "compat.ts")
+      .map((file) => readFileSync(new URL(file, src), "utf8")).join("\n");
+    // Misspelt, one would be missing from every Codex.
+    expect(needed.filter((name) => !code.includes(`"${name}"`))).toEqual([]);
+    const asked = new Set([...code.matchAll(/\.request(?:<[^()]*?>)?\(\s*"([^"]+)"/g)].map((m) => m[1]!));
+    // Not compared: the app never gets to these, or does without. A new one of
+    // upstream's belongs in NEEDS, or here.
+    expect([...asked].filter((name) => !needed.includes(name)).sort()).toEqual([
+      "fuzzyFileSearch", "initialize", "thread/archive", "thread/fork", "thread/name/set", "thread/revert",
+      "thread/rollback", "thread/turns/list", "thread/unsubscribe", "turn/steer",
+    ]);
+  });
+
+  const real = process.env.BAOCODE_CODEX_TEST_BINARY;
+  test.skipIf(!real)("the Codex at BAOCODE_CODEX_TEST_BINARY is not one", async () => {
+    const logged: unknown[] = [];
+    const host = makeHost({ config: { binaryPath: real }, log: (...line) => void logged.push(line) });
+    expect([await mismatch(host, "real"), logged]).toEqual([undefined, []]);
   });
 });
 
