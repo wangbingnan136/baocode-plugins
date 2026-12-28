@@ -24,10 +24,10 @@ let statuses: PluginStatusPanel[];
 let runtime: AgyRuntimeManager;
 let config: Record<string, unknown>;
 
-/** What the fake agy was run with, in order. */
+/** The fake agy may still be appending its last line when we poll. */
 const runs = (): { args: string[]; home: string; path: string }[] =>
   existsSync(`${agy}.log`)
-    ? readFileSync(`${agy}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    ? readFileSync(`${agy}.log`, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line))
     : [];
 const acpRuns = () => runs().filter(({ args }) => args[0] === "acp").map(({ args }) => args.slice(2));
 const installs = () => runs().filter(({ args }) => args[0] === "plugin");
@@ -128,6 +128,17 @@ if (args[0] === "plugin") {
 afterEach(async () => {
   await runtime.stopAll();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("polling reads complete runs and still rejects malformed lines", () => {
+  const log = `${agy}.log`;
+  const run = { args: ["acp"], home, path: project };
+  writeFileSync(log, "");
+  expect(runs()).toEqual([]);
+  writeFileSync(log, JSON.stringify(run) + "\n{");
+  expect(runs()).toEqual([run]);
+  writeFileSync(log, "{\n");
+  expect(runs).toThrow(SyntaxError);
 });
 
 test("agy installs one of a repository beside its home, for this machine's projects, whatever the user's own has", async () => {

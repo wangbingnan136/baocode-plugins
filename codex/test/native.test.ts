@@ -16,6 +16,9 @@ test.skipIf(!binary)(
     mkdirSync(home);
     mkdirSync(cwd);
     const requests: string[] = [];
+    const rule = "DioCode fixture rule on resume";
+    const extra = "DioCode additional rule";
+    const ruleCounts: number[][] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -24,6 +27,7 @@ test.skipIf(!binary)(
           return new Response(null, { status: 404 });
         }
         const body = (await req.json()) as { model: string };
+        ruleCounts.push([rule, extra].map((word) => JSON.stringify(body).split(word).length - 1));
         const n = requests.push(body.model);
         const response = {
           id: "resp_" + n,
@@ -88,7 +92,7 @@ test.skipIf(!binary)(
       },
     });
     try {
-      host.config = { binaryPath: binary };
+      host.config = { binaryPath: binary, addons: { ponytail: { instructions: rule } } };
       host.env = {
         PATH: process.env.PATH,
         HOME: dir,
@@ -137,6 +141,9 @@ enabled = false
       const catalog = await plugin.catalog!.sessionsIn!(cwd, host);
       const resume = catalog.find((r) => r.id === thread);
       expect(resume?.title).toBe("Native test");
+      host.config = { binaryPath: binary, addons: {
+        ponytail: { instructions: rule }, extra: { instructions: extra },
+      } };
       const reopened = await create({ cwd, resume });
       await reopened.prepare!(emit);
       expect(failures()).toEqual([]);
@@ -145,12 +152,17 @@ enabled = false
       await reopened.send({ id: "three", text: "Continue" }, emit);
       expect(failures()).toEqual([]);
       expect(requests).toEqual(["gpt-5.5", "gpt-5.5", "gpt-5.5"]);
+      await reopened.dispose!();
+      const again = await create({ cwd, resume });
+      await again.send({ id: "four", text: "Continue again" }, emit);
+      expect(failures()).toEqual([]);
+      expect(ruleCounts).toEqual([[1, 0], [1, 0], [1, 1], [1, 1]]);
       const aux = await plugin.auxiliaryPrompt!(
         host,
         { cwd, model: "gpt-5.5", prompt: "Title", systemPrompt: "Short title" },
         new AbortController().signal,
       );
-      expect(aux.text).toBe("fixture reply 4");
+      expect(aux.text).toBe("fixture reply 5");
       expect((await plugin.catalog!.sessionsIn!(cwd, host)).map((r) => r.id).sort()).toEqual(
         catalog.map((r) => r.id).sort(),
       );

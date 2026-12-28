@@ -56,7 +56,7 @@ import {
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
-import { addonArgs, addonEnv, addonsForThread } from "./addons.ts";
+import { addonArgs, addonEnv, addonsForThread, threadAddons } from "./addons.ts";
 import { mismatch } from "./compat.ts";
 import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
@@ -655,8 +655,7 @@ class CodexSession implements KernelSession {
   private mismatchTold?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
-  private readonly briefInjectedThreads = new Set<string>();
-  private readonly pendingBriefFallbackThreads = new Set<string>();
+  private pendingBrief?: { text: string; remember?: () => void };
 
   private models: KernelOption[] = [...DEFAULT_MODELS];
   private selectedModel: string;
@@ -1512,7 +1511,7 @@ class CodexSession implements KernelSession {
       this.turnPrevTotalKey = null;
 
       const review =
-        !this.pendingBriefFallbackThreads.has(threadId) &&
+        !this.pendingBrief &&
         /^\/review(?:\s+([\s\S]+))?$/.exec(command);
       if (command === "/compact" || review) {
         if (review && (this.policy().sandbox === "read-only" || this.selectedMode !== "agent")) {
@@ -1549,16 +1548,10 @@ class CodexSession implements KernelSession {
         if (this.activeTurnId !== turn.id) return;
       }
 
-      let fallbackReminder: string | null = null;
-      if (
-        this.pendingBriefFallbackThreads.has(threadId) &&
-        !this.briefInjectedThreads.has(threadId)
-      ) {
-        this.pendingBriefFallbackThreads.delete(threadId);
-        this.briefInjectedThreads.add(threadId);
-        const brief = this.resolveBrief();
-        fallbackReminder = brief ? formatForeignBriefReminder(brief) : null;
-      }
+      const pending = this.pendingBrief;
+      const fallbackReminder = pending && formatForeignBriefReminder({
+        files: [], skills: [], instructions: pending.text,
+      });
 
       let continuationReason: string | null = null;
       let iteration = 0;
@@ -1647,6 +1640,10 @@ class CodexSession implements KernelSession {
           this.subTurnResolver = resolve;
         });
         const started = await this.startCodexSubTurn(client, params, built.fallbackInput);
+        if (pending && this.pendingBrief === pending) {
+          pending.remember?.();
+          this.pendingBrief = undefined;
+        }
         if (params.serviceTier !== undefined) {
           this.appliedServiceTier =
             typeof params.serviceTier === "string" ? params.serviceTier : null;
@@ -2231,8 +2228,7 @@ class CodexSession implements KernelSession {
       this.currentEmit.state({ loadingHistory: false, loadingEarlier: false });
     }
     this.currentEmit.state({ canFork: false, hasEarlierHistory: false });
-    this.briefInjectedThreads.clear();
-    this.pendingBriefFallbackThreads.clear();
+    this.pendingBrief = undefined;
     this.goalTranscript = [];
     this.goalCheckTokens = 0;
   }
@@ -3169,7 +3165,11 @@ class CodexSession implements KernelSession {
         this.threadHasRollout = true;
         void this.terminals?.refresh();
         void this.mcpStatus?.refresh();
-        this.briefInjectedThreads.add(this.threadId);
+        // Resume restores the original instructions even when new ones are supplied.
+        if (addons.instructions.length && !this.resolveBrief()?.ownPrompt) {
+          const { missing, remember } = threadAddons(this.ctx.host, this.threadId, addons.instructions);
+          if (missing.length) this.pendingBrief = { text: missing.join("\n\n"), remember };
+        }
         emit.state({ sessionId: this.threadId });
         return this.threadId;
       } catch (err) {
@@ -3329,10 +3329,11 @@ class CodexSession implements KernelSession {
     this.resumeId = this.ctx.persist === false ? undefined : id;
     void this.mcpStatus?.refresh();
     this.lastTotalUsage = zeroCodexBreakdown();
-    if (usedNativeBrief) {
-      this.briefInjectedThreads.add(id);
-    } else if (needsFallbackReminder) {
-      this.pendingBriefFallbackThreads.add(id);
+    const record = addons.instructions.length && !brief?.ownPrompt && this.ctx.persist !== false
+      ? threadAddons(this.ctx.host, id, addons.instructions) : undefined;
+    if (usedNativeBrief) record?.remember();
+    else if (needsFallbackReminder && briefBody) {
+      this.pendingBrief = { text: briefBody, remember: record?.remember };
     }
     emit.state({ sessionId: id });
     return id;
