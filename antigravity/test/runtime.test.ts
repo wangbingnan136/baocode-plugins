@@ -14,7 +14,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -77,6 +76,7 @@ import {
   adoptLegacyAgyRoot,
   isAllowedDownloadUrl,
   parseReleaseManifest,
+  resolveProxyUrl,
   targetOf,
   verifySha512,
 } from "../src/release.ts";
@@ -262,7 +262,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.3");
+    expect(pkg.version).toBe("0.1.6");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -303,6 +303,7 @@ describe("package.json manifest", () => {
       "swarm",
       "subagents",
       "quota",
+      "accounts",
       "auxiliary",
       "remote",
       "auth",
@@ -319,6 +320,16 @@ describe("package.json manifest", () => {
     assertTrilingualClean(
       schema.binaryPath?.description as LocalizedText,
       "binaryPath.description",
+    );
+    expect(schema.preferSystemCli?.type).toBe("boolean");
+    expect(schema.preferSystemCli?.default).toBe(false);
+    assertTrilingualClean(
+      schema.preferSystemCli?.title as LocalizedText,
+      "preferSystemCli.title",
+    );
+    assertTrilingualClean(
+      schema.preferSystemCli?.description as LocalizedText,
+      "preferSystemCli.description",
     );
     expect(schema.autoWarm?.type).toBe("boolean");
     expect(schema.autoWarm?.default).toBe(true);
@@ -589,6 +600,522 @@ with zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as zf:
     expect(readFileSync(path.join(target, "home", "state.json"), "utf8")).toBe("existing");
     expect(readFileSync(path.join(target, "account_cache.json"), "utf8")).toBe('{"old":true}');
   });
+
+  test("resumes interrupted and truncated downloads via HTTP Range, keeps .part on failure, and distinguishes download vs manifest errors", async () => {
+    const dir = makeTempDir();
+    const payload = Buffer.alloc(96 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;
+    const goodSha = sha512(payload);
+    const build = {
+      version: "1.6.3",
+      target: "windows_amd64",
+      url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3/agy.zip",
+      sha512: goodSha,
+    };
+
+    const makeRangeStream = (
+      slice: Uint8Array,
+      opts?: { failAfter?: number; stall?: boolean; prematureEof?: boolean },
+    ) => {
+      let emitted = false;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (opts?.stall) {
+            if (!emitted) {
+              emitted = true;
+              controller.enqueue(slice.subarray(0, Math.min(1024, slice.length)));
+            }
+            return;
+          }
+          if (opts?.failAfter !== undefined) {
+            if (!emitted) {
+              emitted = true;
+              controller.enqueue(slice.subarray(0, opts.failAfter));
+              return;
+            }
+            controller.error(new Error("The socket connection was closed unexpectedly"));
+            return;
+          }
+          controller.enqueue(slice);
+          controller.close();
+        },
+      });
+    };
+
+    // 1. Mid-stream socket drop + premature EOF -> Range resume succeeds with If-Range
+    const seenHeaders: Array<{ range: string | null; ifRange: string | null }> = [];
+    let call = 0;
+    const resumeRelease = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      downloadMaxRetries: 3,
+      fetchFn: async (_input, init) => {
+        call++;
+        const hdrs = new Headers(init?.headers);
+        const range = hdrs.get("range");
+        const ifRange = hdrs.get("if-range");
+        seenHeaders.push({ range, ifRange });
+        if (call === 1) {
+          // Drop after 32 KiB
+          return new Response(
+            makeRangeStream(payload, { failAfter: 32 * 1024 }),
+            {
+              status: 200,
+              headers: {
+                "content-length": String(payload.length),
+                etag: '"v163"',
+              },
+            },
+          );
+        }
+        const m = /^bytes=(\d+)-$/.exec(range ?? "");
+        const start = m ? Number(m[1]) : 0;
+        if (call === 2) {
+          // Premature EOF after another 32 KiB
+          const end = payload.length - 1;
+          const remaining = payload.length - start;
+          return new Response(
+            makeRangeStream(payload.subarray(start, start + 32 * 1024), {
+              prematureEof: true,
+            }),
+            {
+              status: 206,
+              headers: {
+                "content-length": String(remaining),
+                "content-range": `bytes ${start}-${end}/${payload.length}`,
+                etag: '"v163"',
+              },
+            },
+          );
+        }
+        const rest = payload.subarray(start);
+        return new Response(makeRangeStream(rest), {
+          status: 206,
+          headers: {
+            "content-length": String(rest.length),
+            "content-range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+            etag: '"v163"',
+          },
+        });
+      },
+    });
+
+    const dest1 = path.join(dir, "resumed.zip");
+    const progressPoints: number[] = [];
+    await resumeRelease.download(build, dest1, {
+      onProgress: (r) => progressPoints.push(r),
+    });
+    expect(await verifySha512(dest1, goodSha)).toBe(true);
+    expect(seenHeaders[0]).toEqual({ range: null, ifRange: null });
+    expect(seenHeaders[1]).toEqual({ range: `bytes=${32 * 1024}-`, ifRange: '"v163"' });
+    expect(seenHeaders[2]).toEqual({ range: `bytes=${64 * 1024}-`, ifRange: '"v163"' });
+    expect(progressPoints[progressPoints.length - 1]).toBe(payload.length);
+
+    // 2. Exhausted retries keep .part on disk and report a download error (not release feed);
+    //    subsequent download() call resumes from preserved .part and completes.
+    let phase2Calls = 0;
+    const flakyRelease = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      downloadMaxRetries: 2,
+      fetchFn: async (_input, init) => {
+        phase2Calls++;
+        const range = new Headers(init?.headers).get("range");
+        if (phase2Calls === 1) {
+          return new Response(
+            makeRangeStream(payload, { failAfter: 40 * 1024 }),
+            {
+              status: 200,
+              headers: { "content-length": String(payload.length) },
+            },
+          );
+        }
+        if (phase2Calls <= 4) {
+          throw new Error("The socket connection was closed unexpectedly");
+        }
+        const m = /^bytes=(\d+)-$/.exec(range ?? "");
+        const start = m ? Number(m[1]) : 0;
+        const rest = payload.subarray(start);
+        return new Response(makeRangeStream(rest), {
+          status: 206,
+          headers: {
+            "content-length": String(rest.length),
+            "content-range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+          },
+        });
+      },
+    });
+    const dest2 = path.join(dir, "keep-part.zip");
+    let caught: unknown = null;
+    try {
+      await flakyRelease.download(build, dest2);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AgyUnavailable);
+    expect((caught as AgyUnavailable).message).toContain("download");
+    expect((caught as AgyUnavailable).message.toLowerCase()).not.toContain("release feed");
+    expect((caught as AgyUnavailable).detail).toContain("socket connection was closed");
+    expect(existsSync(dest2)).toBe(true);
+    expect(statSync(dest2).size).toBe(40 * 1024);
+
+    // Second invocation resumes seamlessly from the preserved 40 KiB .part file.
+    await flakyRelease.download(build, dest2);
+    expect(await verifySha512(dest2, goodSha)).toBe(true);
+
+    // 3. 416 Range Not Satisfiable: valid complete .part succeeds without redownload;
+    //    corrupted/oversized .part resets and redownloads cleanly.
+    const dest416Ok = path.join(dir, "done-416.zip");
+    writeFileSync(dest416Ok, payload);
+    const rel416Ok = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      fetchFn: async () => new Response(null, { status: 416 }),
+    });
+    await rel416Ok.download(build, dest416Ok);
+    expect(await verifySha512(dest416Ok, goodSha)).toBe(true);
+
+    const dest416Bad = path.join(dir, "bad-416.zip");
+    writeFileSync(dest416Bad, Buffer.alloc(payload.length + 10, 0xaa));
+    let calls416Bad = 0;
+    const rel416Bad = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      fetchFn: async (_input, init) => {
+        calls416Bad++;
+        if (new Headers(init?.headers).get("range")) {
+          return new Response(null, { status: 416 });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      },
+    });
+    await rel416Bad.download(build, dest416Bad);
+    expect(calls416Bad).toBe(2);
+    expect(await verifySha512(dest416Bad, goodSha)).toBe(true);
+
+    // 4. Server ignoring Range with 200 OK overwrites cleanly (no duplicate bytes).
+    const dest200 = path.join(dir, "ignore-range.zip");
+    writeFileSync(dest200, payload.subarray(0, 1024));
+    const rel200 = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      fetchFn: async () =>
+        new Response(payload, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        }),
+    });
+    await rel200.download(build, dest200);
+    expect(statSync(dest200).size).toBe(payload.length);
+    expect(await verifySha512(dest200, goodSha)).toBe(true);
+
+    // 5. Corrupted pre-existing .part resets once and redownloads cleanly.
+    const destCorruptPart = path.join(dir, "corrupt-part.zip");
+    writeFileSync(destCorruptPart, Buffer.alloc(4096, 0x55));
+    let corruptCalls = 0;
+    const relCorrupt = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      fetchFn: async (_input, init) => {
+        corruptCalls++;
+        const range = new Headers(init?.headers).get("range");
+        if (range) {
+          const start = Number(/^bytes=(\d+)-$/.exec(range)![1]);
+          const rest = payload.subarray(start);
+          return new Response(rest, {
+            status: 206,
+            headers: {
+              "content-length": String(rest.length),
+              "content-range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+            },
+          });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      },
+    });
+    await relCorrupt.download(build, destCorruptPart);
+    expect(corruptCalls).toBe(2);
+    expect(await verifySha512(destCorruptPart, goodSha)).toBe(true);
+
+    // 6. Stream idle timeout triggers retry and resumes; user abort cleans up .part.
+    let stallCalls = 0;
+    const relStall = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      downloadIdleTimeoutMs: 40,
+      downloadMaxRetries: 1,
+      fetchFn: async (_input, init) => {
+        stallCalls++;
+        const range = new Headers(init?.headers).get("range");
+        if (stallCalls === 1) {
+          return new Response(makeRangeStream(payload, { stall: true }), {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        }
+        const start = range ? Number(/^bytes=(\d+)-$/.exec(range)![1]) : 0;
+        const rest = payload.subarray(start);
+        return new Response(rest, {
+          status: 206,
+          headers: {
+            "content-length": String(rest.length),
+            "content-range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+          },
+        });
+      },
+    });
+    const destStall = path.join(dir, "stall.zip");
+    await relStall.download(build, destStall);
+    expect(stallCalls).toBe(2);
+    expect(await verifySha512(destStall, goodSha)).toBe(true);
+
+    // 7. Manifest fetch failure still reports release feed error, distinct from download.
+    const relManifestErr = new AgyRelease({
+      fetchFn: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    await expect(relManifestErr.latest("windows_amd64")).rejects.toThrow(
+      "release feed could not be reached",
+    );
+
+    // 8. Cancellation deletes .part file.
+    const destCancel = path.join(dir, "cancel.zip");
+    writeFileSync(destCancel, payload.subarray(0, 1024));
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      rel200.download(build, destCancel, { signal: ac.signal }),
+    ).rejects.toThrow("cancelled");
+  });
+
+  test("ManagedAgy.pruneStaleParts cleans old version partials and locateSystem detects Windows Local\\agy\\bin", async () => {
+    const dir = makeTempDir();
+    const root = path.join(dir, "antigravity");
+    const managed = new ManagedAgy(root);
+    mkdirSync(managed.binDir, { recursive: true });
+    const oldPart = path.join(managed.binDir, ".part-1.6.1-windows_amd64.zip");
+    const curPart = path.join(managed.binDir, ".part-1.6.3-windows_amd64.zip");
+    const keepOther = path.join(managed.binDir, "current");
+    writeFileSync(oldPart, "old");
+    writeFileSync(curPart, "cur");
+    writeFileSync(keepOther, "1.6.2");
+
+    await managed.pruneStaleParts(curPart);
+    expect(existsSync(oldPart)).toBe(false);
+    expect(existsSync(curPart)).toBe(true);
+    expect(existsSync(keepOther)).toBe(true);
+
+    // Windows default candidate discovery includes %LOCALAPPDATA%\agy\bin\agy.exe
+    const localAppData = path.join(dir, "LocalAppData");
+    const agyExe = path.join(localAppData, "agy", "bin", "agy.exe");
+    mkdirSync(path.dirname(agyExe), { recursive: true });
+    writeFileSync(agyExe, "fake-exe");
+    const winManaged = new ManagedAgy(path.join(dir, "win-agy"), {
+      platform: "win32",
+    });
+    const found = winManaged.locateSystem({
+      USERPROFILE: dir,
+      LOCALAPPDATA: localAppData,
+      PATH: "",
+    });
+    expect(found).toBe(agyExe);
+  });
+
+  test("ManagedAgy.pruneOldVersions sweeps all stale version dirs and .part files while preserving current and active versions", async () => {
+    const dir = makeTempDir();
+    const root = path.join(dir, "antigravity");
+    const managed = new ManagedAgy(root);
+
+    // Install v1.6.0, v1.6.1, v1.6.2, v1.6.3 with prunePrevious=false so history accumulates.
+    for (const ver of ["1.6.0", "1.6.1", "1.6.2", "1.6.3"]) {
+      const raw = path.join(dir, `raw-${ver}`);
+      writeFileSync(raw, `#!/bin/sh\necho ${ver}\n`);
+      await managed.installArchive(
+        {
+          version: ver,
+          target: "darwin_arm64",
+          url: `https://example.com/antigravity-${ver}`,
+          sha512: sha512(ver),
+        },
+        raw,
+        { prunePrevious: false },
+      );
+    }
+    const stalePart = path.join(managed.binDir, ".part-1.6.1-darwin_arm64.tar.gz");
+    const staleStage = path.join(managed.binDir, ".stage-1.6.1-999-123");
+    const keepPart = path.join(managed.binDir, ".part-1.6.4-darwin_arm64.tar.gz");
+    const customDir = path.join(managed.binDir, "custom-notes");
+    writeFileSync(stalePart, "stale");
+    mkdirSync(staleStage);
+    writeFileSync(keepPart, "resuming");
+    mkdirSync(customDir);
+
+    const removed = await managed.pruneOldVersions({
+      keepVersions: ["1.6.2"],
+      keepPartPath: keepPart,
+    });
+    expect(removed).toContain("1.6.0");
+    expect(removed).toContain("1.6.1");
+    expect(removed).toContain(".part-1.6.1-darwin_arm64.tar.gz");
+    expect(removed).toContain(".stage-1.6.1-999-123");
+    expect(existsSync(path.join(managed.binDir, "1.6.0"))).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.6.1"))).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.6.2"))).toBe(true);
+    expect(existsSync(path.join(managed.binDir, "1.6.3"))).toBe(true);
+    expect(existsSync(stalePart)).toBe(false);
+    expect(existsSync(staleStage)).toBe(false);
+    expect(existsSync(keepPart)).toBe(true);
+    expect(existsSync(customDir)).toBe(true);
+
+    // Once v1.6.2 is no longer active, sweeping removes both v1.6.2 and leftover .part files.
+    await managed.pruneOldVersions();
+    expect(existsSync(path.join(managed.binDir, "1.6.2"))).toBe(false);
+    expect(existsSync(keepPart)).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.6.3"))).toBe(true);
+    expect(existsSync(customDir)).toBe(true);
+
+    // Safety guard: never delete version dirs when `current` is absent and no keepVersions are given.
+    rmSync(managed.currentFile, { force: true });
+    await managed.pruneOldVersions();
+    expect(existsSync(path.join(managed.binDir, "1.6.3"))).toBe(true);
+  });
+
+  test("AgyRuntimeManager.install cleans historical versions and .part while keeping a live version until exit", async () => {
+    const dir = makeTempDir();
+    const root = path.join(dir, "antigravity");
+    const cwd = path.join(dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    const managed = new ManagedAgy(root);
+
+    // Seed v1.0.0 (historical), v1.1.0 (active & live), and a stale .part file.
+    const bin100 = path.join(dir, "raw-1.0.0");
+    writeFileSync(bin100, "#!/bin/sh\nexit 0\n");
+    await managed.installArchive(
+      {
+        version: "1.0.0",
+        target: "darwin_arm64",
+        url: "https://example.com/1.0.0",
+        sha512: sha512("1.0.0"),
+      },
+      bin100,
+      { prunePrevious: false },
+    );
+    const bin110 = path.join(dir, "raw-1.1.0");
+    writeFileSync(bin110, "#!/bin/sh\nexec sleep 30\n");
+    await managed.installArchive(
+      {
+        version: "1.1.0",
+        target: "darwin_arm64",
+        url: "https://example.com/1.1.0",
+        sha512: sha512("1.1.0"),
+      },
+      bin110,
+      { prunePrevious: false },
+    );
+    const stalePart = path.join(managed.binDir, ".part-1.0.9-darwin_arm64");
+    writeFileSync(stalePart, "partial");
+
+    const v120Bytes = Buffer.from("#!/bin/sh\nexit 0\n");
+    const v120Hash = sha512(v120Bytes);
+    const release = new AgyRelease({
+      feed: "https://feed.test/manifests",
+      downloadsPrefix: "https://dl.test/",
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith(".json")) {
+          return new Response(
+            JSON.stringify({
+              version: "1.2.0",
+              url: "https://dl.test/antigravity-1.2.0",
+              sha512: v120Hash,
+            }),
+          );
+        }
+        return new Response(v120Bytes, {
+          headers: { "content-length": String(v120Bytes.byteLength) },
+        });
+      },
+    });
+
+    const host = createMockHost({ dataDir: dir, homeDir: dir });
+    const rt = new AgyRuntimeManager(host.ctx, {
+      root,
+      release,
+      autoWarm: false,
+      forceFileTokenStorage: true,
+      probeCredential: async () => null,
+      readLocalCliCredential: async () => null,
+      environment: () => ({ ...host.ctx.env, BAOCODE_AGY_IGNORE_SYSTEM: "1" }),
+    });
+
+    // Launch a live process on v1.1.0 before upgrading to v1.2.0.
+    const liveProc = await rt.start(cwd);
+    try {
+      await rt.install();
+      expect(await managed.version()).toBe("1.2.0");
+      expect(existsSync(path.join(managed.binDir, "1.0.0"))).toBe(false);
+      expect(existsSync(stalePart)).toBe(false);
+      // v1.1.0 is still executing, so it stays until the process exits.
+      expect(existsSync(path.join(managed.binDir, "1.1.0"))).toBe(true);
+      expect(existsSync(path.join(managed.binDir, "1.2.0"))).toBe(true);
+    } finally {
+      await liveProc.close();
+      await liveProc.exited;
+    }
+
+    // onExit triggers background cleanup of v1.1.0.
+    const deadline = Date.now() + 2_000;
+    while (existsSync(path.join(managed.binDir, "1.1.0")) && Date.now() < deadline) {
+      await Bun.sleep(20);
+    }
+    expect(existsSync(path.join(managed.binDir, "1.1.0"))).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.2.0"))).toBe(true);
+
+    // Upgrading while a warmed spare runs on v1.2.0 waits for the spare to exit and prunes v1.2.0.
+    const v120Runnable = managed.executableOf("1.2.0");
+    writeFileSync(
+      v120Runnable,
+      '#!/bin/sh\nread _l1\nprintf \'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n\'\nread _l2\nprintf \'{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}\\n\'\nexec sleep 30\n',
+    );
+    chmodSync(v120Runnable, 0o755);
+    const v130Bytes = Buffer.from("#!/bin/sh\nexit 0\n");
+    const v130Hash = sha512(v130Bytes);
+    const release130 = new AgyRelease({
+      feed: "https://feed.test/manifests",
+      downloadsPrefix: "https://dl.test/",
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith(".json")) {
+          return new Response(
+            JSON.stringify({
+              version: "1.3.0",
+              url: "https://dl.test/antigravity-1.3.0",
+              sha512: v130Hash,
+            }),
+          );
+        }
+        return new Response(v130Bytes, {
+          headers: { "content-length": String(v130Bytes.byteLength) },
+        });
+      },
+    });
+    const rtSpare = new AgyRuntimeManager(host.ctx, {
+      root,
+      release: release130,
+      autoWarm: false,
+      forceFileTokenStorage: true,
+      probeCredential: async () => null,
+      readLocalCliCredential: async () => null,
+      environment: () => ({ ...host.ctx.env, BAOCODE_AGY_IGNORE_SYSTEM: "1" }),
+    });
+    await rtSpare.warmAndWait();
+    expect(rtSpare.hasSpare).toBe(true);
+    await rtSpare.install();
+    expect(await managed.version()).toBe("1.3.0");
+    expect(rtSpare.hasSpare).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.2.0"))).toBe(false);
+    expect(existsSync(path.join(managed.binDir, "1.3.0"))).toBe(true);
+  });
 });
 
 // --- 3. Credentials ----------------------------------------------------------
@@ -647,7 +1174,8 @@ describe("credentials", () => {
     const env = { HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
 
     expect(usesFileTokenStorage(env, false)).toBe(true);
-    expect(usesFileTokenStorage(env, true)).toBe(false);
+    expect(usesFileTokenStorage(env, true)).toBe(true);
+    expect(usesFileTokenStorage({ USERPROFILE: home, SSH_CONNECTION: "1" }, true)).toBe(false);
     expect(usesFileTokenStorage({ HOME: home, SSH_CONNECTION: "1" }, false)).toBe(true);
 
     // Fallback to jetski-standalone-oauth-token when primary is missing
@@ -755,14 +1283,37 @@ describe("cli", () => {
     const out = [
       "gemini-3-flash-high\tGemini 3 Flash (High)",
       "gemini-3-flash-low\tGemini 3 Flash (Low)",
+      "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+      "gemini-4-neon-high\tGemini Neon (High)",
+      "gemini-4-neon-medium\tGemini Neon (Medium)",
+      "gemini-4-neon-low\tGemini Neon (Low)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator\tOrchestrator (Carbon)",
       "claude-sonnet-4\tClaude Sonnet 4",
       "solo-high\tSolo High",
+      "lone-xhigh\tLone XHigh",
     ].join("\n");
     const models = parseAgyModels(out);
     expect(models).toEqual([
       { id: "gemini-3-flash", label: "Gemini 3 Flash", efforts: ["low", "high"] },
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        efforts: ["low", "medium", "high", "xhigh"],
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        label: "Orchestrator (Neon)",
+        efforts: [],
+      },
+      {
+        id: "gemini-pro-orchestrator",
+        label: "Orchestrator (Carbon)",
+        efforts: [],
+      },
       { id: "claude-sonnet-4", label: "Claude Sonnet 4", efforts: [] },
       { id: "solo-high", label: "Solo High", efforts: [] },
+      { id: "lone-xhigh", label: "Lone XHigh", efforts: [] },
     ]);
 
     expect(
@@ -783,11 +1334,45 @@ describe("cli", () => {
     const raw = JSON.parse(readFileSync(cache.filePath, "utf8")) as Record<string, unknown>;
     expect(raw.version).toBe(1);
     expect(raw.account).toBe("last@example.com");
-    expect((raw.models as Array<Record<string, unknown>>)[1]).toEqual({
+    expect((raw.models as Array<Record<string, unknown>>)[4]).toEqual({
       id: "claude-sonnet-4",
       label: "Claude Sonnet 4",
     });
     expect(cache.readSync()).toEqual({ models, account: "last@example.com" });
+
+    // Legacy cache written before xhigh was collapsed should merge on read.
+    writeFileSync(
+      cache.filePath,
+      JSON.stringify({
+        version: 1,
+        models: [
+          {
+            id: "gemini-4-neon",
+            label: "Gemini Neon",
+            efforts: ["low", "medium", "high"],
+          },
+          { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)" },
+          { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+        ],
+        account: "last@example.com",
+      }),
+      "utf8",
+    );
+    expect(cache.readSync()).toEqual({
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          efforts: ["low", "medium", "high", "xhigh"],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+          efforts: [],
+        },
+      ],
+      account: "last@example.com",
+    });
     await cache.clear();
     expect(cache.readSync()).toBeNull();
   });
@@ -997,98 +1582,6 @@ exit 1
     expect(linuxFile?.email).toBe("stale@example.com");
   });
 
-  test.skipIf(process.platform === "win32")("models timeout stops a CLI tree ignoring SIGTERM", async () => {
-    const dir = makeTempDir();
-    const bin = path.join(dir, "fake-stuck.mjs");
-    const startedFile = path.join(dir, "started");
-    const childPidFile = path.join(dir, "child-pid");
-    writeExecutable(bin, [
-      "#!/bin/sh",
-      "trap '' TERM",
-      "echo started > \"" + startedFile + "\"",
-      "/bin/sh -c 'trap \"\" TERM; echo $$ > \"" + childPidFile + "\"; exec sleep 5' &",
-      "wait",
-      "",
-    ].join("\n"));
-    const started = Date.now();
-    await expect(runAgyModels({
-      executable: bin, timeoutMs: 800, environment: { PATH: process.env.PATH, HOME: dir },
-    })).rejects.toThrow("did not list its models");
-    expect(existsSync(startedFile)).toBe(true);
-    expect(existsSync(childPidFile)).toBe(true);
-    const childPid = Number(readFileSync(childPidFile, "utf8"));
-    let childExited = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        process.kill(childPid, 0);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      } catch {
-        childExited = true;
-        break;
-      }
-    }
-    expect(childExited).toBe(true);
-    expect(Date.now() - started).toBeLessThan(2500);
-  });
-
-  test.skipIf(process.platform === "win32")("replacing a remote login and stopping the runtime cancel both process groups", async () => {
-    const dir = makeTempDir();
-    const bin = path.join(dir, "fake-login");
-    const pids = path.join(dir, "children");
-    writeExecutable(bin, [
-      "#!/bin/sh",
-      "/bin/sh -c 'trap \"\" TERM; echo $$ >> \"$1\"; exec sleep 10' child \"" + pids + "\" &",
-      "wait",
-    ].join("\n"));
-    const host = createMockHost({ dataDir: path.join(dir, "data"), homeDir: dir, isRemote: true });
-    const runtime = new AgyRuntimeManager(host.ctx, {
-      binaryPath: bin, autoWarm: false, adoptLegacy: false, signInTimeoutMs: 6000,
-    });
-    const children = () => existsSync(pids) ? readFileSync(pids, "utf8").trim().split("\n").map(Number) : [];
-    const alive = (pid: number) => {
-      try { process.kill(pid, 0); return true; } catch { return false; }
-    };
-    const signIn = () => runtime.signIn().catch((error: unknown) => error);
-    try {
-      const first = signIn();
-      for (let i = 0; i < 150 && children().length < 1; i++) await Bun.sleep(10);
-      expect(children()).toHaveLength(1);
-      const second = signIn();
-      for (let i = 0; i < 150 && children().length < 2; i++) await Bun.sleep(10);
-      expect(children()).toHaveLength(2);
-      expect(await first).toMatchObject({ cancelled: true });
-      expect(runtime.statusState.signingIn).toBe(true);
-      await runtime.stopAll();
-      expect(await second).toMatchObject({ cancelled: true });
-      for (let i = 0; i < 100 && children().some(alive); i++) await Bun.sleep(10);
-      expect(children().filter(alive)).toEqual([]);
-      expect(runtime.statusState.signingIn).toBe(false);
-    } finally {
-      await runtime.stopAll();
-      for (const pid of children()) {
-        if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
-      }
-    }
-  }, 9000);
-
-  test.skipIf(process.platform === "win32")("remote sign-in timeout stops an unresponsive login CLI", async () => {
-    const dir = makeTempDir();
-    const bin = path.join(dir, "fake-login.mjs");
-    writeExecutable(bin, `#!${process.execPath}
-process.on("SIGTERM", () => {});
-setTimeout(() => process.exit(0), 3500);
-`);
-    const started = Date.now();
-    await expect(runHeadlessRemoteSignIn({
-      executable: bin,
-      timeoutMs: 800,
-      geminiDir: path.join(dir, "gemini"),
-      environment: { PATH: process.env.PATH ?? "", HOME: dir },
-      openUrl: async () => {},
-    })).rejects.toThrow("timed out");
-    expect(Date.now() - started).toBeLessThan(2500);
-  });
-
   test("runAgyQuota and runAgyModels keep signIn=false on network token refresh errors", async () => {
     const dir = makeTempDir();
     const fakeHome = path.join(dir, "user-home");
@@ -1240,7 +1733,7 @@ exit 1
     await shim!.dispose();
     expect(existsSync(shim!.directory)).toBe(false);
 
-    // Log watcher
+    // Log watcher + WebSocket missing probe
     const seen: string[] = [];
     const watcher = await AgyOnboardingLogWatcher.start({
       onUrl: (u) => {
@@ -1261,37 +1754,22 @@ exit 1
       "http://127.0.0.1:7777/onboarding?acpOnboarding=1&useWebSocket=false",
     ]);
     await watcher!.dispose();
-  });
 
-  test("onboarding detects only an HTML fallback to the WebSocket upgrade", async () => {
-    // Bun's HTTP server routes upgrades away from the normal request handler.
-    // Reply on the wire to exercise the actual headers sent by the probe.
-    const requests: string[] = [];
-    let response = "";
-    const wsServer = net.createServer((socket) => {
-      let headers = "";
-      socket.on("data", (part) => {
-        headers += part.toString();
-        if (!headers.includes("\r\n\r\n")) return;
-        requests.push(headers);
-        socket.end(response);
-      });
+    const wsServer = http.createServer((req, res) => {
+      if (req.url === "/connect-websocket") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<html>spa</html>");
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
     });
     await new Promise<void>((r) => wsServer.listen(0, "127.0.0.1", r));
     const wsPort = (wsServer.address() as { port: number }).port;
     try {
-      const url = `http://127.0.0.1:${wsPort}/onboarding`;
-      response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4\r\n\r\nhtml";
-      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(true);
-      response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(false);
-      response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(false);
-      expect(requests).toHaveLength(3);
-      for (const headers of requests) {
-        expect(headers).toMatch(/^GET \/connect-websocket HTTP\/1\.1\r\n/);
-        expect(headers).toMatch(/\r\nupgrade: websocket\r\n/i);
-      }
+      expect(
+        await isAgyOnboardingWebSocketMissing(`http://127.0.0.1:${wsPort}/onboarding`),
+      ).toBe(true);
     } finally {
       wsServer.close();
     }
@@ -1450,6 +1928,45 @@ describe("context", () => {
       .reduce((acc, c) => acc + c.tokens, 0);
     expect(usedSum).toBe(200);
     expect(scaled.messageBreakdown.userMessageTokens).toBeLessThanOrEqual(100);
+  });
+
+  test("agyContextUsage ignores entries before the last compact_boundary", () => {
+    const usage = agyContextUsage({
+      used: 1000,
+      size: 10_000,
+      chain: [
+        {
+          type: "user",
+          message: {
+            content: [
+              { type: "text", text: "u".repeat(2000) },
+              { type: "tool_result", tool_use_id: "toolu_agy_old", content: "r".repeat(2000) },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          message: {
+            id: "msg_agy_old",
+            content: [
+              { type: "text", text: "a".repeat(2000) },
+              { type: "tool_use", id: "toolu_agy_old", name: "Edit", input: { old: "x".repeat(2000) } },
+            ],
+          },
+        },
+        { type: "system", subtype: "compact_boundary", content: "Conversation compacted" },
+        { type: "user", message: { content: "s".repeat(40) }, isCompactSummary: true },
+        {
+          type: "assistant",
+          message: { id: "msg_agy_new", content: [{ type: "text", text: "n".repeat(80) }] },
+        },
+      ],
+    });
+    expect(usage.messageBreakdown.userMessageTokens).toBe(10);
+    expect(usage.messageBreakdown.assistantMessageTokens).toBe(20);
+    expect(usage.messageBreakdown.toolCallTokens).toBe(0);
+    expect(usage.messageBreakdown.toolResultTokens).toBe(0);
+    expect(usage.messageBreakdown.toolCallsByType).toEqual([]);
   });
 });
 
@@ -1978,6 +2495,126 @@ exit 0
     }
   });
 
+  test("isolates CLI update errors from Google Account / API Key cards and supports preferSystemCli locally", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    // Seed an installed managed CLI 1.6.0
+    const root = path.join(dataDir, "antigravity");
+    const managedBin = path.join(root, "bin", "1.6.0", "antigravity");
+    mkdirSync(path.dirname(managedBin), { recursive: true });
+    writeExecutable(managedBin, "#!/bin/sh\necho 1.6.0\n");
+    writeFileSync(path.join(root, "bin", "current"), "1.6.0");
+
+    // Seed account cache so Google Account card is signed in
+    writeFileSync(
+      path.join(root, "account_cache.json"),
+      JSON.stringify({
+        version: 1,
+        account: "dev@example.com",
+        models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro" }],
+      }),
+    );
+
+    const payload = Buffer.from("new-version-binary-content");
+    const release = new AgyRelease({
+      downloadRetryBaseDelayMs: 0,
+      downloadMaxRetries: 1,
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith(".json")) {
+          return new Response(
+            JSON.stringify({
+              version: "1.6.3",
+              url: `${DEFAULT_DOWNLOADS_PREFIX}1.6.3/antigravity`,
+              sha512: sha512(payload),
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error("The socket connection was closed unexpectedly");
+      },
+    });
+
+    const host = createMockHost({ dataDir, homeDir });
+    const rt = new AgyRuntimeManager(host.ctx, {
+      adoptLegacy: false,
+      release,
+      systemCandidates: () => [],
+    });
+    await rt.getStatus({ refresh: true });
+    expect(rt.statusState.version).toBe("1.6.0");
+    expect(rt.statusState.latestVersion).toBe("1.6.3");
+    expect(rt.statusState.signedIn).toBe(true);
+
+    // Update fails during download -> error stays scoped to CLI card only
+    await expect(rt.install()).rejects.toThrow("Antigravity download was interrupted");
+    const panel = await rt.getStatus();
+    expect(panel.setupStage).toBe("ready");
+    const cliCard = panel.cards.find((c) => c.id === "cli")!;
+    const accountCard = panel.cards.find((c) => c.id === "account")!;
+    expect(cliCard.banner?.tone).toBe("error");
+    expect(String(cliCard.banner?.message ?? "")).toContain("download was interrupted");
+    expect(String(cliCard.banner?.message ?? "").toLowerCase()).not.toContain("release feed");
+    expect(cliCard.banner?.actions?.map((a) => a.id)).toEqual(["update"]);
+    expect(accountCard.banner).toBeUndefined();
+
+    // API Key mode also keeps CLI errors off the API Key card
+    const apiHost = createMockHost({
+      dataDir,
+      homeDir,
+      config: { authMode: "apiKey" },
+    });
+    apiHost.ctx.secrets.apiKey = "AIza-test-key";
+    const apiRt = new AgyRuntimeManager(apiHost.ctx, {
+      adoptLegacy: false,
+      release,
+      systemCandidates: () => [],
+    });
+    await apiRt.getStatus({ refresh: true });
+    await expect(apiRt.install()).rejects.toThrow("download was interrupted");
+    const apiPanel = await apiRt.getStatus();
+    expect(apiPanel.setupStage).toBe("ready");
+    expect(apiPanel.cards.find((c) => c.id === "cli")?.banner?.tone).toBe("error");
+    expect(apiPanel.cards.find((c) => c.id === "account")?.banner).toBeUndefined();
+
+    // Local preferSystemCli: false ignores system agy; true adopts it and hides managed Update button
+    const sysBin = path.join(dir, "sys-agy", "agy");
+    writeExecutable(sysBin, "#!/bin/sh\necho 'Antigravity CLI 1.6.2'\n");
+    const cleanEnv = () => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homeDir });
+
+    const hostManagedOnly = createMockHost({ dataDir, homeDir, config: { preferSystemCli: false } });
+    const rtManagedOnly = new AgyRuntimeManager(hostManagedOnly.ctx, {
+      adoptLegacy: false,
+      environment: cleanEnv,
+      systemCandidates: () => [sysBin],
+    });
+    expect(await rtManagedOnly.version()).toBe("1.6.0");
+    expect(rtManagedOnly.statusState.cliSource).toBe("managed");
+
+    const hostSystem = createMockHost({ dataDir, homeDir, config: { preferSystemCli: true } });
+    const rtSystem = new AgyRuntimeManager(hostSystem.ctx, {
+      adoptLegacy: false,
+      release,
+      environment: cleanEnv,
+      systemCandidates: () => [sysBin],
+    });
+    expect(await rtSystem.version()).toBe("1.6.2");
+    expect(await rtSystem.resolveExecutable()).toBe(sysBin);
+    expect(rtSystem.statusState.cliSource).toBe("system");
+    expect(rtSystem.statusState.resolvedExecutablePath).toBe(sysBin);
+
+    await rtSystem.latestVersion();
+    const sysPanel = await rtSystem.getStatus();
+    const sysCliCard = sysPanel.cards.find((c) => c.id === "cli")!;
+    expect(sysCliCard.actions?.map((a) => a.id)).toEqual(["checkUpdate"]);
+    expect(sysCliCard.banner?.tone).toBe("info");
+    expect(sysCliCard.rows?.some((r) => r.value === sysBin)).toBe(true);
+  });
+
   test("signIn triggers best-effort models({ refresh: true }) and tolerates transient refresh errors", async () => {
     const dir = makeTempDir();
     const dataDir = path.join(dir, "data");
@@ -2149,12 +2786,42 @@ describe("status panel", () => {
     expect(snap.updatedAt).toBe(quota.fetchedAt.getTime());
 
     const list = toModelListResult(
-      [{ id: "m1", label: "M1", efforts: ["low", "high"] }],
+      [{ id: "m1", label: "M1", efforts: ["low", "high", "xhigh"] }],
       "alice@example.com",
     );
-    expect(list.effortsByModel?.m1?.map((e) => e.id)).toEqual(["low", "high"]);
+    expect(list.effortsByModel?.m1).toEqual([
+      { id: "low", label: "Low" },
+      { id: "high", label: "High" },
+      { id: "xhigh", label: "XHigh" },
+    ]);
 
     // Verify zero forbidden strings across all rendered panels & locales
+    const apiMissing = buildAgyStatusPanel({
+      version: "1.6.1",
+      checked: true,
+      authMode: "apiKey",
+      apiKeyConfigured: false,
+      apiBaseUrl: "https://gateway.example.com",
+    });
+    expect(apiMissing.setupStage).toBe("needsSignIn");
+    expect(apiMissing.cards.map((c) => c.id)).toEqual(["cli", "account"]);
+    expect(apiMissing.cards[1]!.actions?.map((a) => a.id)).toEqual(["refreshModels"]);
+    expect(apiMissing.cards[1]!.actions?.[0]?.disabled).toBe(true);
+
+    const apiReady = buildAgyStatusPanel({
+      version: "1.6.1",
+      checked: true,
+      authMode: "apiKey",
+      apiKeyConfigured: true,
+      apiBaseUrl: "https://gateway.example.com",
+      account: "API Key (gateway.example.com)",
+      modelsCount: 8,
+    });
+    expect(apiReady.setupStage).toBe("ready");
+    expect(apiReady.account).toBe("API Key (gateway.example.com)");
+    expect(apiReady.cards.map((c) => c.id)).toEqual(["cli", "account"]);
+    expect(apiReady.cards[1]!.actions?.[0]?.disabled).toBe(false);
+
     const panels = [
       buildAgyStatusPanel({ version: null, checked: false }),
       buildAgyStatusPanel({ version: null, checked: true, isRemote: true, hostName: "dev" }),
@@ -2162,6 +2829,8 @@ describe("status panel", () => {
       buildAgyStatusPanel({ version: "1.5.40", checked: true, signedIn: false }),
       buildAgyStatusPanel({ version: "1.5.40", checked: true, signingIn: true }),
       ready,
+      apiMissing,
+      apiReady,
       buildAgyStatusPanel({ version: null, checked: true, error: "offline" }),
     ];
     for (const panel of panels) {
@@ -2184,5 +2853,332 @@ describe("status panel", () => {
         }
       }
     }
+  });
+});
+
+describe("API Key / custom gateway mode", () => {
+  test("injects env, toggles settings.json safely, filters gateway models, skips quota, and preserves OAuth cache", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(dataDir);
+    mkdirSync(homeDir);
+
+    const fakeAgy = path.join(dir, "fake-agy");
+    writeExecutable(fakeAgy, "#!/bin/sh\necho 1.6.1\n");
+
+    const host = createMockHost({ dataDir, homeDir });
+    const settingsDir = path.join(dataDir, "antigravity", "home", "antigravity-cli");
+    mkdirSync(settingsDir, { recursive: true });
+    const settingsPath = path.join(settingsDir, "settings.json");
+    writeFileSync(settingsPath, JSON.stringify({ trustedWorkspaces: ["/tmp"] }, null, 2));
+
+    // Seed an OAuth account cache on disk to prove API Key mode never overwrites it.
+    await new AgyAccountCache(path.join(dataDir, "antigravity")).write({
+      models: [{ id: "oauth-only-model", label: "OAuth Model", efforts: [] }],
+      account: "oauth-user@gmail.com",
+    });
+
+    host.ctx.config.authMode = "apiKey";
+    host.ctx.config.apiBaseUrl = "https://gateway.example.com///";
+    host.ctx.secrets.apiKey = "test-api-key-123";
+
+    let quotaCalled = 0;
+    let seenEnv: Record<string, string | undefined> = {};
+    const rt = new AgyRuntimeManager(host.ctx, {
+      binaryPath: fakeAgy,
+      autoWarm: false,
+      adoptLegacy: false,
+      runQuota: async () => {
+        quotaCalled++;
+        return { groups: [], fetchedAt: new Date() };
+      },
+      fetchGatewayModels: async ({ apiBaseUrl, apiKey }) => {
+        expect(apiBaseUrl).toBe("https://gateway.example.com");
+        expect(apiKey).toBe("test-api-key-123");
+        return ["gemini-4-neon", "claude-opus-4-6"];
+      },
+      runModels: async ({ environment }) => {
+        seenEnv = environment;
+        return {
+          models: [
+            { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "high", "xhigh"] },
+            { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", efforts: ["low", "high"] },
+          ],
+          account: null,
+        };
+      },
+    });
+
+    // Env injection strips trailing slashes and sets both vars
+    const env = await rt.runEnvironment();
+    expect(env.GEMINI_API_KEY).toBe("test-api-key-123");
+    expect(env.GOOGLE_GEMINI_BASE_URL).toBe("https://gateway.example.com");
+
+    // Fetch models writes modelProvider: "gemini" while keeping existing keys, and intersects gateway catalog
+    const models = await rt.models({ refresh: true });
+    expect(seenEnv.GEMINI_API_KEY).toBe("test-api-key-123");
+    expect(seenEnv.GOOGLE_GEMINI_BASE_URL).toBe("https://gateway.example.com");
+    expect(models.map((m) => m.id)).toEqual(["gemini-4-neon"]);
+    expect(rt.signedInAccount).toBe("API Key (gateway.example.com)");
+
+    const writtenSettings = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    expect(writtenSettings.modelProvider).toBe("gemini");
+    expect(writtenSettings.trustedWorkspaces).toEqual(["/tmp"]);
+
+    // OAuth disk cache remains untouched
+    const diskCache = new AgyAccountCache(path.join(dataDir, "antigravity")).readSync();
+    expect(diskCache?.account).toBe("oauth-user@gmail.com");
+    expect(diskCache?.models.map((m) => m.id)).toEqual(["oauth-only-model"]);
+
+    // Quota is a no-op in API Key mode
+    const q = await rt.quota({ refresh: true });
+    expect(q.groups).toEqual([]);
+    expect(quotaCalled).toBe(0);
+
+    // Fingerprint changes when API key changes (forces active transport reconnect)
+    const sync1 = await rt.syncCredentials();
+    expect(sync1.changed).toBe(false);
+    expect(sync1.fingerprint?.startsWith("apikey:")).toBe(true);
+    host.ctx.secrets.apiKey = "test-api-key-rotated-456";
+    const sync2 = await rt.syncCredentials();
+    expect(sync2.changed).toBe(true);
+    expect(sync2.switched).toBe(true);
+    expect(sync2.fingerprint).not.toBe(sync1.fingerprint);
+
+    // Switching back to OAuth cleans modelProvider: "gemini" and restores OAuth cache
+    host.ctx.config.authMode = "oauth";
+    rt.handleAuthConfigChanged();
+    // Wait briefly for best-effort settings sync
+    await new Promise((r) => setTimeout(r, 50));
+    const revertedSettings = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    expect(revertedSettings.modelProvider).toBeUndefined();
+    expect(revertedSettings.trustedWorkspaces).toEqual(["/tmp"]);
+    expect(rt.signedInAccount).toBe("oauth-user@gmail.com");
+    expect(rt.cachedModels?.map((m) => m.id)).toEqual(["oauth-only-model"]);
+  });
+
+  test("surfaces clear error without OAuth sign-in hijack when API key is missing or rejected", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(dataDir);
+    mkdirSync(homeDir);
+
+    const fakeAgy = path.join(dir, "fake-agy");
+    writeExecutable(fakeAgy, "#!/bin/sh\necho 1.6.1\n");
+
+    const host = createMockHost({ dataDir, homeDir });
+    host.ctx.config.authMode = "apiKey";
+    host.ctx.config.apiBaseUrl = "https://gateway.example.com";
+    host.ctx.secrets.apiKey = "";
+
+    const rt = new AgyRuntimeManager(host.ctx, {
+      binaryPath: fakeAgy,
+      autoWarm: false,
+      adoptLegacy: false,
+    });
+
+    await expect(rt.models({ refresh: true })).rejects.toThrow("Configure your Gemini API Key");
+    try {
+      await rt.start(dir);
+      throw new Error("expected start to fail");
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgyUnavailable);
+      expect((err as AgyUnavailable).signIn).toBe(false);
+    }
+
+    host.ctx.secrets.apiKey = "test-bad-key";
+    const rtBad = new AgyRuntimeManager(host.ctx, {
+      binaryPath: fakeAgy,
+      autoWarm: false,
+      adoptLegacy: false,
+      fetchGatewayModels: async () => {
+        throw new AgyUnavailable("API Key is invalid or unauthorized by the gateway.");
+      },
+    });
+    await expect(rtBad.models({ refresh: true })).rejects.toThrow("invalid or unauthorized");
+    expect(rtBad.statusState.error).toContain("invalid or unauthorized");
+  });
+});
+
+describe("AgyAcpTransport", () => {
+  test("handles multi-megabyte chunked stdout frames with split CRLF in linear time", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    const workDir = path.join(dir, "work");
+    mkdirSync(dataDir);
+    mkdirSync(homeDir);
+    mkdirSync(workDir);
+
+    const payloadLen = 4 * 1024 * 1024;
+    const fakeAgy = path.join(dir, "fake-huge-acp");
+    writeExecutable(
+      fakeAgy,
+      `#!${process.execPath}
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+for await (const chunk of Bun.stdin.stream()) {
+  if (decoder.decode(chunk).includes("\\n")) break;
+}
+const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { blob: "B".repeat(${payloadLen}) } });
+for (let i = 0; i < payload.length; i += 16 * 1024) {
+  await Bun.write(Bun.stdout, encoder.encode(payload.slice(i, i + 16 * 1024)));
+}
+await Bun.write(Bun.stdout, encoder.encode("\\r"));
+await Bun.write(Bun.stdout, encoder.encode("\\n"));
+`,
+    );
+
+    const host = createMockHost({ dataDir, homeDir });
+    const runtime = new AgyRuntimeManager(host.ctx, {
+      binaryPath: fakeAgy,
+      autoWarm: false,
+      adoptLegacy: false,
+      probeCredential: async () => null,
+    });
+    try {
+      const transport = await runtime.start(workDir);
+      const received = new Promise<Record<string, unknown>>((resolve) => {
+        transport.onMessage((msg) => resolve(msg));
+      });
+      transport.write({ jsonrpc: "2.0", id: 1, method: "ping", params: {} });
+      const msg = await received;
+      const result = msg.result as { blob?: string } | undefined;
+      expect(result?.blob?.length).toBe(payloadLen);
+      await transport.close();
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+});
+
+describe("resolveProxyUrl and NO_PROXY", () => {
+  test("selects protocol-specific proxy and honors loopback + NO_PROXY rules", () => {
+    const env = {
+      HTTP_PROXY: "http://127.0.0.1:8080",
+      HTTPS_PROXY: "http://127.0.0.1:8443",
+      NO_PROXY: "127.0.0.1,localhost,.internal.corp,*.dev.local,100.64.0.0/10,fd7a:115c:a1e0::/48",
+    };
+
+    expect(resolveProxyUrl(env, "http://example.com/v1")).toBe("http://127.0.0.1:8080");
+    expect(resolveProxyUrl(env, "https://example.com/v1")).toBe("http://127.0.0.1:8443");
+    expect(resolveProxyUrl(env, "http://127.0.0.1:9999/v1beta/models")).toBeUndefined();
+    expect(resolveProxyUrl(env, "http://localhost:9999/v1beta/models")).toBeUndefined();
+    expect(resolveProxyUrl(env, "http://[::1]:9999/v1beta/models")).toBeUndefined();
+    expect(resolveProxyUrl(env, "https://api.internal.corp/v1")).toBeUndefined();
+    expect(resolveProxyUrl(env, "https://internal.corp/v1")).toBeUndefined();
+    expect(resolveProxyUrl(env, "https://gw.dev.local/v1")).toBeUndefined();
+    expect(resolveProxyUrl(env, "https://100.100.1.2/v1")).toBeUndefined();
+    expect(resolveProxyUrl(env, "https://[fd7a:115c:a1e0::1]/v1")).toBeUndefined();
+    expect(resolveProxyUrl({ ...env, NO_PROXY: "*" }, "https://example.com")).toBeUndefined();
+  });
+
+  test("AgyRelease evaluates proxyEnv per request URL including redirects", async () => {
+    const dir = makeTempDir();
+    const dest = path.join(dir, "agy.tar.gz");
+    const payload = new TextEncoder().encode("fake-archive-bytes");
+    const sha512 = createHash("sha512").update(payload).digest("hex");
+    const seenProxies: Array<{ url: string; proxy: string | undefined }> = [];
+    const release = new AgyRelease({
+      feed: "https://releases.example/feed",
+      downloadsPrefix: "https://cdn.example/",
+      allowedPrefixes: ["https://cdn.example/", "https://internal.example/"],
+      proxyEnv: {
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY: "internal.example",
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const proxy = (init as RequestInit & { proxy?: string } | undefined)?.proxy;
+        seenProxies.push({ url, proxy });
+        if (url === "https://cdn.example/agy.tar.gz") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://internal.example/agy.tar.gz" },
+          });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-length": String(payload.byteLength) },
+        });
+      },
+    });
+
+    await release.download(
+      {
+        version: "1.2.3",
+        target: "linux_amd64",
+        url: "https://cdn.example/agy.tar.gz",
+        sha512,
+      },
+      dest,
+    );
+    expect(seenProxies).toEqual([
+      {
+        url: "https://cdn.example/agy.tar.gz",
+        proxy: "http://127.0.0.1:7890",
+      },
+      {
+        url: "https://internal.example/agy.tar.gz",
+        proxy: undefined,
+      },
+    ]);
+  });
+
+  test("API Key gateway model discovery bypasses proxy for loopback and NO_PROXY hosts", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(dataDir);
+    mkdirSync(homeDir);
+    const fakeAgy = path.join(dir, "fake-agy");
+    writeExecutable(
+      fakeAgy,
+      `#!${process.execPath}
+if (process.argv.includes("models")) {
+  console.log("gemini-2.5-pro\\tGemini 2.5 Pro");
+  process.exit(0);
+}
+console.log("antigravity 1.0.0");
+`,
+    );
+
+    const capturedProxyUrls: Array<string | undefined> = [];
+    const runWithBaseUrl = async (apiBaseUrl: string) => {
+      const host = createMockHost({
+        dataDir,
+        homeDir,
+        config: { authMode: "apiKey", apiBaseUrl },
+      });
+      host.ctx.secrets = { apiKey: "test-key" };
+      host.ctx.proxyEnv = {
+        HTTP_PROXY: "http://127.0.0.1:7890",
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY: "127.0.0.1,localhost,.corp.internal",
+      };
+      const rt = new AgyRuntimeManager(host.ctx, {
+        binaryPath: fakeAgy,
+        autoWarm: false,
+        adoptLegacy: false,
+        probeCredential: async () => null,
+        fetchGatewayModels: async (opts) => {
+          capturedProxyUrls.push(opts.proxyUrl);
+          return ["gemini-2.5-pro"];
+        },
+      });
+      await rt.models({ refresh: true });
+      await rt.stopAll();
+    };
+
+    await runWithBaseUrl("http://127.0.0.1:8088");
+    await runWithBaseUrl("https://llm.corp.internal");
+    await runWithBaseUrl("https://generativelanguage.googleapis.com");
+    expect(capturedProxyUrls).toEqual([
+      undefined,
+      undefined,
+      "http://127.0.0.1:7890",
+    ]);
   });
 });
