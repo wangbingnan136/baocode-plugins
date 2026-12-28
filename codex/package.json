@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-codex",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "BaoCode kernel plugin for OpenAI Codex CLI (native app-server JSON-RPC)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -120,6 +120,20 @@
           "zh": "附加在 `codex app-server --stdio` 之后的额外 CLI 参数（例如 `-c model_reasoning_summary=auto`）。",
           "vi": "Các tham số CLI bổ sung được thêm sau `codex app-server --stdio` (ví dụ `-c model_reasoning_summary=auto`)."
         }
+      },
+      "separateThreads": {
+        "type": "boolean",
+        "title": {
+          "en": "Keep conversations apart from Codex",
+          "zh": "对话与 Codex 分开存放",
+          "vi": "Tách hội thoại khỏi Codex"
+        },
+        "description": {
+          "en": "New conversations stay out of the Codex app, and its conversations out of this list. Login, models, skills and settings are still shared; memories are not. Earlier conversations stay where they are. Restart to refresh the list.",
+          "zh": "新对话不再出现在 Codex 应用里，Codex 应用的对话也不再列在这里。登录、模型、技能和设置仍然共用，记忆各记各的。以前的对话留在原处；重启后列表才会更新。",
+          "vi": "Hội thoại mới không còn hiện trong ứng dụng Codex, và hội thoại của ứng dụng đó không còn trong danh sách này. Đăng nhập, mô hình, kỹ năng và cài đặt vẫn dùng chung; bộ nhớ thì riêng. Hội thoại cũ giữ nguyên chỗ. Khởi động lại để làm mới danh sách."
+        },
+        "default": false
       }
     },
     "protocolMode": "events"

@@ -1,6 +1,7 @@
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import { openCodex } from "./connection.ts";
 import { visibleMessage } from "./items.ts";
+import { threadsHome } from "./separate.ts";
 
 export interface Worker {
   conversationId: string;
@@ -104,7 +105,7 @@ export async function restoreSwarm(
   params: { sessionId: string; remoteSessionId?: string },
 ) {
   const parent = params.remoteSessionId || params.sessionId;
-  const client = await openCodex(ctx);
+  const client = await openCodex(ctx, undefined, { codexHome: threadsHome(ctx, parent) });
   try {
     const { data } = await client.request<{ data: ChildThread[] }>("thread/list", {
       parentThreadId: parent,
@@ -136,7 +137,7 @@ export async function readSwarmTranscript(
   ctx: KernelHostContext,
   { conversationId: threadId }: { conversationId: string },
 ) {
-  const client = await openCodex(ctx);
+  const client = await openCodex(ctx, undefined, { codexHome: threadsHome(ctx, threadId) });
   try {
     const { thread } = await client.request<{ thread: ChildThread }>("thread/read", { threadId });
     if (!thread?.parentThreadId || thread.id !== threadId) return [];
