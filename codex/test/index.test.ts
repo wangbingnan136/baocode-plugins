@@ -10,6 +10,7 @@ import {
   type KernelHostContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
+import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin from "../src/index.ts";
 import { prepareCodexMcpConfig } from "../src/mcp.ts";
 
@@ -20,32 +21,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "baocode-codex-test-"));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeHost(overrides: Partial<KernelHostContext> = {}): KernelHostContext {
-  return {
-    protocolVersion: 1,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
-    dataDir: "/tmp/baocode-data",
-    pluginDataDir: "/tmp/baocode-plugin-data",
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
-    env: { ...process.env },
-    log() {},
-    async openUrl() {
-      return false;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    ...overrides,
-  };
 }
 
 function writeFakeCodex(
@@ -362,6 +337,7 @@ describe("@baocode/kernel-codex", () => {
     const repoA = join(dir, "repo-a");
     mkdirSync(repoA);
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-1",
       cwd: repoA,
       settings: {},
@@ -484,6 +460,7 @@ describe("@baocode/kernel-codex", () => {
     const patches: KernelStatePatch[] = [];
     const emit = createSessionEmitter(() => {}, (patch) => patches.push(patch));
     const session = await plugin.createSession({
+      ...sessionDefaults(),
       instanceId: "inst-2",
       cwd: "/repo/a",
       resume: { id: "thr-a", title: "Fix bug", updatedAt: 0, cwd: "/repo/a" },
@@ -520,6 +497,7 @@ describe("@baocode/kernel-codex", () => {
     const runCase = async (opts: {
       name: string;
       brief?: typeof sampleBrief & { ownPrompt?: boolean };
+      addons?: Record<string, { instructions: string }>;
       resume?: { id: string; title: string; updatedAt: number; cwd: string };
       failResume?: boolean;
       rejectInstructions?: boolean;
@@ -542,7 +520,7 @@ describe("@baocode/kernel-codex", () => {
         brief: opts.brief,
         mcpServers: [],
         sdkServers: [],
-        host: makeHost({ config: { binaryPath: fake } }),
+        host: makeHost({ config: { binaryPath: fake, addons: opts.addons } }),
         emit,
         async beforeEdit() {},
         async afterEdit() {},
@@ -613,6 +591,7 @@ describe("@baocode/kernel-codex", () => {
     const rejectLog = await runCase({
       name: "reject-instr",
       brief: sampleBrief,
+      addons: { ponytail: { instructions: "Keep it simple." } },
       rejectInstructions: true,
       turns: ["/review please", "follow up"],
     });
@@ -624,6 +603,7 @@ describe("@baocode/kernel-codex", () => {
     expect(rejectTurns[0].params.input[0].text).toBe("/review please");
     expect(rejectTurns[0].params.input[1].text).toContain("<system-reminder>");
     expect(rejectTurns[0].params.input[1].text).toContain("Always write tests.");
+    expect(rejectTurns[0].params.input[1].text).toContain("Keep it simple.");
     expect(rejectTurns[1].params.input).toEqual([{ type: "text", text: "follow up", text_elements: [] }]);
   });
 

@@ -867,6 +867,7 @@ export class AgyRuntimeManager {
   private versionOpsTail: Promise<void> = Promise.resolve();
   private pendingPrune = false;
   private spare: AgyProcessTransport | null = null;
+  private spareAddons = "";
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
@@ -883,7 +884,7 @@ export class AgyRuntimeManager {
   private installInFlight: Promise<AgyBuild> | null = null;
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
-  private addonSync: Promise<boolean> = Promise.resolve(false);
+  private addonSync = Promise.resolve("");
 
   private lastCredentialFingerprint: string | null = null;
   private lastCredentialAccount: string | null = null;
@@ -1294,20 +1295,20 @@ export class AgyRuntimeManager {
    * out of it. A repository's is installed there by agy, in the background;
    * the app's own is written out as agy has them. The plugins in `~/.gemini`
    * are those of the user's Antigravity, which is kept apart from this one:
-   * not looked at. Whether there is any to load.
+   * not looked at. Returns the names ready to load, for matching a spare.
    *
    * shortcut: a copy installed here stays at its version until switched off
    * and on; install again once in a while if people ask.
    */
-  private syncAddons(): Promise<boolean> {
+  private syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
     return (this.addonSync = this.addonSync.then(() => this.putAddons()));
   }
 
-  private async putAddons(): Promise<boolean> {
+  private async putAddons(): Promise<string> {
     const wanted = this.wantedAddons;
     const dir = path.dirname(this.addonAt("x"));
-    if (wanted.size === 0 && !existsSync(dir)) return false;
+    if (wanted.size === 0 && !existsSync(dir)) return "";
     try {
       await mkdir(dir, { recursive: true });
       const remove = (at: string) => rm(at, { recursive: true, force: true });
@@ -1340,7 +1341,7 @@ export class AgyRuntimeManager {
     } catch (error) {
       this.ctx.log("warn", `Add-ons for agy: ${String(error)}`);
     }
-    return this.addonFiles("plugin.json").length > 0;
+    return this.addonFiles("plugin.json").map(([name]) => name).sort().join(",");
   }
 
   private async installAddon(name: string, source: string): Promise<void> {
@@ -1949,20 +1950,22 @@ export class AgyRuntimeManager {
       env = await this.runEnvironment();
     }
     this.evictIfNeeded();
-    const has = await this.syncAddons();
-    const addons = has && opts?.addons !== false;
+    const available = await this.syncAddons();
+    const addons = opts?.addons === false ? "" : available;
     // One still warming up is ahead of any started now: Google is asked already.
-    if (addons === has && this.warmInFlight) {
+    if (addons === available && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
     }
-    const spare = addons === has ? this.takeSpare() : null;
+    // Local tools can appear or disappear without a settings change.
+    if (this.spare && this.spareAddons !== available) this.dropSpare();
+    const spare = addons === this.spareAddons ? this.takeSpare() : null;
     if (spare) {
       spare.idle = false;
       spare.touch();
       if (this.autoWarm) this.warm();
       return spare;
     }
-    const transport = await this.launch(cwd, { env, sync: false, addons });
+    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons });
     if (this.autoWarm) this.warm();
     return transport;
   }
@@ -2138,13 +2141,14 @@ export class AgyRuntimeManager {
     return spare && !spare.ended ? spare : null;
   }
 
-  private keepSpare(transport: AgyProcessTransport): void {
+  private keepSpare(transport: AgyProcessTransport, addons: string): void {
     if (this.spare && !this.spare.ended) {
       void transport.close();
       return;
     }
     transport.idle = true;
     this.spare = transport;
+    this.spareAddons = addons;
     this.watchSpare();
   }
 
@@ -2195,10 +2199,9 @@ export class AgyRuntimeManager {
         if ((await this.version()) === null) return;
         if (generation !== this.spareGeneration) return;
         await mkdir(this.home, { recursive: true });
-        const transport = await this.launch(this.home, {
-          sync: false,
-          addons: await this.syncAddons(),
-        });
+        const addons = await this.syncAddons();
+        if (generation !== this.spareGeneration) return;
+        const transport = await this.launch(this.home, { sync: false, addons: !!addons });
         const connection = this.queryConnection(transport);
         try {
           await connection.request("initialize", AGY_HELLO, {
@@ -2216,7 +2219,7 @@ export class AgyRuntimeManager {
           await transport.close();
           return;
         }
-        this.keepSpare(transport);
+        this.keepSpare(transport, addons);
       } catch {
         // Next start launches its own process.
       } finally {
@@ -3001,7 +3004,7 @@ export class AgyRuntimeManager {
   async quota(opts?: { refresh?: boolean }): Promise<AgyQuota> {
     this.ensureCacheLoaded();
     if (this.isApiKeyMode) {
-      return { groups: [], fetchedAt: this.now() };
+      return { groups: [], description: null, fetchedAt: this.now() };
     }
     let env = await this.runEnvironment();
     const synced = (await this.syncCredentials(env)).changed;

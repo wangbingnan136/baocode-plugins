@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
   createSessionEmitter,
   type CredentialSyncResult,
-  type KernelHostContext,
   type KernelSessionContext,
   type McpHttpServerConfig,
 } from "@baocode/kernel-sdk";
@@ -16,6 +15,7 @@ import {
   type AgyTransportRuntime,
   type AgyTransportTimings,
 } from "../src/transport.ts";
+import { makeHost } from "../../test-support/kernel.ts";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -184,62 +184,23 @@ function createCtx(opts: {
   const stream: Record<string, unknown>[] = [];
   const listeners = new Set<(m: Record<string, unknown>) => void>();
 
-  const host: KernelHostContext = {
+  const host = makeHost({
     protocolVersion: 2,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: join(opts.root, "data"),
     pluginDataDir: join(opts.root, "plugin-data"),
-    locale: "en",
-    config: {},
-    secrets: {},
-    proxyEnv: {},
     env: {
       HOME: opts.root,
       PATH: process.env.PATH,
       BAOCODE_AGY_SKIP_LEGACY_ADOPT: "1",
       BAOCODE_AGY_IGNORE_SYSTEM: "1",
     },
-    hostInfo: { isRemote: false, platform: process.platform, arch: process.arch },
-    log() {},
-    async openUrl() {
-      return true;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    reportActionProgress() {},
-    reportQuotaUpdated() {},
-    reportStatusUpdated() {},
-    reportModelsUpdated() {},
-    async promptInput() {
-      return null;
-    },
-    async downloadAsset() {
-      return { path: "" };
-    },
-    async forwardLoopback(p) {
-      return { localPort: p, id: "lb" };
-    },
-    async closeLoopback() {},
-    async readLocalCredentials() {
-      return null;
-    },
-    ...(opts.includeHostMcpCall === false
-      ? {}
-      : {
-          mcpCall:
-            opts.onMcpCall ??
-            (async () => ({ jsonrpc: "2.0", id: 1, result: {} })),
-        }),
-    storeNote() {},
-    async readStoreChain() {
-      return [];
-    },
-  } as KernelHostContext;
+    mcpCall: opts.onMcpCall ?? (async () => ({ jsonrpc: "2.0", id: 1, result: {} })),
+  });
+  if (opts.includeHostMcpCall === false) Reflect.deleteProperty(host, "mcpCall");
+  const emitStream = (msg: Record<string, unknown>) => {
+    stream.push(msg);
+    for (const cb of [...listeners]) cb(msg);
+  };
 
   const ctx: KernelSessionContext = {
     instanceId: "inst-agy-stall",
@@ -248,14 +209,9 @@ function createCtx(opts: {
     mcpServers: opts.mcpServers ?? [],
     sdkServers: opts.sdkServers ?? [],
     host,
-    emit: createSessionEmitter(
-      () => {},
-      () => {},
-      (msg) => {
-        stream.push(msg);
-        for (const cb of [...listeners]) cb(msg);
-      },
-    ),
+    hostInfo: host.hostInfo,
+    emitStream,
+    emit: createSessionEmitter(() => {}, () => {}, emitStream),
     async beforeEdit() {},
     async afterEdit() {},
   };

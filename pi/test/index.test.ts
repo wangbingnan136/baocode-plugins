@@ -927,7 +927,7 @@ process.stdin.on("end", () => process.exit(0));
 
   test("mcp-bridge uses 660s CALL_TIMEOUT_MS, --no-builtin-tools is passed when tools=[], and images are preserved", async () => {
     const extSource = buildPiMcpExtensionSource([
-      { name: "remote", url: "http://127.0.0.1:45700/mcp" },
+      { name: "remote", urlEnvVar: "BAOCODE_MCP_URL_0" },
     ]);
     expect(extSource).toContain("const CALL_TIMEOUT_MS = 660_000;");
 
@@ -1052,8 +1052,9 @@ process.stdin.on("data", (chunk) => {
     expect(argv2).not.toContain("--no-builtin-tools");
   });
 
-  test.skipIf(!existsSync("/usr/local/bin/pi"))(
-    "live offline /usr/local/bin/pi smoke test: --no-builtin-tools drops local tools and keeps mcp__remote__*",
+  const pi = process.env.BAOCODE_PI_TEST_BINARY ?? "/usr/local/bin/pi";
+  test.skipIf(!existsSync(pi))(
+    "live offline Pi smoke test: --no-builtin-tools drops local tools and keeps mcp__remote__*",
     async () => {
       const server = Bun.serve({
         port: 0,
@@ -1102,7 +1103,7 @@ process.stdin.on("data", (chunk) => {
         writeFileSync(
           extPath,
           buildPiMcpExtensionSource([
-            { name: "remote", url: `http://127.0.0.1:${server.port}/mcp`, bearerEnvVar: "PI_SMOKE_TOK" },
+            { name: "remote", urlEnvVar: "BAOCODE_MCP_URL_0", bearerEnvVar: "PI_SMOKE_TOK" },
           ]),
         );
         writeFileSync(
@@ -1115,7 +1116,7 @@ process.stdin.on("data", (chunk) => {
         );
         const proc = Bun.spawn(
           [
-            "/usr/local/bin/pi",
+            pi,
             "--mode",
             "rpc",
             "--no-session",
@@ -1129,7 +1130,7 @@ process.stdin.on("data", (chunk) => {
           ],
           {
             cwd: dir,
-            env: { ...process.env, PI_SMOKE_TOK: "smoke-tok" },
+            env: { ...process.env, BAOCODE_MCP_URL_0: `http://127.0.0.1:${server.port}/mcp`, PI_SMOKE_TOK: "smoke-tok" },
             stdin: "pipe",
             stdout: "pipe",
             stderr: "pipe",

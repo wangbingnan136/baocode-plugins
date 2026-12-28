@@ -1586,10 +1586,10 @@ export class AgyAccountStore {
    * plugin-custom strategies registered on `this.balancer`.
    */
   selectAccount(
-    params: Pick<
+    params: Partial<Pick<
       PluginAccountSelectParams,
       "sessionId" | "model" | "strategy" | "exclude"
-    > & { peek?: boolean },
+    >> & { peek?: boolean },
   ): PluginAccountSelectResult {
     const snapshot = this.toSnapshot();
     const nowMs = this.nowFn().getTime();

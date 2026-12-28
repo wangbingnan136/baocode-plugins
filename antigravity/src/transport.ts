@@ -1588,7 +1588,7 @@ function batchEditPaths(call: TrackedCall, cwd: string): string[] {
     }
   }
   if (!Array.isArray(edits) || call.input.dryRun === true) return [];
-  const root = nonEmptyString(call.input.cwd) ?? cwd;
+  const root = resolve(cwd, nonEmptyString(call.input.cwd) ?? ".");
   const files = edits.map((e) => (isRecord(e) ? nonEmptyString(e.path) : null));
   return [...new Set(files.flatMap((f) => (f ? [resolve(root, f)] : [])))];
 }
@@ -2969,7 +2969,7 @@ export class AgyTransport implements KernelSession {
 
           // Steered prompts replace `turn.prompt`; wait until the final one completes.
           while (true) {
-            const prompt = turn.prompt!;
+            const prompt: Promise<Record<string, unknown>> = turn.prompt!;
             const response = await prompt;
             this.applyUsage(response.usage);
             if (prompt !== turn.prompt) continue;
@@ -7026,7 +7026,7 @@ export async function runAgyAuxiliaryPrompt(
   }
 
   for (let attempt = 0; ; attempt++) {
-    let cancelled = signal.aborted;
+    let cancelled: boolean = signal.aborted;
     let connection: AgyTransportConnection | null = null;
     let sessionId: string | null = null;
     let reply = "";

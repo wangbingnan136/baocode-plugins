@@ -186,7 +186,7 @@ async function extractTarPrefixFromDisk(
   source.pipe(gunzip);
 
   const iterator = gunzip[Symbol.asyncIterator]();
-  let carry = Buffer.alloc(0);
+  let carry: Buffer = Buffer.alloc(0);
   let carryOffset = 0;
 
   async function nextChunk(): Promise<Buffer | null> {

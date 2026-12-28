@@ -651,12 +651,11 @@ class CodexSession implements KernelSession {
   private readonly editHooks = new Set<Promise<void>>();
   private disposed = false;
   private clientProxyKey: string | null = null;
-  private clientHome?: string;
+  private clientThreadSettings?: string;
   private mismatchTold?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
-  private readonly briefInjectedThreads = new Set<string>();
-  private readonly pendingBriefFallbackThreads = new Set<string>();
+  private readonly pendingBriefReminders = new Map<string, string>();
 
   private models: KernelOption[] = [...DEFAULT_MODELS];
   private selectedModel: string;
@@ -1389,11 +1388,12 @@ class CodexSession implements KernelSession {
           this.activeGoal = null;
         }
         this.resetThread();
+        this.mismatchTold = undefined;
         emit.state({ sessionId: null });
         emit.notice(turn.id + ":new", "command", "Started a new Codex conversation.");
         this.endTurn(turn.id, false);
-        // The next one goes where the switch says, not where this one was kept.
-        if (this.client && this.clientHome !== threadsHome(this.ctx.host)) {
+        // The home and add-on hooks are fixed when app-server starts.
+        if (this.client && this.clientThreadSettings !== this.threadSettings(threadsHome(this.ctx.host))) {
           await this.recycleHungClient(this.client);
         }
         return;
@@ -1498,7 +1498,7 @@ class CodexSession implements KernelSession {
       }
 
       const client = await this.ensureConnected(emit);
-      const unfit = await mismatch(this.ctx.host, client.version);
+      const unfit = await mismatch(this.ctx.host, client.version, client.executable);
       if (this.activeTurnId !== turn.id) return;
       if (unfit && unfit !== this.mismatchTold) {
         this.mismatchTold = unfit;
@@ -1512,7 +1512,7 @@ class CodexSession implements KernelSession {
       this.turnPrevTotalKey = null;
 
       const review =
-        !this.pendingBriefFallbackThreads.has(threadId) &&
+        !this.pendingBriefReminders.has(threadId) &&
         /^\/review(?:\s+([\s\S]+))?$/.exec(command);
       if (command === "/compact" || review) {
         if (review && (this.policy().sandbox === "read-only" || this.selectedMode !== "agent")) {
@@ -1549,16 +1549,8 @@ class CodexSession implements KernelSession {
         if (this.activeTurnId !== turn.id) return;
       }
 
-      let fallbackReminder: string | null = null;
-      if (
-        this.pendingBriefFallbackThreads.has(threadId) &&
-        !this.briefInjectedThreads.has(threadId)
-      ) {
-        this.pendingBriefFallbackThreads.delete(threadId);
-        this.briefInjectedThreads.add(threadId);
-        const brief = this.resolveBrief();
-        fallbackReminder = brief ? formatForeignBriefReminder(brief) : null;
-      }
+      const fallbackReminder = this.pendingBriefReminders.get(threadId) ?? null;
+      this.pendingBriefReminders.delete(threadId);
 
       let continuationReason: string | null = null;
       let iteration = 0;
@@ -2231,8 +2223,7 @@ class CodexSession implements KernelSession {
       this.currentEmit.state({ loadingHistory: false, loadingEarlier: false });
     }
     this.currentEmit.state({ canFork: false, hasEarlierHistory: false });
-    this.briefInjectedThreads.clear();
-    this.pendingBriefFallbackThreads.clear();
+    this.pendingBriefReminders.clear();
     this.goalTranscript = [];
     this.goalCheckTokens = 0;
   }
@@ -2546,6 +2537,10 @@ class CodexSession implements KernelSession {
     }
   }
 
+  private threadSettings(home?: string): string {
+    return JSON.stringify([home, this.ctx.host.config.addons]);
+  }
+
   private async ensureConnected(emit: SessionEmitter): Promise<CodexClient> {
     if (this.disposed) throw new Error("Codex session disposed");
     if (this.connectPromise) return this.connectPromise;
@@ -2561,7 +2556,6 @@ class CodexSession implements KernelSession {
       }
 
       const ownHome = threadsHome(this.ctx.host, this.resumeId);
-      this.clientHome = ownHome;
       emit.health({ status: "starting" });
       await this.closeMcpConfig();
       if (this.disposed || this.generation !== generation) {
@@ -2590,6 +2584,7 @@ class CodexSession implements KernelSession {
         let initializing = true;
         let attemptClient: CodexClient;
         try {
+          this.clientThreadSettings = this.threadSettings(ownHome);
           attemptClient = new CodexClient({
             executable,
             // Keep all `-c` overrides after `app-server --stdio` (alongside user
@@ -3169,7 +3164,7 @@ class CodexSession implements KernelSession {
         this.threadHasRollout = true;
         void this.terminals?.refresh();
         void this.mcpStatus?.refresh();
-        this.briefInjectedThreads.add(this.threadId);
+        this.pendingBriefReminders.delete(this.threadId);
         emit.state({ sessionId: this.threadId });
         return this.threadId;
       } catch (err) {
@@ -3215,7 +3210,6 @@ class CodexSession implements KernelSession {
         ? briefText
         : [briefText, ...addons.instructions].filter(Boolean).join("\n\n") || null;
     let usedNativeBrief = false;
-    let needsFallbackReminder = false;
     if (briefBody) {
       if (brief?.ownPrompt === true) {
         params.baseInstructions = briefBody;
@@ -3275,7 +3269,6 @@ class CodexSession implements KernelSession {
           delete params.baseInstructions;
           delete params.developerInstructions;
           usedNativeBrief = false;
-          needsFallbackReminder = true;
           continue;
         }
         if (params.config && this.isUnsupportedConfigError(err)) {
@@ -3329,10 +3322,12 @@ class CodexSession implements KernelSession {
     this.resumeId = this.ctx.persist === false ? undefined : id;
     void this.mcpStatus?.refresh();
     this.lastTotalUsage = zeroCodexBreakdown();
-    if (usedNativeBrief) {
-      this.briefInjectedThreads.add(id);
-    } else if (needsFallbackReminder) {
-      this.pendingBriefFallbackThreads.add(id);
+    if (briefBody && !usedNativeBrief) {
+      // Use the exact rejected instructions, including add-ons, once on the first turn.
+      const reminder = formatForeignBriefReminder({
+        systemPrompt: briefBody, ownPrompt: true, files: [], skills: [],
+      });
+      if (reminder) this.pendingBriefReminders.set(id, reminder);
     }
     emit.state({ sessionId: id });
     return id;

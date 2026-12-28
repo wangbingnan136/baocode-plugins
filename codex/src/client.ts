@@ -191,6 +191,10 @@ export class CodexClient {
     this.exited = this.monitor();
   }
 
+  get executable(): string {
+    return this.opts.executable;
+  }
+
   get isClosed(): boolean {
     return this.closed;
   }

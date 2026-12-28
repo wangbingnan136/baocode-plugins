@@ -972,7 +972,7 @@ export class AgyRelease {
                   );
                 }
                 let idleTimer: ReturnType<typeof setTimeout> | undefined;
-                let chunk: ReadableStreamReadResult<Uint8Array>;
+                let chunk: Awaited<ReturnType<typeof reader.read>>;
                 try {
                   if (idleTimeoutMs > 0) {
                     const idlePromise = new Promise<never>((_, reject) => {

@@ -29,21 +29,24 @@ export const NEEDS: [LocalizedText, ...string[]][] = [
   [{ en: "account and quota", zh: "账号和额度" }, "account/read", "account/rateLimits/read", "account/login/start", "account/login/cancel", "account/logout"],
 ];
 
-/** By Codex's version: it may be another one the next time a chat connects. */
+/** A custom binary can have the same version as the bundled one. */
 const checks = new Map<string, Promise<LocalizedText[]>>();
 
 /** A line for the user on what this Codex lacks; none when the two fit, or it cannot be told. */
-export async function mismatch(ctx: KernelHostContext, version?: string): Promise<string | undefined> {
-  if (!version) return undefined;
-  let check = checks.get(version);
+export async function mismatch(
+  ctx: KernelHostContext, version?: string, executable = resolveCodexBinary(ctx),
+): Promise<string | undefined> {
+  if (!version || !executable) return undefined;
+  const key = executable + "\n" + version;
+  let check = checks.get(key);
   if (!check) {
-    check = lacking(ctx).catch((error) => {
+    check = lacking(ctx, executable).catch((error) => {
       ctx.log("warn", "Could not compare the plugin with this Codex", {
         version, error: redactDiagnostics(String(error)),
       });
       return [];
     });
-    checks.set(version, check);
+    checks.set(key, check);
   }
   const features = await check;
   if (!features.length) return undefined;
@@ -57,15 +60,15 @@ export async function mismatch(ctx: KernelHostContext, version?: string): Promis
 
 // shortcut: compares names alone; compare the params too, which the same files
 // describe, once a request that kept its name breaks.
-async function lacking(ctx: KernelHostContext): Promise<LocalizedText[]> {
+async function lacking(ctx: KernelHostContext, executable: string): Promise<LocalizedText[]> {
   const dir = await mkdtemp(join(tmpdir(), "codex-schema-"));
   try {
     const { command, args, env } = resolveCodexSpawnCommand(
-      resolveCodexBinary(ctx)!,
+      executable,
       ["app-server", "generate-json-schema", "--experimental", "--out", dir],
       { env: ctx.env },
     );
-    await Bun.spawn([command, ...args], {
+    const code = await Bun.spawn([command, ...args], {
       env: { ...ctx.env, ...env },
       stdin: "ignore",
       stdout: "ignore",
@@ -73,6 +76,7 @@ async function lacking(ctx: KernelHostContext): Promise<LocalizedText[]> {
       timeout: 5_000,
       windowsHide: true,
     }).exited;
+    if (code !== 0) throw new Error("Codex schema generation failed (exit " + code + ")");
     const files = ["ClientRequest", "ServerRequest", "ServerNotification"];
     const listed = (
       await Promise.all(files.map((file) => readFile(join(dir, `${file}.json`), "utf8")))

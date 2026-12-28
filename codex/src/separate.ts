@@ -45,17 +45,21 @@ function ownHome(ctx: KernelHostContext): string {
   return join(resolve(ctx.pluginDataDir), "codex-home");
 }
 
-/** Whether `home` keeps the conversation: its file has the id in its name. */
+const rollout = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl(?:\.zst)?$/;
+
+/** Stop at the first matching rollout, including compressed archives. */
 function keeps(home: string, id: string): boolean {
-  return ["sessions", "archived_sessions"].some((folder) => {
+  function contains(dir: string): boolean {
     try {
-      return readdirSync(join(home, folder), { recursive: true }).some((file) =>
-        String(file).includes(id),
-      );
+      return readdirSync(dir, { withFileTypes: true }).some((file) => {
+        if (file.isDirectory()) return contains(join(dir, file.name));
+        return file.isFile() && file.name.includes(id) && rollout.exec(file.name)?.[1] === id;
+      });
     } catch {
-      return false; // None yet.
+      return false; // A missing folder does not rule out the other dates.
     }
-  });
+  }
+  return contains(join(home, "sessions")) || contains(join(home, "archived_sessions"));
 }
 
 function linkShared(own: string, shared: string): void {
@@ -98,8 +102,9 @@ export function threadsHome(ctx: KernelHostContext, id?: string): string | undef
   if (!ctx.pluginDataDir || !shared) return undefined;
   const own = ownHome(ctx);
   if (!on && !existsSync(own)) return undefined; // Never turned on.
-  const kept = id ? [own, resolve(shared)].find((home) => keeps(home, id)) : undefined;
-  if ((kept ?? (on ? own : shared)) !== own) return undefined;
+  const inOwn = id && keeps(own, id);
+  if (!inOwn && !on) return undefined;
+  if (!inOwn && id && keeps(resolve(shared), id)) return undefined;
   linkShared(own, resolve(shared));
   return own;
 }

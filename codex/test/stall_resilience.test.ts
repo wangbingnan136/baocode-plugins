@@ -9,6 +9,7 @@ import {
   type KernelSession,
   type KernelSessionContext,
 } from "@baocode/kernel-sdk";
+import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import plugin, { setCodexSessionTimingsForTest } from "../src/index.ts";
 import { prepareCodexMcpConfig, setCodexMcpRelayTimeoutsForTest } from "../src/mcp.ts";
 import { setModelRetryDelaysForTest } from "../src/models.ts";
@@ -141,92 +142,48 @@ for await (const line of createInterface({ input: process.stdin })) {
   return scriptPath;
 }
 
-function startSession(
+async function startSession(
   extraEnv: Record<string, string> = {},
-): {
+): Promise<{
   session: KernelSession;
   send: (id: string, text: string) => Promise<void>;
   events: KernelEvent[];
   logPath: string;
-} {
+}> {
   const dir = mkdtempSync(join(tmpdir(), "baocode-codex-stall-"));
   const logPath = join(dir, "codex.jsonl");
   const fakeBin = writeFakeCodexAppServer(dir, logPath);
   const events: KernelEvent[] = [];
   const emit = createSessionEmitter((ev) => events.push(ev), () => {});
 
-  const host: KernelHostContext = {
+  const host = makeHost({
     protocolVersion: 2,
-    appVersion: "1.0.0",
-    platform: process.platform,
-    arch: process.arch,
     dataDir: dir,
     pluginDataDir: dir,
-    locale: "en",
     config: { binaryPath: fakeBin },
-    secrets: {},
-    proxyEnv: {},
-    env: { ...(process.env as Record<string, string | undefined>), ...extraEnv },
-    hostInfo: { isRemote: false, platform: process.platform, arch: process.arch },
-    log() {},
-    async openUrl() {
-      return true;
-    },
-    async beforeEdit() {},
-    async afterEdit() {},
-    onConfigUpdated() {
-      return () => {};
-    },
-    reportActionProgress() {},
-    reportQuotaUpdated() {},
-    reportStatusUpdated() {},
-    reportModelsUpdated() {},
-    async promptInput() {
-      return null;
-    },
-    async downloadAsset(opts) {
-      return { path: opts.destPath };
-    },
-    async forwardLoopback(remotePort) {
-      return { localPort: remotePort, id: "lb" };
-    },
-    async closeLoopback() {},
-    async readLocalCredentials() {
-      return null;
-    },
-    async mcpCall() {
-      return null;
-    },
-    storeNote() {},
-    async readStoreChain() {
-      return [];
-    },
-  };
-
+    env: { ...process.env, ...extraEnv },
+  });
   const ctx: KernelSessionContext = {
+    ...sessionDefaults(),
     instanceId: "inst-codex-stall",
     cwd: dir,
     settings: {},
-    mcpServers: [],
-    sdkServers: [],
     host,
     emit,
-    async beforeEdit() {},
-    async afterEdit() {},
   };
 
-  const session = plugin.createSession(ctx);
+  const session = await plugin.createSession(ctx);
   cleanup.push(async () => {
-    await session.dispose();
+    await session.dispose?.();
     rmSync(dir, { recursive: true, force: true });
   });
-  const send = (id: string, text: string) => session.send({ id, text }, emit);
+  const send = async (id: string, text: string) => session.send({ id, text }, emit);
   return { session, send, events, logPath };
 }
 
 describe("Codex plugin cancel and MCP relay resilience E2E", () => {
   test("live deltas and pending approval complete cleanly", async () => {
-    const { session, send, events } = startSession();
+    const { session, send, events } = await startSession();
 
     await send("t-drip", "DRIP_PROGRESS");
     const dripEnded = events.find(
@@ -260,7 +217,7 @@ describe("Codex plugin cancel and MCP relay resilience E2E", () => {
     setCodexSessionTimingsForTest({
       cancelGraceMs: 80,
     });
-    const { session, send, events, logPath } = startSession({ HUNG_INTERRUPT: "1" });
+    const { session, send, events, logPath } = await startSession({ HUNG_INTERRUPT: "1" });
 
     const first = send("t-1", "SILENT_HANG");
     const deadline = Date.now() + 3_000;

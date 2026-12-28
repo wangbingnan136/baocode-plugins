@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { KernelHostContext } from "@baocode/kernel-sdk";
+import { makeHost } from "../../test-support/kernel.ts";
 import { auxiliaryPrompt } from "../src/auxiliary.ts";
 
 const dirs: string[] = [];
@@ -40,11 +40,11 @@ function fakeServer(onTurn: string, isolated = true) {
       if (id === 105) complete();
     }
   `);
-  const host = {
+  const host = makeHost({
     config: { binaryPath: process.execPath },
     env: { PATH: process.env.PATH, HOME: cwd, CODEX_HOME: cwd },
     appVersion: "2.0.0",
-  } as KernelHostContext;
+  });
   const controller = new AbortController();
   const params = {
     prompt: "Summarize",

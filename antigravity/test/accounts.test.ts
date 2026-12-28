@@ -688,7 +688,7 @@ process.stdin.on("data", (chunk) => {
     const { ctx } = makeFakeHost(dataDir);
     ctx.env = { USERPROFILE: userHome, PATH: process.env.PATH ?? "" };
 
-    let runModelsEnv: Record<string, string | undefined> | null = null;
+    let runModelsEnv: Record<string, string | undefined> = {};
     const rt = new AgyRuntimeManager(ctx, {
       root,
       platform: "win32",
@@ -722,7 +722,7 @@ process.stdin.on("data", (chunk) => {
     const models = await rt.models();
     expect(models.length).toBe(1);
     expect(rt.usesIsolatedFileStorage).toBe(true);
-    expect(runModelsEnv?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
+    expect(runModelsEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
     expect(readGeminiDirTokenIdentity(home)?.email).toBe("alice@gmail.com");
 
     const snap = await rt.getAccounts();

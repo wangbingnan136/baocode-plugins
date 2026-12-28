@@ -194,6 +194,7 @@ function createMockHost(opts: {
     reportActionProgress: (actionId, value) => {
       progress.push({ actionId, progress: value });
     },
+    reportAccountsUpdated() {},
     reportQuotaUpdated: (quota) => {
       quotas.push(quota);
     },
@@ -2214,6 +2215,19 @@ for await (const chunk of Bun.stdin.stream()) {
       runtime.dropSpare();
       expect(runtime.hasSpare).toBe(false);
 
+      // A tool may disappear without a settings change while the spare is idle.
+      const tools = path.join(dir, "tools");
+      mkdirSync(tools);
+      host.ctx.config.addons = { rtk: { path: tools, hooks: { PreToolUse: [] } } };
+      await runtime.warmAndWait();
+      expect(runtime.hasSpare).toBe(true);
+      const warmedPid = (runtime as unknown as { spare: { pid: number } }).spare.pid;
+      rmSync(tools, { recursive: true });
+      rmSync(path.join(runtime.root, "addons"), { recursive: true });
+      const remote = await runtime.start(workDir, { addons: false });
+      expect(remote.pid).not.toBe(warmedPid);
+      await remote.close();
+
       // Evict idle t1 when starting t2 under maxLiveProcesses = 1
       t1.idle = true;
       const t2 = await runtime.start(workDir);
@@ -3100,7 +3114,7 @@ describe("API Key / custom gateway mode", () => {
       adoptLegacy: false,
       runQuota: async () => {
         quotaCalled++;
-        return { groups: [], fetchedAt: new Date() };
+        return { groups: [], description: null, fetchedAt: new Date() };
       },
       fetchGatewayModels: async ({ apiBaseUrl, apiKey }) => {
         expect(apiBaseUrl).toBe("https://gateway.example.com");

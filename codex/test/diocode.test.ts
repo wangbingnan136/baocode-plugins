@@ -301,6 +301,24 @@ describe("a Codex the plugin does not fit", () => {
     expect(other.rpc().filter((m) => m.argv?.includes("generate-json-schema"))).toHaveLength(1);
   });
 
+  test("each /new conversation gets its own warning without probing again", async () => {
+    const chat = await open({ codex: { version: "9.9.4", gone: ["turn/interrupt"] } });
+    for (const text of ["before", "/new", "after"]) {
+      await chat.session.send({ id: text, text }, chat.emit);
+    }
+    expect(told(chat.events).filter((line) => line.includes("stopping a reply"))).toHaveLength(2);
+    expect(chat.rpc().filter((m) => m.argv?.includes("generate-json-schema"))).toHaveLength(1);
+  });
+
+  test("two binaries reporting the same version can support different requests", async () => {
+    const version = "9.9.5";
+    const first = await open({ codex: { version } });
+    await first.session.send({ id: "one", text: "hello" }, first.emit);
+    const other = await open({ codex: { version, gone: ["turn/interrupt"] } });
+    await other.session.send({ id: "two", text: "hello" }, other.emit);
+    expect(told(other.events)).toEqual([expect.stringContaining("stopping a reply")]);
+  });
+
   test("nothing is said of one that has it all, nor of one whose list cannot be read", async () => {
     for (const codex of [{ version: "9.9.2" }, { version: "9.9.3", gone: ["initialize", "turn/start"] }]) {
       const { session, emit, events, ended } = await open({ codex });
@@ -390,6 +408,13 @@ describe("what is switched on in the app for Codex too", () => {
     expect(resumed.thread.config).toEqual({ "hooks.state": trust(ours) });
   });
 
+  test("a disabled session hook cannot condense output", async () => {
+    const { thread } = await start({ hooks: [{ ...ours, enabled: false }] });
+    expect(thread.developerInstructions).not.toContain("condensed");
+    expect(thread.developerInstructions).toContain("Be lazy.");
+    expect(thread.config).toBeUndefined();
+  });
+
   test("what the user's own Codex has is left to it", async () => {
     const plugin = hook("p", { pluginId: "ponytail@market" });
     const same = hook("s", { command });
@@ -417,6 +442,23 @@ describe("what is switched on in the app for Codex too", () => {
     expect(far.path.split(delimiter)[0]).not.toBe(far.dir);
     expect(far.thread.developerInstructions).toMatch(/lazy/);
     expect(far.thread.developerInstructions).not.toMatch(/condensed/);
+  });
+
+  test("/new after enabling an add-on uses a client started with its hook", async () => {
+    const dir = tempDir();
+    const config: Record<string, unknown> = { binaryPath: join(dir, "fake-codex") };
+    const { session, emit, rpc } = await open({ dir, host: { config }, codex: { hooks: [ours] } });
+    await session.send({ id: "one", text: "first" }, emit);
+    config.addons = { rtk: { path: dir, hooks: { PreToolUse: [{ hooks: [{ command }] }] } } };
+    await session.send({ id: "new", text: "/new" }, emit);
+    await session.send({ id: "two", text: "next" }, emit);
+    const launches = rpc().filter((m) => m.argv);
+    expect(launches[0].argv.join(" ")).not.toContain(command);
+    expect(launches.at(-1)!.argv.join(" ")).toContain(command);
+    delete config.addons;
+    await session.send({ id: "again", text: "/new" }, emit);
+    await session.send({ id: "three", text: "without RTK" }, emit);
+    expect(rpc().findLast((m) => m.argv)!.argv.join(" ")).not.toContain(command);
   });
 
   test("nothing on: nothing is asked of Codex for it", async () => {
@@ -513,6 +555,14 @@ source = "/elsewhere/mine"
     // Kept in neither: a new one takes its place, where the switch says.
     expect((await start(true, "gone")).codexHome).toBe(own);
     expect((await start(false, "gone")).codexHome).toBeNull();
+  });
+
+  test("a partial id or a backup file does not redirect a conversation", async () => {
+    const { own, shared, keep, start } = setUp();
+    keep(own, "before-longer");
+    keep(shared, "before");
+    writeFileSync(join(own, "sessions", "rollout-before.jsonl.bak"), "");
+    expect((await start(true, "before")).codexHome).toBeNull();
   });
 
   test("the lists do not mix, and what is deleted here stays in the Codex app", async () => {

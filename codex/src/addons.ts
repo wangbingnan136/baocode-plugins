@@ -113,7 +113,7 @@ export async function addonsForThread(
       continue;
     }
     const its = hooks.filter(
-      (hook) => hook.source === "sessionFlags" && commands.includes(hook.command),
+      (hook) => hook.source === "sessionFlags" && hook.enabled && commands.includes(hook.command),
     );
     // Its words are about what its hooks do.
     if (addon.hooks && its.length === 0) continue;

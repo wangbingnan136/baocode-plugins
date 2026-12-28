@@ -7,8 +7,8 @@ import plugin from "../src/index.ts";
 // Opt in with BAOCODE_CODEX_TEST_BINARY=/absolute/path/to/codex. Real CLI,
 // real SQLite history and real stdio; the model endpoint alone is local.
 const binary = process.env.BAOCODE_CODEX_TEST_BINARY;
-test.skipIf(!binary)(
-  "native app-server round trip, resume, fork and rewind",
+for (const separateThreads of [false, true]) test.skipIf(!binary)(
+  "native app-server round trip, resume, fork and rewind" + (separateThreads ? " with isolated history" : ""),
   async () => {
     const { dir, create, emit, states, host, events } = fixture();
     const home = join(dir, "home");
@@ -88,7 +88,7 @@ test.skipIf(!binary)(
       },
     });
     try {
-      host.config = { binaryPath: binary };
+      host.config = { binaryPath: binary, separateThreads };
       host.env = {
         PATH: process.env.PATH,
         HOME: dir,
@@ -137,6 +137,7 @@ enabled = false
       const catalog = await plugin.catalog!.sessionsIn!(cwd, host);
       const resume = catalog.find((r) => r.id === thread);
       expect(resume?.title).toBe("Native test");
+      if (separateThreads) host.config.separateThreads = false;
       const reopened = await create({ cwd, resume });
       await reopened.prepare!(emit);
       expect(failures()).toEqual([]);

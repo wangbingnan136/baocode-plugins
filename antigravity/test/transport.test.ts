@@ -88,6 +88,31 @@ async function waitFor(
   }
 }
 
+const unexpectedAccountCall = async (): Promise<never> => {
+  throw new Error("Unexpected account operation");
+};
+
+const noAccounts = {
+  isApiKeyMode: false,
+  handleAuthConfigChanged() {},
+  getAccounts: unexpectedAccountCall,
+  addAccount: unexpectedAccountCall,
+  activateAccount: unexpectedAccountCall,
+  removeAccount: unexpectedAccountCall,
+  setAccountEnabled: unexpectedAccountCall,
+  renameAccount: unexpectedAccountCall,
+  reorderAccounts: unexpectedAccountCall,
+  setBalanceStrategy: unexpectedAccountCall,
+  refreshAccountQuota: unexpectedAccountCall,
+  selectAccount: unexpectedAccountCall,
+  prepareSessionAccount: unexpectedAccountCall,
+  ensureTurnAccount: async () => ({
+    switched: false, fromAccountId: null, fromAccount: null,
+    toAccountId: null, toAccount: null, toFingerprint: null,
+  }),
+  failoverAccount: unexpectedAccountCall,
+};
+
 type FakeAgentHandler = (
   agent: FakeAcpTransport,
   method: string,
@@ -280,6 +305,7 @@ function createHostAndSessionCtx(opts: {
   storeNotes: Array<{ op: string; entry: Record<string, unknown> }>;
   progress: Array<{ actionId: string; progress: number | null }>;
   onStream: (cb: (msg: Record<string, unknown>) => void) => () => void;
+  setAutoWarm: (enabled: boolean) => void;
 } {
   const sessionId = opts.sessionId ?? opts.resumeId ?? "12345678-1111-2222-3333-444444444444";
   const instanceId = opts.instanceId ?? `inst-${sessionId}`;
@@ -330,6 +356,7 @@ function createHostAndSessionCtx(opts: {
     reportActionProgress(actionId, value) {
       progress.push({ actionId, progress: value });
     },
+    reportAccountsUpdated() {},
     reportQuotaUpdated() {},
     reportStatusUpdated() {},
     reportModelsUpdated() {},
@@ -434,6 +461,10 @@ function createHostAndSessionCtx(opts: {
     stream,
     storeNotes,
     progress,
+    setAutoWarm(enabled) {
+      host.config.autoWarm = enabled;
+      for (const cb of configListeners) cb({ config: host.config, secrets: {}, proxyEnv: {} });
+    },
     onStream: (cb) => {
       streamListeners.add(cb);
       return () => streamListeners.delete(cb);
@@ -916,6 +947,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
             edit("batch", { cwd, edits }),
             // As agy sends it when it lists the tool lazily; without a folder of its own.
             edit("text", { edits: JSON.stringify([{ path: "sub/c.ts" }]) }),
+            edit("relative", { cwd: "nested", edits: [{ path: "d.ts" }] }),
             edit("trial", { cwd, edits, dryRun: true }),
             edit("broken", { edits: "[{" }),
           ]) {
@@ -961,18 +993,20 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       },
     });
     await kernel.send("rename it");
-    await waitFor(() => told.length >= 6);
+    await waitFor(() => told.length >= 8);
 
     const a = join(cwd, "a.ts");
     expect(told.filter((line) => line.startsWith("before"))).toEqual([
       `before ${a} 1`,
       "before /elsewhere/b.ts",
       `before ${join(cwd, "sub/c.ts")}`,
+      `before ${join(cwd, "nested/d.ts")}`,
     ]);
     expect(told.filter((line) => line.startsWith("after"))).toEqual([
       `after ${a} 2`,
       "after /elsewhere/b.ts",
       `after ${join(cwd, "sub/c.ts")}`,
+      `after ${join(cwd, "nested/d.ts")}`,
     ]);
     const shown = stream.flatMap((m) =>
       m.type === "assistant" ? (m.message as { content: { name?: string }[] }).content : [],
@@ -1174,7 +1208,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     });
 
     const init = (await kernel.control("initialize")).response as {
-      commands: Array<{ name: string; builtin: boolean; description: string }>;
+      commands: Array<{ name: string; builtin: boolean; description: string; argumentHint: string }>;
     };
     const deployCmd = init.commands.find((c) => c.name === "deploy");
     expect(deployCmd).toEqual({
@@ -1521,7 +1555,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       mcpServers: [{ name: "remote", type: "http", url: "http://127.0.0.1:1/mcp" }],
       brief: { files: [], skills: [], commands: [{ name: "review", path: reviewCmdFile, isSkill: false }] },
     });
-    r.ctx.workspace = { ...r.ctx.workspace, tools: [] };
+    r.ctx.workspace = { folders: [], ...r.ctx.workspace, tools: [] };
     const rTransport = new AgyTransport(r.ctx, { runtime: rRuntime, timings: FAST_TIMINGS });
     await new KernelHarness(rTransport, r.stream, r.onStream).send("/review main");
     const rPrompt = (rRuntime.started[0].requests.find((req) => req.method === "session/prompt")!.params.prompt as Array<{ text: string }>)[0]!.text;
@@ -2241,6 +2275,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const kernelDef = createAntigravityKernel({
       createRuntime: () =>
         ({
+          ...noAccounts,
           brainDir,
           home: join(root, "home"),
           root,
@@ -2253,7 +2288,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           models: async () => [],
           cachedModels: null,
           signedInAccount: null,
-          quota: async () => ({ groups: [], fetchedAt: new Date() }),
+          quota: async () => ({ groups: [], description: null, fetchedAt: new Date() }),
           cachedQuota: null,
           signIn: async () => {},
           signOut: async () => {},
@@ -2591,6 +2626,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const calls: string[] = [];
     const fakeAgent = new FakeAcpTransport(defaultAgent("hi", { sessionId: "agy-live" }));
     const mockRuntime: AntigravityRuntimeLike = {
+      ...noAccounts,
       brainDir,
       home: join(root, "home"),
       root,
@@ -2616,7 +2652,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       signedInAccount: "alice.smith@gmail.com",
       quota: async () => {
         calls.push("quota");
-        return { groups: [], fetchedAt: new Date(1_700_000_000_000) };
+        return { groups: [], description: null, fetchedAt: new Date(1_700_000_000_000) };
       },
       cachedQuota: null,
       signIn: async (signal) => {
@@ -2648,7 +2684,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       createRuntime: () => mockRuntime,
       timings: FAST_TIMINGS,
     });
-    const { host, ctx, stream, onStream } = createHostAndSessionCtx({
+    const { host, ctx, stream, onStream, setAutoWarm } = createHostAndSessionCtx({
       root,
       cwd,
       sessionId: "sess-forget",
@@ -2683,7 +2719,12 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(quota.account).toBe("al***th@gmail.com");
     expect(await kernelDef.exportLocalCredentials!(host)).toEqual({ token: "ok" });
     await kernelDef.warm!(host);
+    expect(calls).not.toContain("warm");
+    setAutoWarm(true);
+    await kernelDef.warm!(host);
     expect(calls).toContain("warm");
+    setAutoWarm(false);
+    expect(calls.at(-1)).toBe("dropSpare");
 
     // Start a live session then call forgetSession.
     const session = (await kernelDef.createSession(ctx)) as AgyTransport;
@@ -4011,11 +4052,12 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
     // 4. "Plugins → Antigravity" copy (zero "Settings → Models") and localized runAction error.
     const unavailRt: AntigravityRuntimeLike = {
+      ...noAccounts,
       brainDir,
       home: join(root, "home"),
       root,
       version: async () => null,
-      latestVersion: async () => null,
+      latestVersion: async () => "1.0.0",
       install: async () => ({ version: "1.0.0" }) as never,
       start: async () => {
         throw new AgyUnavailable("not signed in", { signIn: true });
@@ -4027,7 +4069,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       },
       cachedModels: null,
       signedInAccount: null,
-      quota: async () => ({ groups: [], fetchedAt: new Date(0) }),
+      quota: async () => ({ groups: [], description: null, fetchedAt: new Date(0) }),
       cachedQuota: null,
       signIn: async () => {},
       signOut: async () => {},
@@ -4052,7 +4094,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const actRes = await kernelDef.runAction!(
       cu.host,
       "refreshModels",
-      undefined,
+      {},
       new AbortController().signal,
     );
     expect(actRes.ok).toBe(false);
@@ -4201,7 +4243,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       sessionId: "sess-rem-mcp",
       permissionMode: "default",
       approvesAll: false,
-      brief: { directories: [] },
+      brief: { files: [], skills: [], directories: [] },
       mcpServers: [
         {
           name: "remote",
@@ -5334,7 +5376,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           toFingerprint: "fp-b",
         };
       }
-      return { switched: false };
+      return noAccounts.ensureTurnAccount();
     };
     const t3 = new AgyTransport(c3.ctx, { runtime: rt3, brainDir, timings: FAST_TIMINGS });
     const h3 = new KernelHarness(t3, c3.stream, c3.onStream);
@@ -5815,7 +5857,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   function forkingAgent(
     prompts: [string, string][],
     forks: Record<string, unknown>[],
-    { refuses = () => false, dies = () => false } = {},
+    { refuses = (): boolean => false, dies = (): boolean => false } = {},
   ) {
     let step = 0;
     return (): FakeAcpTransport =>
@@ -6090,7 +6132,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     writeFileSync(join(log, "acp-server-20261228_200702-4243.log"), line(8, "another agy's", "1s"));
     const { h, stream, transport } = harnessOf(
       new FakeRuntime(() => {
-        const agent = new FakeAcpTransport(async (_, method, params) => {
+        const agent = new FakeAcpTransport(async (self, method, params) => {
           if (method === "session/prompt") {
             const half = line(2, "Error 503, Message: Überlastet", "13.7s");
             appendFileSync(file, line(1, "transport error (ResourceExhausted, HTTP 429): Rate limit", "4s") + half.slice(0, 90));
@@ -6098,7 +6140,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
             appendFileSync(file, half.slice(90));
             await waitFor(() => stream.filter((m) => m.subtype === "api_retry").length === 2);
           }
-          return defaultAgent()(agent, method, params);
+          return defaultAgent()(self, method, params);
         });
         return Object.assign(agent, { pid: 4242 });
       }),

@@ -196,6 +196,7 @@ export function createAntigravityKernel(
     lastAddons = JSON.stringify(ctx.config.addons ?? {});
     if (typeof ctx.onConfigUpdated === "function") {
       unsubConfig = ctx.onConfigUpdated((update) => {
+        if (update.config.autoWarm === false) runtime?.dropSpare();
         const nextAddons = JSON.stringify(update.config.addons ?? {});
         if (nextAddons !== lastAddons) {
           lastAddons = nextAddons;
@@ -730,6 +731,7 @@ export function createAntigravityKernel(
     },
 
     warm(ctx: KernelHostContext): void {
+      if (ctx.config.autoWarm === false) return;
       const rt = ensureRuntime(ctx);
       rt.warm();
     },
