@@ -153,3 +153,33 @@ test("the swarm's part is one the app reads: else it silently keeps its own", ()
   for (const part of ["{name}", "{boss}", "{copy}"]) expect(worker).toContain(part);
   expect(worker.replaceAll(/\{(name|boss|copy)\}/g, "")).not.toMatch(/\{\w+\}/);
 });
+
+test("Ponytail ships the seven portable skills and keeps the rules for older apps", () => {
+  const { addon } = catalog.find((entry) => entry.id === "ponytail")!;
+  expect(addon.mode.default).toBe("full");
+  expect(addon.mode.projectMap).toBe(true);
+  expect(addon.mode.levels).toEqual(["lite", "full", "ultra", "off"]);
+  expect(addon.agents).toEqual(["claude-code", "codex", "antigravity"]);
+  expect(addon.instructions).toContain("smallest complete change");
+  expect(Object.keys(addon.commands).sort()).toEqual([
+    "ponytail", "ponytail-audit", "ponytail-debt", "ponytail-gain",
+    "ponytail-help", "ponytail-review", "ponytail-task-to-pr",
+  ]);
+  for (const [key, text] of Object.entries(addon.commands)) {
+    const command = text as { description: string; body: string; include?: string };
+    expect(command.description.length, key).toBeGreaterThan(0);
+    expect(command.body.length, key).toBeGreaterThan(800);
+    if (command.include) expect(addon.commands[command.include]).toBeDefined();
+  }
+  expect(addon.commands.ponytail.body).toContain("**ultra**");
+  expect(addon.commands["ponytail-task-to-pr"].body).toMatch(/Wait for the\s+user.s go/);
+  expect(addon.commands["ponytail-task-to-pr"].body).not.toContain("SKILL.md");
+  expect(existsSync(at("./ponytail/LICENSE"))).toBe(true);
+});
+
+test("only the opt-in command proxy uses the remote rewrite protocol", () => {
+  const tools = catalog.filter(({ tool }) => tool?.remote !== undefined);
+  expect(tools.map(({ id }) => id)).toEqual(["rtk"]);
+  expect(tools[0].tool.remote).toBe("rewrite");
+  expect(Object.keys(tools[0].tool.agents)).toEqual(["codex", "antigravity"]);
+});
