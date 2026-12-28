@@ -22,6 +22,7 @@ interface CodexHook {
   source: string;
   pluginId?: string | null;
   enabled: boolean;
+  /** Of what it runs; for a plugin's, a slash and that of its files after it. */
   currentHash: string;
   trustStatus: string;
 }
@@ -122,9 +123,16 @@ export async function addonsForThread(
   if (ours.length === 0) return { config: {}, instructions };
   // Given with the thread, this takes the place of what the command line said
   // of trust (separate.ts): so all that is trusted by now is said again.
-  const state = [...trusted, ...ours].map((hook) => [
-    hook.key,
-    { trusted_hash: hook.currentHash, ...(hook.enabled ? {} : { enabled: false }) },
-  ]);
+  const state = [...trusted, ...ours].map((hook) => {
+    const [trusted_hash, trusted_content_hash] = hook.currentHash.split("/");
+    return [
+      hook.key,
+      {
+        trusted_hash,
+        ...(trusted_content_hash ? { trusted_content_hash } : {}),
+        ...(hook.enabled ? {} : { enabled: false }),
+      },
+    ];
+  });
   return { config: { "hooks.state": Object.fromEntries(state) }, instructions };
 }

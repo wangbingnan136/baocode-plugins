@@ -336,7 +336,7 @@ describe("a Codex the plugin does not fit", () => {
 describe("what is switched on in the app for Codex too", () => {
   const command = "rtk hook codex";
   const hook = (key: string, more: object = {}) => ({
-    key, command: "/u/check.sh", source: "user", pluginId: null, enabled: true, currentHash: `sha256:${key}`, trustStatus: "trusted", ...more,
+    key, command: "/u/check.sh", source: "user", pluginId: null, enabled: true, currentHash: `sha256:${key.replaceAll("/", "")}`, trustStatus: "trusted", ...more,
   });
   const ours = hook("/<session-flags>/config.toml:pre_tool_use:0:0", { command, source: "sessionFlags", trustStatus: "untrusted" });
   const trust = (...hooks: ReturnType<typeof hook>[]) =>
@@ -375,6 +375,11 @@ describe("what is switched on in the app for Codex too", () => {
     // The one it has not looked at stays so; a policy's needs no word of ours.
     expect(thread.config).toEqual({ "hooks.state": trust(theirs[0]!, theirs[1]!, ours) });
     expect(thread.developerInstructions).toMatch(/The app's own\.[^]*\n\nOutput is condensed\.\n\nBe lazy\.$/);
+
+    // A plugin's has two: of what it runs, and of its files.
+    const plugin = hook("p", { pluginId: "other@market", source: "plugin", currentHash: "sha256:run/sha256:files" });
+    const beside = await start({ hooks: [plugin, ours] });
+    expect(beside.thread.config["hooks.state"].p).toEqual({ trusted_hash: "sha256:run", trusted_content_hash: "sha256:files" });
 
     // Ours, trusted by the user as well: still ours, words and all.
     const known = await start({ hooks: [{ ...ours, trustStatus: "trusted" }] });
