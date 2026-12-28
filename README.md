@@ -68,9 +68,10 @@ Antigravity's and Codex's plugins read it (each one's README, "In DioCode"); oth
 
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
-- `api`: the engine the rest is written for, `3`. The coordinator proposes an initial roster for user confirmation. An app with another one ignores the whole object and keeps its own.
-- `denyModels`: words in the names of models no worker may be on. A routing group is refused when a model it picks from is.
-- `workerTools`: the built-in tools a worker has.
+- `api`: the engine the rest is written for, `5`. The coordinator proposes an initial roster for user confirmation. An app with another one ignores the whole object and keeps its own.
+- Workers can use any model in the session’s model picker. Users can change their choices before launch and while workers run.
+- `workerTools` lists the built-in tools available to a worker. Workers inherit enabled user MCP servers with the host's approval and disable rules. They delegate via `swarm add` so helpers stay on the board.
+- When `swarm_monitor` or `swarm_narrator` is available, the host includes that role in the initial roster. Users can also enable the built-in roles on the confirmation card. These are extra model sessions.
 - `coordinator`, `worker`: the text of the `/swarm` command and of a worker's system prompt, one string a line. `{name}`, `{boss}` and `{copy}` are filled in by the app.
 
 What is missing or malformed stays as the app has it. A change here reaches conversations started afterwards; keep the app's own copy in step, as that is what an offline app uses.
