@@ -168,6 +168,8 @@ export class CodexClient {
   private readonly exited: Promise<void>;
   private closing: Promise<void> | null = null;
   private readonly onAbort = () => { void this.stop(abortError()); };
+  /** Codex's own, once it is initialized. */
+  version?: string;
 
   constructor(opts: CodexClientOptions) {
     if (opts.signal?.aborted) throw abortError();
