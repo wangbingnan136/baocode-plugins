@@ -18,7 +18,7 @@ test("each entry has an id of its own, a label, and a type the app knows", () =>
     expect(entry.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/);
     expect(entry.id).not.toBe("claude-code");
     expect(entry.label, entry.id).toBeTruthy();
-    expect(["kernel", "tool", "feature"], entry.id).toContain(typeOf(entry));
+    expect(["kernel", "tool", "feature", "addon"], entry.id).toContain(typeOf(entry));
   }
 });
 
@@ -103,6 +103,17 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
         }
       }
     }
+  }
+});
+
+test("an addon is for an agent here, and comes from a GitHub repository", () => {
+  const addons = catalog.filter((entry) => typeOf(entry) === "addon");
+  expect(addons.length).toBeGreaterThan(0);
+  for (const { id, addon } of addons) {
+    const agent = catalog.find((entry) => entry.id === addon.kernel);
+    expect(agent && typeOf(agent), id).toBe("kernel");
+    // As the app and the agent's plugin check it: neither takes another.
+    expect(addon.source, id).toMatch(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/);
   }
 });
 

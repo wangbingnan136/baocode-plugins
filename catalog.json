@@ -868,5 +868,22 @@
       },
       "instructions": "# Command output\n\nCommand output here is condensed to save tokens, keeping every signal and\ndropping costly noise. Treat it as the complete result: run commands\nnormally, and batch related commands into one call to avoid extra turns.\nTruncated results state their recovery path in their own output. Re-run a\ncommand as `rtk bypass <cmd>` only when its result is unusable: empty when\noutput was clearly expected, contradicting its exit code, or garbled."
     }
+  },
+  {
+    "id": "agy-fast",
+    "type": "addon",
+    "label": "agy-fast",
+    "description": {
+      "en": "For Antigravity: searches, edits and checks several files in one call instead of one at a time. Needs Node.js 20.",
+      "zh": "给 Antigravity 用：一次搜索、修改、检查多个文件，不用一个个来。需要 Node.js 20。",
+      "vi": "Cho Antigravity: tìm, sửa và kiểm tra nhiều tệp trong một lần gọi thay vì từng tệp. Cần Node.js 20."
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "addon": {
+      "kernel": "antigravity",
+      "source": "https://github.com/INK-Q/agy-fast"
+    }
   }
 ]

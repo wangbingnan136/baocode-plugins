@@ -17,6 +17,7 @@ An entry of `catalog.json` says what it is with `type`; one without is a `kernel
 | --- | --- | --- | --- |
 | `kernel` | An agent the app talks to | Its folder here, run by the app's Bun host | `source`, and what the list shows of it |
 | `tool` | A command line the app keeps and adds to its Claude Code sessions (RTK) | Its upstream's releases on GitHub | `tool`: all the app does with it |
+| `addon` | A plugin of another agent's own (agy's agy-fast), loaded by that agent while it is on | Its own repository on GitHub | `addon`: whose it is and where from |
 | `feature` | A part of the app turned on and off as a whole (the scheduled tasks, the swarm) | The app: a released app cannot load new screens | Its name and description, shown in place of the app's own; `feature`: what of it changes without a new app |
 
 A `tool` entry:
@@ -45,6 +46,13 @@ A `tool` entry:
 - `hooks` are Claude Code's, and each command runs `binary` itself (`rtk …`): the app refuses an entry whose hook runs anything else, so the catalog names no command of its own.
 - A tool is off until the user turns it on.
 
+An `addon` entry's `addon` object has two keys:
+
+- `kernel`: the `id` of the agent that loads it. The app gives that agent's plugin the add-ons that are on as its setting `addons` (`{ "<id>": "<source>" }`), and all else is the plugin's: only Antigravity's does it so far (`antigravity/README.md`, "In DioCode").
+- `source`: its repository, `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest.
+
+It is off until the user turns it on. A DioCode that does not know the type does not list it.
+
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
 - `api`: the engine the rest is written for, `3`. The coordinator proposes an initial roster for user confirmation. An app with another one ignores the whole object and keeps its own.
@@ -69,6 +77,8 @@ An agent kernel:
 2. Add an entry to `catalog.json` with `"source": "github:wangbingnan136/baocode-plugins/<id>"`.
 
 A tool: add its entry to `catalog.json` as above, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
+
+An add-on: add its entry, and a folder `<id>/` with its `icon.svg`. Nothing changes in the app.
 
 A feature: its code goes in the app and is released with it; add its entry here so that the catalog has its name and description.
 
