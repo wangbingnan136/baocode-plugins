@@ -216,7 +216,11 @@ class FakeRuntime implements AgyTransportRuntime {
     return this.installedVersion;
   }
 
-  async start(_cwd: string): Promise<AgyAcpTransport> {
+  readonly withAddons: (boolean | undefined)[] = [];
+  addonServers: string[] = [];
+
+  async start(_cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport> {
+    this.withAddons.push(opts?.addons);
     const agent = this.makeAgent();
     this.started.push(agent);
     return agent;
@@ -883,6 +887,102 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(AgyTransport.running.size).toBe(0);
     // Reference AgyRuntimeManager so test verifies class compatibility.
     expect(typeof AgyRuntimeManager).toBe("function");
+  });
+
+  test("DioCode: the app is told of each file agy-fast's batch edit changes, before and after", async () => {
+    writeFileSync(join(cwd, "a.ts"), "1");
+    // What each file held when the app was told: it keeps that, to undo to.
+    const told: string[] = [];
+    const edit = (id: string, input: Record<string, unknown>) => ({
+      toolCallId: id,
+      name: "mcp_agy-fast_fast_apply_edits",
+      kind: "other",
+      status: "pending",
+      rawInput: { toolSummary: "Edit", ...input },
+    });
+    const runtime = new FakeRuntime(
+      () =>
+        new FakeAcpTransport(async (agent, method, params) => {
+          if (method !== "session/prompt") return defaultAgent("")(agent, method, params);
+          const edits = [{ path: "a.ts" }, { path: "/elsewhere/b.ts" }, { path: "a.ts" }];
+          for (const call of [
+            edit("batch", { cwd, edits }),
+            // As agy sends it when it lists the tool lazily; without a folder of its own.
+            edit("text", { edits: JSON.stringify([{ path: "sub/c.ts" }]) }),
+            edit("trial", { cwd, edits, dryRun: true }),
+            edit("broken", { edits: "[{" }),
+          ]) {
+            agent.say("agy-1", { sessionUpdate: "tool_call", ...call });
+            const { outcome } = (await agent.ask("session/request_permission", {
+              sessionId: "agy-1",
+              toolCall: { toolCallId: call.toolCallId },
+              options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }],
+            })) as { outcome: { optionId?: string } };
+            expect(outcome.optionId).toBe("yes");
+            writeFileSync(join(cwd, "a.ts"), "2");
+            agent.say("agy-1", {
+              sessionUpdate: "tool_call_update",
+              toolCallId: call.toolCallId,
+              status: "completed",
+              content: [{ type: "content", content: { type: "text", text: "Applied" } }],
+            });
+          }
+          return { stopReason: "end_turn" };
+        }),
+    );
+    runtime.addonServers = ["agy-fast_fast"];
+    const { ctx, stream, onStream } = createHostAndSessionCtx({
+      root,
+      cwd,
+      permissionMode: "bypassPermissions",
+    });
+    const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream, {
+      onControlRequest: (req) => {
+        if (req.subtype !== "hook_callback") return undefined;
+        const input = req.input as { tool_input: { file_path: string } };
+        const path = input.tool_input.file_path;
+        told.push(`${req.callback_id} ${path}${path.endsWith("a.ts") ? ` ${readFileSync(join(cwd, "a.ts"), "utf8")}` : ""}`);
+        return {};
+      },
+    });
+    const matcher = "Edit|Write|MultiEdit|NotebookEdit";
+    await kernel.control("initialize", {
+      hooks: {
+        PreToolUse: [{ matcher, hookCallbackIds: ["before"] }],
+        PostToolUse: [{ matcher, hookCallbackIds: ["after"] }],
+      },
+    });
+    await kernel.send("rename it");
+    await waitFor(() => told.length >= 6);
+
+    const a = join(cwd, "a.ts");
+    expect(told.filter((line) => line.startsWith("before"))).toEqual([
+      `before ${a} 1`,
+      "before /elsewhere/b.ts",
+      `before ${join(cwd, "sub/c.ts")}`,
+    ]);
+    expect(told.filter((line) => line.startsWith("after"))).toEqual([
+      `after ${a} 2`,
+      "after /elsewhere/b.ts",
+      `after ${join(cwd, "sub/c.ts")}`,
+    ]);
+    const shown = stream.flatMap((m) =>
+      m.type === "assistant" ? (m.message as { content: { name?: string }[] }).content : [],
+    );
+    expect(shown.find(({ name }) => name)?.name).toBe("mcp__agy-fast_fast__apply_edits");
+    expect(runtime.withAddons).toEqual([true]);
+    await transport.end();
+  });
+
+  test("DioCode: a project of another machine has none of the add-ons, whose tools are for this one's files", async () => {
+    const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    ctx.workspace = { folders: [], tools: [] };
+    const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
+    await new KernelHarness(transport, stream, onStream).send("hello");
+    expect(runtime.withAddons).toEqual([false]);
+    await transport.end();
   });
 
   test("MCP server pass-through, local SDK loopback bridge, _noteMcpResult, and mcp_status", async () => {

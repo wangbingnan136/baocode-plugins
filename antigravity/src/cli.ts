@@ -375,6 +375,47 @@ async function execCli(opts: {
   }
 }
 
+/**
+ * Has agy install the plugin of the GitHub repository `source` into
+ * `<geminiDir>/config/plugins/`. The file token storage is what gives it a home
+ * of its own ([withAgyGeminiHome]): without it agy would install over the
+ * plugins the user keeps in `~/.gemini`.
+ */
+export async function installAgyPlugin(opts: {
+  executable: string;
+  source: string;
+  environment: Record<string, string | undefined>;
+  geminiDir: string;
+  timeoutMs?: number;
+  isWindows?: boolean;
+}): Promise<void> {
+  await withAgyGeminiHome({
+    environment: {
+      ...opts.environment,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    geminiDir: opts.geminiDir,
+    isWindows: opts.isWindows,
+    action: async (environment) => {
+      const { stdout, stderr, exitCode } = await execCli({
+        executable: opts.executable,
+        args: ["plugin", "install", opts.source],
+        environment,
+        timeoutMs: opts.timeoutMs ?? 120_000,
+        timeoutMessage: `${opts.source} did not download in time`,
+      });
+      if (exitCode !== 0) {
+        const said = `${stderr}\n${stdout}`.trim().split("\n");
+        throw new AgyUnavailable(
+          said.find((line) => line.startsWith("Error:"))?.slice(7) ??
+            `agy plugin install failed (${exitCode})`,
+        );
+      }
+    },
+  });
+}
+
 export interface RunAgyModelsResult {
   models: AgyModel[];
   account: string | null;

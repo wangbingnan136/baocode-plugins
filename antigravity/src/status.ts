@@ -66,6 +66,8 @@ export interface AgyStatusState {
   authMode?: "oauth" | "apiKey";
   apiKeyConfigured?: boolean;
   apiBaseUrl?: string | null;
+  /** The agy plugins the app has on: no version while one is being installed. */
+  addons?: readonly { name: string; version: string | null; error: string | null }[];
   now?: Date;
 }
 
@@ -372,6 +374,22 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
       label: t("System CLI", "系统 CLI", "CLI hệ thống"),
       value: state.resolvedExecutablePath.trim(),
       monospace: true,
+    });
+  }
+
+  for (const { name, version: has, error } of state.addons ?? []) {
+    cliRows.push({
+      label: name,
+      value:
+        has ??
+        (error === null
+          ? t("Installing…", "正在安装…", "Đang cài…")
+          : t(
+              `Not installed, tried again in the next conversation: ${error}`,
+              `没装上，下次对话会再试：${error}`,
+              `Chưa cài được, sẽ thử lại ở cuộc trò chuyện sau: ${error}`,
+            )),
+      monospace: has !== null,
     });
   }
 

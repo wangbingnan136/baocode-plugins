@@ -137,6 +137,7 @@ export type AntigravityRuntimeLike = Pick<
   | "failoverAccount"
 > & {
   handleCliConfigChanged?: () => void;
+  handleAddonsChanged?: () => Promise<void>;
 };
 
 export interface CreateAntigravityKernelOptions {
@@ -165,6 +166,7 @@ export function createAntigravityKernel(
   let lastPreferSystemCli = false;
   let lastProxyKey = "";
   let lastAuthKey = "";
+  let lastAddons = "";
 
   const authConfigKey = (
     config: Record<string, unknown>,
@@ -188,8 +190,14 @@ export function createAntigravityKernel(
     lastPreferSystemCli = Boolean(ctx.config.preferSystemCli);
     lastProxyKey = JSON.stringify(ctx.proxyEnv ?? {});
     lastAuthKey = authConfigKey(ctx.config ?? {}, ctx.secrets ?? {});
+    lastAddons = JSON.stringify(ctx.config.addons ?? {});
     if (typeof ctx.onConfigUpdated === "function") {
       unsubConfig = ctx.onConfigUpdated((update) => {
+        const nextAddons = JSON.stringify(update.config.addons ?? {});
+        if (nextAddons !== lastAddons) {
+          lastAddons = nextAddons;
+          void runtime?.handleAddonsChanged?.();
+        }
         const nextBinary =
           typeof update.config.binaryPath === "string"
             ? update.config.binaryPath

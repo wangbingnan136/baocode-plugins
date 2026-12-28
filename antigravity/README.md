@@ -32,6 +32,8 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **A worker or command the agent stopped is told as stopped**, once, and only when the stop went through.
 - **An older agy reads the terminal's login too.** Upstream brings it over under the file names of agy 1.6; one such as 1.5.18, kept from before, knows only the first name and said it was signed out.
 - **The terminal's agy runs when the copy kept here is missing or older**, unless `preferSystemCli` says otherwise (not on Windows). Google turns old ones away: 1.5.18 got a 403 for every message.
+- **Add-ons: agy plugins of the user's choice.** agy's home here is its own, so nothing of `~/.gemini` loads. Those the app has on (the setting `addons`, name to GitHub repository, from the catalog's `addon` entries) are put into a second folder, `addons/`, and agy is started with that as its `--gemini-dir` and `home/antigravity-cli` as its `--app-data-dir`: same login, same conversations. What the user's own agy has is linked, never written to; what it does not have, agy installs. `home/` is as it was, and is what agy is started with when none is on, or for a project of another machine, whose files the add-ons' tools do not see.
+- **Every file of agy-fast's `apply_edits` can be undone.** It is an MCP tool, so agy tells of no edit; the app is told of each file before the call is let through, and after.
 - **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout
@@ -43,6 +45,7 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 │   └── current
 ├── home/
 │   └── antigravity-cli/brain/
+├── addons/config/plugins/
 ├── account_cache.json
 └── quota_cache.json
 ```

@@ -1191,7 +1191,7 @@ export class AgyTransportConnection {
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
   version(): Promise<string | null>;
-  start(cwd: string): Promise<AgyAcpTransport>;
+  start(cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport>;
   warm(): void | Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
   syncCredentials?(): Promise<CredentialSyncResult>;
@@ -1211,6 +1211,7 @@ export interface AgyTransportRuntime {
   }): Promise<AgyAccountFailoverResult>;
   readonly isApiKeyMode?: boolean;
   readonly brainDir?: string | null;
+  readonly addonServers?: readonly string[];
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -1517,6 +1518,26 @@ class TrackedCall {
   get edits(): boolean {
     return this.acp.kind === "edit" || this.name === "Edit" || this.name === "Write";
   }
+}
+
+/**
+ * The files agy-fast's `apply_edits` changes. It is an MCP tool, so agy tells
+ * of no edit: the app could neither list nor undo what it did.
+ */
+function batchEditPaths(call: TrackedCall, cwd: string): string[] {
+  if (call.name !== "mcp__agy-fast_fast__apply_edits") return [];
+  let edits = call.input.edits;
+  if (typeof edits === "string") {
+    try {
+      edits = JSON.parse(edits);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(edits) || call.input.dryRun === true) return [];
+  const root = nonEmptyString(call.input.cwd) ?? cwd;
+  const files = edits.map((e) => (isRecord(e) ? nonEmptyString(e.path) : null));
+  return [...new Set(files.flatMap((f) => (f ? [resolve(root, f)] : [])))];
 }
 
 interface SyncMarker {
@@ -4472,7 +4493,10 @@ export class AgyTransport implements KernelSession {
     this.evictIfNeeded();
     this.processBornAt = new Date();
 
-    const transport = await this.runtime.start(this.cwd);
+    // On a project of another machine agy is to use the `remote` tools alone.
+    const transport = await this.runtime.start(this.cwd, {
+      addons: !this.disablesBuiltinTools,
+    });
     if (startAborted()) abortStart(transport);
     const connection = new AgyTransportConnection(transport, {
       onRequest: (method, params) => this.agentRequest(method, params),
@@ -5273,6 +5297,7 @@ export class AgyTransport implements KernelSession {
       call.preHooked = true;
       await this.runHook("PreToolUse", call);
     }
+    await this.runBatchHooks("PreToolUse", call);
     return selected(allow);
   }
 
@@ -5542,13 +5567,24 @@ export class AgyTransport implements KernelSession {
     return { action: "accept", content: form.content(answers) };
   }
 
-  private async runHook(event: string, call: TrackedCall): Promise<void> {
+  private async runBatchHooks(event: string, call: TrackedCall): Promise<void> {
+    for (const file_path of batchEditPaths(call, this.cwd)) {
+      await this.runHook(event, call, "MultiEdit", { file_path });
+    }
+  }
+
+  private async runHook(
+    event: string,
+    call: TrackedCall,
+    name = call.name,
+    input = call.input,
+  ): Promise<void> {
     const rawList = this.hooks[event];
     if (!Array.isArray(rawList)) return;
     for (const raw of rawList) {
       if (!isRecord(raw)) continue;
       const pattern = typeof raw.matcher === "string" ? raw.matcher : "";
-      if (pattern && !new RegExp(`^(?:${pattern})$`).test(call.name)) continue;
+      if (pattern && !new RegExp(`^(?:${pattern})$`).test(name)) continue;
       const callbacks = Array.isArray(raw.hookCallbackIds)
         ? raw.hookCallbackIds
         : [];
@@ -5560,8 +5596,8 @@ export class AgyTransport implements KernelSession {
               callback_id: callback,
               input: {
                 hook_event_name: event,
-                tool_name: call.name,
-                tool_input: call.input,
+                tool_name: name,
+                tool_input: input,
                 tool_use_id: call.claudeId,
               },
               tool_use_id: call.claudeId,
@@ -6168,6 +6204,7 @@ export class AgyTransport implements KernelSession {
   private get allMcpServerNames(): string[] {
     const set = new Set<string>(this.sdkServers);
     for (const s of this.hostMcpServers) set.add(s.name);
+    for (const name of this.runtime.addonServers ?? []) set.add(name);
     return [...set];
   }
 
@@ -6401,6 +6438,10 @@ export class AgyTransport implements KernelSession {
         call,
       );
     }
+    void this.runBatchHooks(
+      call.acp.failed ? "PostToolUseFailure" : "PostToolUse",
+      call,
+    );
     if (
       call.edits &&
       !call.acp.failed &&
