@@ -67,12 +67,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (text.includes("hang")) break;
       if (text.includes("two remotes")) {
         const call = (item) => send({ method: "item/completed", params: { threadId, turnId, item: { type: "mcpToolCall", status: "completed", arguments: {}, result: { content: [] }, ...item } } });
-        call({ id: "bridged", server: "remote_2", tool: "Read" });
+        call({ id: "bridged", server: "remote_baocode", tool: "Read" });
         call({ id: "native", server: "remote", tool: "Read" });
         const ask = { threadId, turnId, tool: "Bash", arguments: {} };
         send({ id: 7000, method: "item/mcpToolCall/requestApproval", params: { ...ask, server: "remote" } });
-        send({ id: 7001, method: "item/mcpToolCall/requestApproval", params: { ...ask, server: "remote_2" } });
-        send({ id: 7002, method: "mcpServer/elicitation/request", params: { threadId, turnId, serverName: "remote_2", mode: "form",
+        send({ id: 7001, method: "item/mcpToolCall/requestApproval", params: { ...ask, server: "remote_baocode" } });
+        send({ id: 7002, method: "mcpServer/elicitation/request", params: { threadId, turnId, serverName: "remote_baocode", mode: "form",
           message: "Allow?", requestedSchema: { type: "object", properties: {} }, _meta: { tool_name: "Edit" } } });
         break;
       }
@@ -147,7 +147,7 @@ describe("DioCode's Codex", () => {
     expect(existsSync(join(dir, "data", "accounts"))).toBe(false);
   });
 
-  test("a bridged MCP server never takes the name of one in the user's config.toml", async () => {
+  test("a server the user's Codex has too is not given it twice, nor in place of theirs", async () => {
     const home = tempDir();
     const codexHome = tempDir();
     mkdirSync(join(home, ".codex"));
@@ -168,7 +168,7 @@ command = "fake-stdio"
     });
     cleanup.push(() => config.close());
     expect(config.args.filter((arg) => arg !== "-c").map((arg) => arg.split("=")[0])).toEqual([
-      "mcp_servers.blender_4", "mcp_servers.blender_3", "mcp_servers.other",
+      "mcp_servers.blender_3", "mcp_servers.other",
     ]);
     expect(readFileSync(file, "utf8")).toBe(native);
   });
@@ -197,7 +197,7 @@ command = "fake-stdio"
       e.type === "interactionRequested" && e.request.type === "approval" ? [e.request.toolName] : []);
     expect(asked).toEqual(["mcp__codex:remote__Bash", "mcp__remote__Bash", "mcp__remote__Edit"]);
     expect(rpc().find((m) => m.method === "thread/start")!.params.developerInstructions)
-      .toContain("`remote_2` MCP server tools");
+      .toContain("`remote_baocode` MCP server tools");
   });
 
   test("finding the models does not replace the saved reasoning effort", async () => {

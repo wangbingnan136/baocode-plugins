@@ -195,6 +195,11 @@ export class CodexInteractions {
     private readonly serverName: (key: string) => string = (key) => key,
   ) {}
 
+  /** Whether any approval or question interaction is currently awaiting the user. */
+  get hasPending(): boolean {
+    return this.pending.size > 0;
+  }
+
   /** v2 approval requests refer to the proposed patch only by itemId. */
   trackChanges(itemId: string, changes: unknown): void {
     if (Array.isArray(changes)) this.patches.set(itemId, changes);
