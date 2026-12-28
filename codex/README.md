@@ -79,6 +79,7 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
   - A relative path in `config.toml` is not found from there: write it in full.
   - Uninstalling the plugin together with its data deletes these conversations.
   - Windows allows the links only in Developer Mode.
+- **A Codex the plugin does not fit is told of** (`src/compat.ts`). Codex comes with the ChatGPT app and is updated with it, and a request it has dropped fails without saying why. With the first message to each version, what the chat needs is compared with what `codex app-server generate-json-schema` lists (0.1 s), and a line in the chat names the features that are out. Only names are compared: a request that is still there but does something else goes unnoticed. `BAOCODE_CODEX_TEST_BINARY=/path/to/codex bun test codex/test/diocode.test.ts` compares a Codex before its users get it.
 
 ## Verification
 
