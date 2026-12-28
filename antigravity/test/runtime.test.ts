@@ -2723,6 +2723,42 @@ exit 0
     expect(sysCliCard.rows?.some((r) => r.value === sysBin)).toBe(true);
   });
 
+  test.skipIf(process.platform === "win32")("left alone, the terminal's agy runs when the copy here is missing or older", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const bin = path.join(dataDir, "antigravity", "bin");
+    const terminal = path.join(dir, "terminal", "agy");
+    writeExecutable(terminal, "#!/bin/sh\necho 1.6.4\n");
+    const runs = async (config: Record<string, unknown> = {}) => {
+      const rt = new AgyRuntimeManager(createMockHost({ dataDir, homeDir: dir, config }).ctx, {
+        adoptLegacy: false,
+        environment: () => ({ PATH: "/usr/bin:/bin", HOME: dir }),
+        systemCandidates: () => [terminal],
+      });
+      return [await rt.version(), rt.statusState.cliSource, await rt.resolveExecutable()];
+    };
+    const keep = (version: string) => {
+      const file = path.join(bin, version, "antigravity");
+      writeExecutable(file, `#!/bin/sh\necho ${version}\n`);
+      writeFileSync(path.join(bin, "current"), version);
+      return file;
+    };
+    const theirs = ["1.6.4", "system", terminal];
+
+    expect(await runs()).toEqual(theirs);
+    const old = keep("1.5.18");
+    expect(await runs()).toEqual(theirs);
+    expect(await runs({ preferSystemCli: false })).toEqual(["1.5.18", "managed", old]);
+    const newer = keep("1.10.0");
+    expect(await runs()).toEqual(["1.10.0", "managed", newer]);
+    expect(await runs({ preferSystemCli: true })).toEqual(theirs);
+
+    // The editor's launcher answers --version as well, with its commit.
+    keep("1.5.18");
+    writeExecutable(terminal, `#!/bin/sh\nprintf '1.107.0\\n${"a1".repeat(20)}\\narm64\\n'\n`);
+    expect(await runs()).toEqual(["1.5.18", "managed", old]);
+  });
+
   test("signIn triggers best-effort models({ refresh: true }) and tolerates transient refresh errors", async () => {
     const dir = makeTempDir();
     const dataDir = path.join(dir, "data");

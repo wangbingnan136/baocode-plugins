@@ -1053,6 +1053,26 @@ export class AgyRuntimeManager {
   }
 
   /**
+   * The terminal's agy, where the user set nothing and the copy kept here is
+   * missing or older. Google turns old ones away: 1.5.18 gets a 403 for every
+   * message, and the terminal's updates itself.
+   */
+  private async newerSystemCli(
+    env: Record<string, string>,
+  ): Promise<{ path: string; version: string } | null> {
+    const asked = this.options.preferSystemCli ?? this.ctx.config.preferSystemCli;
+    // On Windows an `antigravity.exe` may be the editor.
+    if (asked !== undefined || this.isRemote || this.isWindows) return null;
+    const system = this.managed.locateSystem(env);
+    const version = system && (await runVersionCommand(system, env));
+    if (!system || !version) return null;
+    const own = await this.managed.version();
+    return own === null || Bun.semver.order(version, own) > 0
+      ? { path: system, version }
+      : null;
+  }
+
+  /**
    * Called when `binaryPath` or `preferSystemCli` changes in plugin config.
    * Drops any pre-warmed process, clears CLI errors, and re-probes version/source.
    */
@@ -1359,6 +1379,8 @@ export class AgyRuntimeManager {
       }
       return hit;
     }
+    const newer = await this.newerSystemCli(resolvedEnv);
+    if (newer) return newer.path;
     return this.shouldUseSystemCli
       ? this.managed.resolveExecutable(resolvedEnv)
       : this.managed.executable();
@@ -1369,6 +1391,7 @@ export class AgyRuntimeManager {
     let result: string | null;
     let source: AgyCliSource = "none";
     let executablePath: string | null = null;
+    let newer: { path: string; version: string } | null;
 
     if (this.binaryPathOverride) {
       source = "custom";
@@ -1393,6 +1416,10 @@ export class AgyRuntimeManager {
         }
         result = managedVersion;
       }
+    } else if ((newer = await this.newerSystemCli(env))) {
+      source = "system";
+      executablePath = newer.path;
+      result = newer.version;
     } else {
       const managedVersion = await this.managed.version();
       if (managedVersion !== null) {

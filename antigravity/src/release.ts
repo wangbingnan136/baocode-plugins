@@ -1498,6 +1498,8 @@ async function runVersionCommand(
         proc.exited,
       ]);
       if (timedOut) return null;
+      // The editor's launcher tells its commit too, and is no CLI.
+      if (/^[0-9a-f]{40}$/m.test(stdout)) return null;
       const match = /\b(\d+\.\d+\.\d+)\b/.exec(`${stdout}\n${stderr}`);
       return match ? match[1] ?? null : null;
     } finally {

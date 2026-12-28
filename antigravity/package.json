@@ -191,9 +191,9 @@
           "vi": "Ưu tiên CLI hệ thống"
         },
         "description": {
-          "en": "Automatically detect and reuse an existing agy / antigravity CLI installed on this machine instead of downloading a separate managed copy.",
-          "zh": "自动探测并复用本机已安装的 agy / antigravity CLI，无需由 BaoCode 单独下载和更新副本。",
-          "vi": "Tự động phát hiện và dùng lại CLI agy / antigravity đã cài trên máy thay vì tải bản quản lý riêng."
+          "en": "Automatically detect and reuse an existing agy / antigravity CLI installed on this machine instead of downloading a separate managed copy. Left alone, it is used only when newer than that copy.",
+          "zh": "自动探测并复用本机已安装的 agy / antigravity CLI，无需由 BaoCode 单独下载和更新副本。没动过此开关时，只在它比副本新时使用。",
+          "vi": "Tự động phát hiện và dùng lại CLI agy / antigravity đã cài trên máy thay vì tải bản quản lý riêng. Nếu chưa đặt, chỉ dùng khi mới hơn bản đó."
         },
         "default": false
       },
