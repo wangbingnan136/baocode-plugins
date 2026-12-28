@@ -1948,6 +1948,69 @@ describe("ACP-to-Claude translator", () => {
     });
     expect("originalFile" in editRes.structured!).toBe(false);
 
+    // One call, several places: each is a change of its own.
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+    const places = makeCall({
+      kind: "edit",
+      status: "completed",
+      content: [
+        {
+          type: "diff",
+          path: "/p/a.txt",
+          oldText: lines.join("\n"),
+          newText: lines
+            .flatMap((l, i) => (i === 4 ? [l, "new"] : i === 6 ? [] : i === 30 ? ["LINE 31"] : [l]))
+            .join("\n"),
+        },
+      ],
+    });
+    const placesUse = claudeToolUse(places);
+    expect(placesUse).toEqual({
+      name: "MultiEdit",
+      input: {
+        file_path: "/p/a.txt",
+        edits: [
+          {
+            old_string: "line 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10",
+            new_string: "line 3\nline 4\nline 5\nnew\nline 6\nline 8\nline 9\nline 10",
+          },
+          {
+            old_string: "line 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34",
+            new_string: "line 28\nline 29\nline 30\nLINE 31\nline 32\nline 33\nline 34",
+          },
+        ],
+      },
+    });
+    const patch = claudeToolResult(places, placesUse.name).structured!.structuredPatch as {
+      oldStart: number;
+      newStart: number;
+      lines: string[];
+    }[];
+    expect(patch.map((h) => [h.oldStart, h.newStart])).toEqual([
+      [3, 3],
+      [28, 28],
+    ]);
+    expect(patch.map((h) => h.lines.filter((l) => l[0] !== " "))).toEqual([
+      ["+new", "-line 7"],
+      ["-line 31", "+LINE 31"],
+    ]);
+
+    // Asked leave for, agy tells the places alone, one diff each: all are shown.
+    const asked = makeCall({
+      kind: "edit",
+      status: "pending",
+      content: [3, 9].map((n) => ({
+        type: "diff",
+        path: "/p/a.txt",
+        oldText: `line ${n}`,
+        newText: `LINE ${n}`,
+      })),
+    });
+    expect(claudeToolUse(asked).input.edits).toEqual([
+      { old_string: "line 3", new_string: "LINE 3" },
+      { old_string: "line 9", new_string: "LINE 9" },
+    ]);
+
     const whole = makeCall({
       kind: "edit",
       status: "completed",
