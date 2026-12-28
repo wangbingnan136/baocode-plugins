@@ -15,7 +15,7 @@ const { values } = parseArgs({
   options: { codex: { type: "string" }, plugin: { type: "string" }, replay: { type: "boolean" } },
 });
 const pluginDir = resolve(values.plugin ?? join(import.meta.dir, ".."));
-const host = resolve(import.meta.dir, "../../../baocode/assets/kernel_host");
+const host = resolve(import.meta.dir, "../../../../assets/kernel_host");
 const manifest = JSON.parse(readFileSync(join(pluginDir, "package.json"), "utf8")).baocode;
 assert.equal(manifest.id, "codex");
 const binary = values.replay
@@ -151,7 +151,7 @@ request_max_retries = 0
       pluginDataDir: home,
       secrets: {},
       proxyEnv: {},
-      config: { binaryPath, sandboxMode: "read-only", approvalPolicy: "never" },
+      config: { binaryPath },
     });
     assert.equal(init.protocolVersion, 2);
     assert.equal(init.hasCatalog, true);

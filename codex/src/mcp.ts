@@ -1,12 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import {
   buildMcpEnvBindings,
   resolveSessionMcpServers,
   type KernelSessionContext,
 } from "@baocode/kernel-sdk";
+import { resolveEffectiveCodexHome } from "./connection.ts";
 
 const VALID_CODEX_MCP_NAME = /^[A-Za-z0-9_-]+$/;
 const FORWARDED_REQUEST_HEADERS = [
@@ -29,6 +29,36 @@ interface RelayRoute {
   targetUrl: string;
   headers: Record<string, string>;
   expectedAuth: string;
+  timeoutMs: number;
+}
+
+export interface CodexMcpRelayTimeouts {
+  /** Max time to read incoming loopback request body (ms). */
+  requestBodyTimeoutMs?: number;
+  /** Default upstream headers/response timeout for standard MCP servers (ms). */
+  headersTimeoutMs?: number;
+  /** Upstream headers/response timeout for the `remote` MCP server (ms). */
+  remoteHeadersTimeoutMs?: number;
+  /** Max silence between chunks while streaming an upstream response body (ms). */
+  streamIdleTimeoutMs?: number;
+}
+
+export const DEFAULT_CODEX_MCP_RELAY_TIMEOUTS: Required<CodexMcpRelayTimeouts> = Object.freeze({
+  requestBodyTimeoutMs: 30_000,
+  headersTimeoutMs: 5 * 60_000,
+  remoteHeadersTimeoutMs: 11 * 60_000,
+  streamIdleTimeoutMs: 120_000,
+});
+
+let activeRelayTimeouts: Required<CodexMcpRelayTimeouts> = {
+  ...DEFAULT_CODEX_MCP_RELAY_TIMEOUTS,
+};
+
+/** Test hook to override token-hiding MCP relay timeouts without sleeping. */
+export function setCodexMcpRelayTimeoutsForTest(overrides?: CodexMcpRelayTimeouts): void {
+  activeRelayTimeouts = overrides
+    ? { ...DEFAULT_CODEX_MCP_RELAY_TIMEOUTS, ...overrides }
+    : { ...DEFAULT_CODEX_MCP_RELAY_TIMEOUTS };
 }
 
 export interface CodexMcpConfig {
@@ -53,7 +83,6 @@ export function formatTomlKey(key: string): string {
 }
 
 function sanitizeCodexKeyBase(name: string): string {
-  if (VALID_CODEX_MCP_NAME.test(name)) return name;
   return (
     name
       .replace(/[^A-Za-z0-9_-]+/g, "_")
@@ -61,48 +90,17 @@ function sanitizeCodexKeyBase(name: string): string {
   );
 }
 
-function nativeCodexServerNames({ env, platform }: KernelSessionContext["host"], cwd = "."): string[] {
-  const home = platform === "windows" || platform === "win32"
-    ? env.USERPROFILE || env.HOME
-    : env.HOME || env.USERPROFILE;
-  const dir = env.CODEX_HOME?.trim() || join(home || homedir(), ".codex");
-  try {
-    const config = Bun.TOML.parse(readFileSync(resolve(cwd, dir, "config.toml"), "utf8"));
-    return "mcp_servers" in config ? Object.keys(config.mcp_servers ?? {}) : [];
-  } catch {
-    // Missing config is normal; leave configuration diagnostics to Codex.
-    return [];
-  }
-}
-
-/**
- * The name the app knows the server Codex calls `key` by: a bridged one's own,
- * not its alias. One of the user's with a bridged one's name is told apart, so
- * that it never passes for the app's (`remote` is approved as the host's).
- */
-export function codexServerName(
-  serverKeys: ReadonlyMap<string, string> | undefined,
-  key: string,
-): string {
-  if (!serverKeys) return key;
-  if (serverKeys.has(key)) return serverKeys.get(key) === key ? key : `codex:${key}`;
-  for (const [name, alias] of serverKeys) {
-    if (alias === key) return name;
-  }
-  return key;
-}
-
 /**
  * Assigns collision-free Codex MCP server keys matching Codex's strict
  * `^[A-Za-z0-9_-]+$` validation (also valid TOML bare keys). Exact valid names
  * are reserved first so sanitized names cannot steal them.
  */
-function assignCodexServerKeys(names: readonly string[], nativeNames: string[]): Map<string, string> {
+function assignCodexServerKeys(names: readonly string[]): Map<string, string> {
   const assigned = new Map<string, string>();
-  const used = new Set(nativeNames);
+  const used = new Set<string>();
 
   for (const name of names) {
-    if (!used.has(name) && VALID_CODEX_MCP_NAME.test(name)) {
+    if (!assigned.has(name) && VALID_CODEX_MCP_NAME.test(name)) {
       assigned.set(name, name);
       used.add(name);
     }
@@ -168,7 +166,126 @@ function urlEmbedsSecret(url: string, token: string): boolean {
   return encoded !== token && url.includes(encoded);
 }
 
-function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
+class RelayTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RelayTimeoutError";
+  }
+}
+
+async function readRequestBodyWithTimeout(
+  req: Request,
+  timeoutMs: number,
+): Promise<ArrayBuffer> {
+  if (timeoutMs <= 0) return req.arrayBuffer();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      req.arrayBuffer(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new RelayTimeoutError("MCP relay request body timed out"));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function watchRelayStream(
+  body: ReadableStream<Uint8Array>,
+  controller: AbortController,
+  idleTimeoutMs: number,
+  onDone: () => void,
+): ReadableStream<Uint8Array> {
+  if (idleTimeoutMs <= 0) {
+    // Wrap only to detach the client-abort listener when the body drains or cancels.
+    const reader = body.getReader();
+    return new ReadableStream<Uint8Array>({
+      async pull(streamController) {
+        try {
+          const result = await reader.read();
+          if (result.done) {
+            onDone();
+            streamController.close();
+          } else {
+            streamController.enqueue(result.value);
+          }
+        } catch (err) {
+          onDone();
+          streamController.error(err);
+        }
+      },
+      cancel(reason) {
+        onDone();
+        controller.abort();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+  }
+  const reader = body.getReader();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdle = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(streamController) {
+      let timedOut = false;
+      const readPromise = reader.read();
+      // Swallow late rejection if timeout wins the race.
+      readPromise.catch(() => {});
+      try {
+        const result = await Promise.race([
+          readPromise,
+          new Promise<never>((_, reject) => {
+            idleTimer = setTimeout(() => {
+              timedOut = true;
+              reject(new RelayTimeoutError("MCP relay upstream stream timed out"));
+              void reader.cancel().catch(() => {});
+              controller.abort();
+            }, idleTimeoutMs);
+            idleTimer.unref?.();
+          }),
+        ]);
+        clearIdle();
+        if (result.done) {
+          onDone();
+          streamController.close();
+        } else {
+          streamController.enqueue(result.value);
+        }
+      } catch (err) {
+        clearIdle();
+        onDone();
+        if (timedOut || controller.signal.aborted) {
+          try {
+            streamController.close();
+          } catch {
+            // Ignore already-closed stream.
+          }
+        } else {
+          streamController.error(err);
+        }
+      }
+    },
+    cancel(reason) {
+      clearIdle();
+      onDone();
+      controller.abort();
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+function startTokenHidingRelay(
+  routes: Map<string, RelayRoute>,
+  timeouts: Required<CodexMcpRelayTimeouts>,
+): {
   port: number;
   close(): Promise<void>;
 } {
@@ -195,33 +312,75 @@ function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
         headers.set(name, value);
       }
 
+      const controller = new AbortController();
+      const onClientAbort = (): void => controller.abort();
+      if (req.signal.aborted) {
+        controller.abort();
+      } else {
+        req.signal.addEventListener("abort", onClientAbort, { once: true });
+      }
+      let headersTimedOut = false;
+      let headersTimer: ReturnType<typeof setTimeout> | undefined;
+
       try {
         const hasBody = req.method !== "GET" && req.method !== "HEAD";
-        const bodyBytes = hasBody ? await req.arrayBuffer() : undefined;
+        const bodyBytes = hasBody
+          ? await readRequestBodyWithTimeout(req, timeouts.requestBodyTimeoutMs)
+          : undefined;
+        if (route.timeoutMs > 0) {
+          headersTimer = setTimeout(() => {
+            headersTimedOut = true;
+            controller.abort();
+          }, route.timeoutMs);
+          headersTimer.unref?.();
+        }
         const upstream = await fetch(route.targetUrl, {
           method: req.method,
           headers,
           body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : undefined,
-          signal: req.signal,
+          signal: controller.signal,
         });
+        if (headersTimer !== undefined) {
+          clearTimeout(headersTimer);
+          headersTimer = undefined;
+        }
         const responseHeaders = new Headers();
         for (const name of FORWARDED_RESPONSE_HEADERS) {
           const value = upstream.headers.get(name);
           if (value !== null) responseHeaders.set(name, value);
         }
-        return new Response(upstream.body, {
+        const detachAbort = (): void => {
+          req.signal.removeEventListener("abort", onClientAbort);
+        };
+        const wrappedBody = upstream.body
+          ? watchRelayStream(
+              upstream.body,
+              controller,
+              timeouts.streamIdleTimeoutMs,
+              detachAbort,
+            )
+          : (detachAbort(), null);
+        return new Response(wrappedBody, {
           status: upstream.status,
           headers: responseHeaders,
         });
-      } catch {
+      } catch (err) {
+        if (headersTimer !== undefined) clearTimeout(headersTimer);
+        req.signal.removeEventListener("abort", onClientAbort);
+        const timedOut = headersTimedOut || err instanceof RelayTimeoutError;
         // Omit raw fetch error / route.targetUrl so embedded path tokens never leak into logs.
         return Response.json(
           {
             jsonrpc: "2.0",
             id: null,
-            error: { code: -32603, message: "MCP relay error: upstream request failed" },
+            error: {
+              code: -32603,
+              message: timedOut
+                ? "MCP relay error: upstream request timed out"
+                : "MCP relay error: upstream request failed",
+            },
           },
-          { status: 502 },
+          { status: timedOut ? 504 : 502 },
         );
       }
     },
@@ -245,12 +404,46 @@ function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
   };
 }
 
+function readExistingCodexMcpServers(
+  codexHome: string | undefined,
+  log?: (level: "debug" | "info" | "warn" | "error", msg: string) => void,
+): { keys: Set<string>; configPath: string | null } {
+  const keys = new Set<string>();
+  if (!codexHome) return { keys, configPath: null };
+  const configPath = path.join(codexHome, "config.toml");
+  if (!existsSync(configPath)) return { keys, configPath };
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, "utf8");
+  } catch {
+    return { keys, configPath };
+  }
+  try {
+    const parsed = Bun.TOML.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const servers = (parsed as Record<string, unknown>).mcp_servers;
+      if (servers && typeof servers === "object" && !Array.isArray(servers)) {
+        for (const key of Object.keys(servers)) {
+          keys.add(key);
+        }
+      }
+    }
+  } catch (err) {
+    log?.(
+      "debug",
+      `Failed to parse ${configPath} for MCP collision check: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return { keys, configPath };
+}
+
 /**
  * Resolves `ctx.mcpServers` and `ctx.sdkServers` into Codex CLI `-c` inline
  * table overrides and companion environment variables.
  *
- * - Codex merges inline tables with config.toml. Reserve its keys so a bridge's
- *   `url` never combines with a native server's `command`.
+ * - Skips any server whose key already exists under `mcp_servers` in the
+ *   effective `CODEX_HOME/config.toml` so Codex CLI never merges a bridged
+ *   HTTP `url` onto a native stdio `command` entry and fails to load config.
  * - Keeps bearer tokens and other HTTP header values strictly in environment
  *   variables (`bearer_token_env_var` and `env_http_headers`), never in argv.
  * - When a loopback server URL embeds its bearer token in the path (such as
@@ -258,6 +451,8 @@ function startTokenHidingRelay(routes: Map<string, RelayRoute>): {
  *   relay path so the bearer token is also absent from CLI argv.
  */
 export interface PrepareCodexMcpOptions {
+  /** Effective `CODEX_HOME` directory used to detect existing `config.toml` MCP servers. */
+  codexHome?: string;
   /**
    * When true (remote workspaces with builtin tools disabled), injects
    * `default_tools_approval_mode = "approve"` on the host `remote` MCP server
@@ -265,10 +460,12 @@ export interface PrepareCodexMcpOptions {
    * rejecting tool calls under `never` / read-only approval policies.
    */
   approveRemoteTools?: boolean;
+  /** Optional timeout overrides for the loopback token-hiding MCP relay. */
+  relayTimeouts?: CodexMcpRelayTimeouts;
 }
 
 export function prepareCodexMcpConfig(
-  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host"> & { cwd?: string },
+  ctx: Pick<KernelSessionContext, "instanceId" | "mcpServers" | "sdkServers" | "host">,
   options?: PrepareCodexMcpOptions,
 ): CodexMcpConfig {
   const resolved = resolveSessionMcpServers(ctx);
@@ -283,13 +480,57 @@ export function prepareCodexMcpConfig(
 
   let relay: { port: number; close(): Promise<void> } | null = null;
   try {
-    const { bindings, env } = buildMcpEnvBindings(resolved.servers);
-    const usedEnvVars = new Set(Object.keys(env));
-    const serverKeys = assignCodexServerKeys(
-      resolved.servers.map((s) => s.name),
-      nativeCodexServerNames(ctx.host, ctx.cwd),
-    );
+    const serverKeys = assignCodexServerKeys(resolved.servers.map((s) => s.name));
+    const codexHome =
+      options?.codexHome ??
+      (ctx.host && (ctx.host.pluginDataDir || ctx.host.env)
+        ? resolveEffectiveCodexHome(ctx.host)
+        : undefined);
+    const existing = readExistingCodexMcpServers(codexHome, ctx.host?.log);
+    const sdkNames = new Set(ctx.sdkServers ?? []);
+    const usedKeys = new Set<string>([...existing.keys, ...serverKeys.values()]);
+    const servers = existing.keys.size
+      ? resolved.servers.filter((server) => {
+          const key = serverKeys.get(server.name) ?? sanitizeCodexKeyBase(server.name);
+          if (!existing.keys.has(key)) return true;
+          if (server.name === "remote" || sdkNames.has(server.name)) {
+            let fallback = `${key}_baocode`;
+            let suffix = 2;
+            while (usedKeys.has(fallback)) {
+              fallback = `${key}_baocode_${suffix++}`;
+            }
+            usedKeys.add(fallback);
+            serverKeys.set(server.name, fallback);
+            ctx.host?.log?.(
+              "warn",
+              `MCP server "${server.name}" collides with ${existing.configPath}; keeping BaoCode bridge under key "${fallback}"`,
+            );
+            return true;
+          }
+          serverKeys.delete(server.name);
+          ctx.host?.log?.(
+            "warn",
+            `Skipping MCP server "${server.name}" (key "${key}"): already configured in ${existing.configPath}`,
+          );
+          return false;
+        })
+      : resolved.servers;
 
+    if (servers.length === 0) {
+      return {
+        args: [],
+        env: {},
+        serverKeys,
+        close: resolved.close,
+      };
+    }
+
+    const { bindings, env } = buildMcpEnvBindings(servers);
+    const usedEnvVars = new Set(Object.keys(env));
+
+    const relayTimeouts: Required<CodexMcpRelayTimeouts> = options?.relayTimeouts
+      ? { ...activeRelayTimeouts, ...options.relayTimeouts }
+      : activeRelayTimeouts;
     const relayRoutes = new Map<string, RelayRoute>();
     const relayPathByIndex = new Map<number, string>();
     for (let i = 0; i < bindings.length; i++) {
@@ -304,12 +545,16 @@ export function prepareCodexMcpConfig(
         targetUrl: server.url,
         headers: { ...(server.headers ?? {}) },
         expectedAuth: `Bearer ${token}`,
+        timeoutMs:
+          server.name === "remote"
+            ? relayTimeouts.remoteHeadersTimeoutMs
+            : relayTimeouts.headersTimeoutMs,
       });
       relayPathByIndex.set(i, path);
     }
 
     if (relayRoutes.size > 0) {
-      relay = startTokenHidingRelay(relayRoutes);
+      relay = startTokenHidingRelay(relayRoutes, relayTimeouts);
     }
 
     const args: string[] = [];

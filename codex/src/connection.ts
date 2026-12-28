@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -39,14 +39,13 @@ function configuredString(config: Record<string, unknown>, key: string): string 
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-export function managedBinaryPath(host: KernelHostContext): string {
-  return join(
-    host.pluginDataDir,
-    "codex-cli",
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex.cmd" : BINARY,
-  );
+export function managedBinaryPath(
+  host: KernelHostContext,
+  root = join(host.pluginDataDir, "codex-cli"),
+): string {
+  const native = join(root, "bin", process.platform === "win32" ? "codex.exe" : BINARY);
+  if (existsSync(native)) return native;
+  return join(root, "node_modules", ".bin", process.platform === "win32" ? "codex.cmd" : BINARY);
 }
 
 export function resolveCodexBinary(host: KernelHostContext): string | null {
@@ -98,11 +97,11 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
     const spawnSpec = resolveCodexSpawnCommand(executable, ["--version"], { env: ctx.env });
     const mergedEnv = spawnSpec.env ? { ...ctx.env, ...spawnSpec.env } : ctx.env;
     proc = Bun.spawn([spawnSpec.command, ...spawnSpec.args], {
-      detached: process.platform !== "win32",
       env: cleanSpawnEnv(mergedEnv),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
   } catch (err) {
     return {
@@ -114,27 +113,23 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
     };
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // Ignore already-exited process.
+    }
+  }, VERSION_TIMEOUT_MS);
+
   try {
-    // The deadline covers both output pipes, even when the launcher exits first.
-    const timeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), VERSION_TIMEOUT_MS);
-    });
-    const result = await Promise.race([
-      Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]),
-      timeout,
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
     ]);
-    if (!result) {
-      try {
-        if (process.platform === "win32") proc.kill("SIGKILL");
-        else process.kill(-proc.pid, "SIGKILL");
-      } catch {
-        // The probe may already have exited.
-      }
+    if (timedOut) {
       return {
         status: "failed",
         message: `${BINARY} --version timed out`,
@@ -142,7 +137,6 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
         loginHint: LOGIN_HINT,
       };
     }
-    const [stdout, stderr, code] = result;
     const output = (stdout || stderr).trim();
     if (code !== 0) {
       return {
@@ -291,6 +285,20 @@ export function resolveEffectiveCodexHome(
   return userHome ? join(userHome, ".codex") : undefined;
 }
 
+export class CodexHomeError extends Error {
+  constructor() {
+    super("CODEX_HOME must point to an existing directory on this host.");
+  }
+}
+
+export function codexEnvironment(ctx: KernelHostContext, home?: string) {
+  const env = home ? { ...ctx.env, CODEX_HOME: home } : ctx.env;
+  if (env.CODEX_HOME && !statSync(env.CODEX_HOME, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new CodexHomeError();
+  }
+  return env;
+}
+
 /** Short-lived connections for host requests, never shared with a chat. */
 export async function openCodex(
   ctx: KernelHostContext,
@@ -303,7 +311,7 @@ export async function openCodex(
   if (!executable) throw new Error(`Codex not found. Install with: ${INSTALL_COMMAND}`);
   const { codexHome, ...clientHooks } = hooks;
   const effectiveHome = codexHome ?? readActiveCodexHomeSync(ctx.pluginDataDir);
-  const env = effectiveHome ? { ...ctx.env, CODEX_HOME: effectiveHome } : ctx.env;
+  const env = codexEnvironment(ctx, effectiveHome);
   const client = new CodexClient({
     executable,
     signal,
