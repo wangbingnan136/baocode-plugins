@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { KernelHostContext, PluginStatusPanel } from "@baocode/kernel-sdk";
+import { createAntigravityKernel } from "../src/index.ts";
 import { AgyRuntimeManager } from "../src/runtime.ts";
 
 const SOURCE = "https://github.com/INK-Q/agy-fast";
@@ -23,9 +24,10 @@ let dir: string, home: string, project: string, agy: string;
 let statuses: PluginStatusPanel[];
 let runtime: AgyRuntimeManager;
 let config: Record<string, unknown>;
+let ctx: KernelHostContext;
 
 /** The fake agy may still be appending its last line when we poll. */
-const runs = (): { args: string[]; home: string; path: string }[] =>
+const runs = (): { args: string[]; home: string; path: string; pid?: number }[] =>
   existsSync(`${agy}.log`)
     ? readFileSync(`${agy}.log`, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line))
     : [];
@@ -82,17 +84,20 @@ beforeEach(() => {
   writeFileSync(
     agy,
     `#!${process.execPath}
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME, path: process.env.PATH }) + "\\n");
+appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME, path: process.env.PATH, pid: process.pid }) + "\\n");
 if (args[0] === "plugin") {
   if (existsSync(${JSON.stringify(agy)} + ".offline")) {
     console.error("Error: failed to clone plugin: no network");
     process.exit(1);
   }
-  const at = process.env.HOME + "/.gemini/config/plugins/agy-fast";
-  mkdirSync(at, { recursive: true });
-  writeFileSync(at + "/plugin.json", '{"name":"agy-fast","version":"9.9.9"}');
+  // As agy 1.6.4 does: made in a folder beside the others, then renamed.
+  const plugins = process.env.HOME + "/.gemini/config/plugins";
+  mkdirSync(plugins + "/.install-1", { recursive: true });
+  while (existsSync(${JSON.stringify(agy)} + ".hold")) await Bun.sleep(10);
+  writeFileSync(plugins + "/.install-1/plugin.json", '{"name":"agy-fast","version":"9.9.9"}');
+  renameSync(plugins + "/.install-1", plugins + "/agy-fast");
 } else if (args[0] === "acp") {
   for await (const _ of Bun.stdin.stream());
 }
@@ -101,7 +106,7 @@ if (args[0] === "plugin") {
   chmodSync(agy, 0o755);
   statuses = [];
   config = { addons: { "agy-fast": SOURCE } };
-  const ctx = {
+  ctx = {
     appVersion: "1.0.0-test",
     platform: process.platform,
     arch: process.arch,
@@ -166,6 +171,40 @@ test("agy installs one of a repository beside its home, for this machine's proje
   // The user's own is as it was.
   expect(readdirSync(own()).sort()).toEqual(["mcp_config.json", "plugin.json"]);
   expect(readFileSync(path.join(own(), "plugin.json"), "utf8")).toContain("0.4.1");
+});
+
+test("one that was on before the plugin ran is installed as it starts, with no conversation", async () => {
+  const kernel = createAntigravityKernel({ createRuntime: () => runtime });
+  await kernel.initialize!(ctx);
+  await waitFor(() => row() === "9.9.9");
+  expect(acpRuns()).toEqual([]);
+
+  // The next start finds it there.
+  await kernel.initialize!(ctx);
+  await Bun.sleep(300);
+  expect(installs()).toHaveLength(1);
+});
+
+test("a conversation begun while one is being installed leaves that alone", async () => {
+  writeFileSync(`${agy}.hold`, "");
+  await open();
+  await waitFor(() => existsSync(path.join(path.dirname(installed()), ".install-1")));
+  await open();
+  rmSync(`${agy}.hold`);
+  await waitFor(() => row() !== "Installing…");
+  expect(row()).toBe("9.9.9");
+  expect(installs()).toHaveLength(1);
+});
+
+test("one still being installed when the app ends the plugin is stopped, and not shown as being installed", async () => {
+  writeFileSync(`${agy}.hold`, "");
+  const kernel = createAntigravityKernel({ createRuntime: () => runtime });
+  await kernel.initialize!(ctx);
+  await waitFor(() => installs().length === 1);
+  expect(row()).toBe("Installing…");
+  await kernel.shutdown!();
+  expect(row()).toContain("did not download in time");
+  expect(() => process.kill(installs()[0]!.pid!, 0)).toThrow();
 });
 
 test("one that cannot be installed says why, and is tried again by the next conversation", async () => {
