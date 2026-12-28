@@ -108,18 +108,25 @@ test("a tool names its releases on GitHub, and hooks that run the tool itself", 
 
 test("the swarm's part is one the app reads: else it silently keeps its own", () => {
   const { feature } = catalog.find((entry) => entry.id === "swarm")!;
-  expect(feature.api).toBe(3);
+  expect(feature.api).toBe(5);
+  expect(feature.workerTools).not.toContain("Agent");
+  expect(feature.workerTools).not.toContain("Task");
+  for (const skill of ["swarm_monitor", "swarm_narrator"]) {
+    expect(feature.coordinator.join("\n")).toContain(skill);
+  }
+  expect(feature.worker.join("\n")).toContain("enabled MCP servers");
+  expect(feature.worker.join("\n")).toContain('swarm{action:"add"}');
   expect(feature.workerTools).toContain("Skill");
   expect(feature.coordinator.join("\n")).toContain('action:"propose"');
   for (const role of ["coordinator", "worker"]) {
     expect(feature[role].join("\n")).toContain("@user");
   }
-  for (const key of ["denyModels", "workerTools", "worker", "coordinator"]) {
+  for (const key of ["workerTools", "worker", "coordinator"]) {
     expect(feature[key].length, key).toBeGreaterThan(0);
     for (const line of feature[key]) expect(line, key).toBeTypeOf("string");
   }
-  // DioCode's rule: no worker is on one of these.
-  expect(feature.denyModels).toEqual(expect.arrayContaining(["opus", "gpt", "neon", "carbon"]));
+  expect(feature).not.toHaveProperty("denyModels");
+  expect(feature.coordinator.join("\n")).toContain("any available model");
   const worker: string = feature.worker.join("\n");
   for (const part of ["{name}", "{boss}", "{copy}"]) expect(worker).toContain(part);
   expect(worker.replaceAll(/\{(name|boss|copy)\}/g, "")).not.toMatch(/\{\w+\}/);
