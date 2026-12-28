@@ -353,6 +353,11 @@ function createHostAndSessionCtx(opts: {
       storeNotes.push({ op, entry: note });
       if (op === "append") {
         store.chain.push(note);
+      } else if (note.op === "rewindTo") {
+        const at = store.chain.findIndex(
+          (e) => e.uuid === (note.entry as Record<string, unknown>).uuid,
+        );
+        if (at >= 0) store.chain.splice(at);
       } else {
         store.extras.push(note);
       }
@@ -368,6 +373,7 @@ function createHostAndSessionCtx(opts: {
           : null;
       return {
         chain: [...store.chain],
+        ...(store.file === null ? { extras: [...store.extras] } : {}),
         file: store.file,
         sessionId: store.sessionId,
         leaf,
@@ -5783,19 +5789,228 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     };
   }
 
-  function harnessOf(rt: AgyTransportRuntime) {
-    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd, model: "gemini-4-neon" });
+  function harnessOf(
+    rt: AgyTransportRuntime,
+    host: Partial<Parameters<typeof createHostAndSessionCtx>[0]> = {},
+  ) {
+    const { ctx, stream, onStream, storeNotes } = createHostAndSessionCtx({
+      root,
+      cwd,
+      model: "gemini-4-neon",
+      ...host,
+    });
     const transport = new AgyTransport(ctx, {
       runtime: rt,
       brainDir,
-      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10 },
+      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10, ownTurnPollMs: 10, ownTurnQuietMs: 1_500 },
     });
     const texts = () =>
       stream
         .filter((m) => m.type === "assistant")
         .flatMap((m) => (m.message as { content: { text?: string }[] }).content.map((b) => b.text));
-    return { h: new KernelHarness(transport, stream, onStream), stream, texts, transport };
+    return { h: new KernelHarness(transport, stream, onStream), stream, texts, transport, storeNotes };
   }
+
+  /** An agy that forks: each answer a step of its own, each prompt kept with the session it went to. */
+  function forkingAgent(
+    prompts: [string, string][],
+    forks: Record<string, unknown>[],
+    { refuses = () => false, dies = () => false } = {},
+  ) {
+    let step = 0;
+    return (): FakeAcpTransport =>
+      new FakeAcpTransport((agent, method, params) => {
+        if (method === "session/fork") {
+          forks.push(params);
+          if (refuses()) throw Object.assign(new Error("no step to fork at"), { code: -32602 });
+          return { sessionId: `fork-${forks.length}` };
+        }
+        if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+        const session = String(params.sessionId);
+        if (dies()) return agent.close(1);
+        prompts.push([session, (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n")]);
+        agent.say(session, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `Answer ${++step}.` },
+          messageId: `step-${step}`,
+        });
+        return { stopReason: "end_turn" };
+      });
+  }
+  const forkedAfter = (step: string) => ({ jetbrains: { air: { fork: { messageId: step } } } });
+
+  test("going back forks agy's own session after the turn left, else tells it as text", async () => {
+    const prompts: [string, string][] = [];
+    const forks: Record<string, unknown>[] = [];
+    let refuses = false;
+    let dies = false;
+    const rt = new FakeRuntime(
+      forkingAgent(prompts, forks, { refuses: () => refuses, dies: () => dies }),
+    );
+    const { h, transport, storeNotes } = harnessOf(rt);
+    const back = (uuid: string) => h.control("rewind_conversation", { target_message_uuid: uuid });
+    await h.send("one", { uuid: "u1" });
+    await h.send("two", { uuid: "u2" });
+    await h.send("three", { uuid: "u3" });
+
+    expect((await back("u2")).response).toEqual({ rewound: true });
+    // For the app, and for a next start before anything is said.
+    const marker = storeNotes.findLast((n) => n.entry.type === "antigravity-fork")!.entry;
+    expect(marker).toMatchObject({ agySessionId: "agy-1", step: "step-1" });
+    await h.send("two again", { uuid: "u4" });
+    expect(forks[0]).toMatchObject({ sessionId: "agy-1", cwd, _meta: forkedAfter("step-1") });
+    expect(prompts.at(-1)).toEqual(["fork-1", "two again"]);
+
+    // Of a fork as well, and what it was forked from is there still.
+    await h.send("three again", { uuid: "u5" });
+    await back("u5");
+    await h.send("three once more", { uuid: "u6" });
+    expect(forks[1]).toMatchObject({ sessionId: "fork-1", _meta: forkedAfter("step-4") });
+    await back("u4");
+    await h.send("two once more", { uuid: "u7" });
+    expect(forks[2]).toMatchObject({ sessionId: "agy-1", _meta: forkedAfter("step-1") });
+    expect(prompts.at(-1)).toEqual(["fork-3", "two once more"]);
+
+    // agy ended in the middle of one: its session may have some of that.
+    dies = true;
+    expect((await h.send("three, cut short", { uuid: "u8" })).is_error).toBe(true);
+    dies = false;
+    await back("u8");
+    await h.send("three, whole", { uuid: "u9" });
+    expect(forks[3]).toMatchObject({ sessionId: "fork-3", _meta: forkedAfter("step-7") });
+
+    refuses = true;
+    await back("u7");
+    await h.send("told as text", { uuid: "u10" });
+    expect(prompts.at(-1)![0]).toBe("agy-1");
+    expect(prompts.at(-1)![1]).toContain('{"role":"user","text":"one"}');
+
+    // Nothing is left of it: a new session, with nothing to tell.
+    await back("u1");
+    await h.send("from the start");
+    expect(forks).toHaveLength(5);
+    expect(prompts.at(-1)).toEqual(["agy-1", "from the start"]);
+    await transport.end();
+  });
+
+  test("a conversation forked in the app forks agy's session, and leaves the first one's alone", async () => {
+    const prompts: [string, string][] = [];
+    const forks: Record<string, unknown>[] = [];
+    const rt = new FakeRuntime(forkingAgent(prompts, forks));
+    const { h, transport } = harnessOf(rt, {
+      initialChain: [
+        { type: "user", uuid: "u1", message: { role: "user", content: "one" } },
+        { type: "assistant", uuid: "a1", message: { id: "msg_agy_1", role: "assistant", content: [{ type: "text", text: "Answer." }] } },
+      ],
+      initialExtras: [
+        { type: "antigravity-fork", agySessionId: "first", syncedUuid: "a1", step: "step-7", used: 1200 },
+        // Says not where to fork: gone on in, it would be the other one's.
+        { type: "antigravity-fork", agySessionId: "no-step", syncedUuid: "a1" },
+      ],
+    });
+    await transport.prepare();
+    // Deleted before anything is said in it, it does not take that along.
+    expect([...transport.knownAgySessionIds()]).toEqual([]);
+    await h.send("goes on");
+    expect(forks).toHaveLength(1);
+    expect(forks[0]).toMatchObject({ sessionId: "first", _meta: forkedAfter("step-7") });
+    expect(prompts).toEqual([["fork-1", "goes on"]]);
+    expect([...transport.knownAgySessionIds()]).toEqual(["fork-1"]);
+    await transport.end();
+  });
+
+  test("a turn stopped is not told again, but for the reply that was cut off", async () => {
+    const prompts: string[] = [];
+    let stopped = (): void => {};
+    const rt = new FakeRuntime(
+      () =>
+        new FakeAcpTransport(async (agent, method, params) => {
+          if (method === "session/cancel") return stopped();
+          if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+          prompts.push((params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n"));
+          agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Half an ans" } });
+          if (prompts.length > 1) return { stopReason: "end_turn" };
+          await new Promise<void>((resolve) => (stopped = resolve));
+          return { stopReason: "cancelled" };
+        }),
+    );
+    const { h, texts, transport } = harnessOf(rt);
+    const first = h.send("a long question");
+    await waitFor(() => prompts.length === 1 && h.stream.some((m) => m.type === "stream_event"));
+    await h.control("interrupt");
+    expect((await first).subtype).toBe("error_during_execution");
+    expect(texts()).toEqual(["Half an ans"]);
+
+    await h.send("go on");
+    expect(prompts[1]).toContain("The user stopped your last reply. This is what they had seen of it:\nHalf an ans");
+    expect(prompts[1]).toEndWith("go on");
+    expect(prompts[1]).not.toContain("a long question");
+    await h.send("and on");
+    expect(prompts[2]).toBe("and on");
+    expect(rt.started).toHaveLength(1);
+    await transport.end();
+  });
+
+  test("what agy does of its own accord after a turn is one too: asked for, shown and ended", async () => {
+    const prompts: string[] = [];
+    const agent = new FakeAcpTransport(agentSaying([["It runs."], ["You asked."]], prompts));
+    const { h, stream, texts, transport } = harnessOf(new FakeRuntime(() => agent));
+    const states = () =>
+      stream.filter((m) => m.subtype === "session_state_changed").map((m) => m.state);
+    const says = (text: string, messageId: string) =>
+      agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId });
+    await h.send("start the server");
+    expect(states()).toEqual(["running", "idle"]);
+
+    // The server ended: it looks why, which needs leave, and says so.
+    const log = join(brainDir, "agy-1", ".system_generated", "logs");
+    mkdirSync(log, { recursive: true });
+    const look = { toolCallId: "look", name: "run_command", kind: "execute", title: "tail server.log", rawInput: { CommandLine: "tail server.log" } };
+    agent.say("agy-1", { sessionUpdate: "tool_call", status: "pending", ...look });
+    const answer = await agent.ask("session/request_permission", {
+      sessionId: "agy-1",
+      toolCall: look,
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+    });
+    expect(answer).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(h.asked.at(-1)).toMatchObject({ tool_name: "Bash", input: { command: "tail server.log" } });
+    // It goes on for as long as the command does, however long that is quiet.
+    await Bun.sleep(1_700);
+    expect(states()).toEqual(["running", "idle", "running"]);
+    agent.say("agy-1", { sessionUpdate: "tool_call_update", status: "completed", ...look, rawOutput: { output: "out of memory" } });
+    says("It ran out of memory.", "step-6");
+    writeFileSync(
+      join(log, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", content: "It ran out of memory." })}\n`,
+    );
+    // Over as soon as the reply is on record, not once it was quiet for long.
+    await waitFor(() => h.results.length === 2, 1_000);
+    expect(h.results[1]).toMatchObject({ subtype: "success", is_error: false });
+    expect(texts().at(-1)).toBe("It ran out of memory.");
+    // The app shows a turn from the first "requesting" on.
+    const from = stream.findLastIndex((m) => m.subtype === "session_state_changed" && m.state === "running");
+    expect(stream[from + 1]).toMatchObject({ subtype: "status", status: "requesting" });
+
+    // No reply on record: over once nothing was heard of it for a while.
+    says("Still ", "step-8");
+    await waitFor(() => h.results.length === 3);
+    // A message has it taken up at once; stopped, it is.
+    says("Looking ", "step-9");
+    void h.send("what is it?");
+    await waitFor(() => prompts.length === 2, 1_000);
+    await waitFor(() => h.results.length === 5);
+    expect(h.results[4].subtype).toBe("success");
+    says("Looking again ", "step-11");
+    await h.control("interrupt");
+    await waitFor(() => h.results.length === 6, 1_000);
+    expect(h.results[5].subtype).toBe("error_during_execution");
+    expect(agent.requests.at(-1)!.method).toBe("session/cancel");
+    expect(states().at(-1)).toBe("idle");
+    // Not taken for one that does not stop, whose process is ended.
+    await Bun.sleep(80);
+    expect(agent.ended).toBe(false);
+    await transport.end();
+  });
 
   test("a failure agy tells as its last words is an error, not an answer", async () => {
     const prompts: string[] = [];

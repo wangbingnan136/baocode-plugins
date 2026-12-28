@@ -100,6 +100,8 @@ import {
 
 /** How the session is noted beside the conversation JSONL. */
 export const AGY_SYNC_TYPE = "antigravity-session";
+/** The marker of a conversation forked in the app: whose session it forks. */
+const AGY_FORK_TYPE = "antigravity-fork";
 const KERNEL_SYNC_TYPE = "kernel-session";
 const KERNEL_ID_LEGACY = "antigravity-acp";
 const KERNEL_ID = "antigravity";
@@ -257,6 +259,8 @@ export interface AgyTransportTimings {
   subagentIdlePollsToStop?: number;
   subagentMissingPollsToStop?: number;
   swarmPollIntervalMs?: number;
+  ownTurnPollMs?: number;
+  ownTurnQuietMs?: number;
 }
 
 export interface ResolvedAgyTransportTimings {
@@ -278,6 +282,8 @@ export interface ResolvedAgyTransportTimings {
   subagentIdlePollsToStop: number;
   subagentMissingPollsToStop: number;
   swarmPollIntervalMs: number;
+  ownTurnPollMs: number;
+  ownTurnQuietMs: number;
 }
 
 export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
@@ -299,6 +305,8 @@ export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
   subagentIdlePollsToStop: 4,
   subagentMissingPollsToStop: 25,
   swarmPollIntervalMs: 1200,
+  ownTurnPollMs: 400,
+  ownTurnQuietMs: 3 * 60 * 1000,
 };
 
 // --- Small helpers -----------------------------------------------------------
@@ -1252,6 +1260,11 @@ type ExtendedForeignBrief = ForeignBrief & {
 
 const BRIEF_DIR_BOUNDARY = /[\s`'",;:)\]}]/;
 
+/** agy keeps of a stopped reply that it was asked for, not what it came to. */
+function formatCutOff(text: string): string {
+  return `The user stopped your last reply. This is what they had seen of it:\n${cutChars(text.trim(), MAX_HANDOFF_TEXT)}`;
+}
+
 function mentionsDirectoryPath(text: string, dir: string): boolean {
   const trimmed = dir.replace(/[\\/]+$/, "") || dir;
   let idx = text.indexOf(trimmed);
@@ -1474,6 +1487,11 @@ interface ActiveTurn {
   prompt: Promise<Record<string, unknown>> | null;
   /** A text that is a failure if it is the last (see [FAILURE_PATTERN]). */
   held: string | null;
+  /** The last of agy's steps told in it (`step-<n>`): where to go back to. */
+  step: string | null;
+  /** Of agy's own: a timer rang, or a background program ended. */
+  own: boolean;
+  ending: boolean;
   readonly calls: Set<string>;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -1500,6 +1518,9 @@ function createTurn(uuid: string): ActiveTurn {
     planContent: null,
     prompt: null,
     held: null,
+    step: null,
+    own: false,
+    ending: false,
     calls: new Set(),
     inputTokens: null,
     outputTokens: null,
@@ -1575,6 +1596,8 @@ function batchEditPaths(call: TrackedCall, cwd: string): string[] {
 interface SyncMarker {
   readonly session: string;
   readonly synced: string | null;
+  /** The step `synced` was at, if agy told it. */
+  readonly step: string | null;
   readonly handedOff: number;
   readonly used: number | null;
   readonly size: number | null;
@@ -1678,6 +1701,13 @@ export class AgyTransport implements KernelSession {
   private starting: Promise<string> | null = null;
   private agySession: string | null = null;
   private synced: string | null = null;
+  /** agy's session goes on past `synced`: to be forked after this step. */
+  private forkAt: string | null = null;
+  /** agy's session has more than is on record: a turn began and was not. */
+  private ahead = false;
+  /** What the user had seen of a reply they stopped, which agy forgets. */
+  private cutOff: string | null = null;
+  private ownTurnTimer: ReturnType<typeof setTimeout> | null = null;
   private syncBootstrapped = false;
   private handedOff = 0;
   private used: number | null = null;
@@ -1868,7 +1898,8 @@ export class AgyTransport implements KernelSession {
 
   knownAgySessionIds(): Set<string> {
     const ids = new Set<string>();
-    if (this.agySession) ids.add(this.agySession);
+    // One to be forked still is another conversation's.
+    if (this.agySession && this.forkAt === null) ids.add(this.agySession);
     for (const entry of this.extras) {
       if (
         entry.type === AGY_SYNC_TYPE &&
@@ -1994,7 +2025,9 @@ export class AgyTransport implements KernelSession {
         }
         this.queue.push(message);
         this.drainSteerableQueued();
-        this.next();
+        // At work on its own, agy takes a message up as it comes.
+        if (this.turn?.own && this.asked.size === 0) void this.finish(this.turn, {});
+        else this.next();
         break;
     }
   }
@@ -2053,6 +2086,7 @@ export class AgyTransport implements KernelSession {
       if (!trimmed) continue;
       if (
         !trimmed.includes(`"${AGY_SYNC_TYPE}"`) &&
+        !trimmed.includes(`"${AGY_FORK_TYPE}"`) &&
         !trimmed.includes(`"${KERNEL_SYNC_TYPE}"`) &&
         !trimmed.includes('"custom-title"') &&
         !trimmed.includes('"ai-title"')
@@ -2071,45 +2105,52 @@ export class AgyTransport implements KernelSession {
     }
   }
 
-  private findSyncMarker(): SyncMarker | null {
-    for (let i = this.extras.length - 1; i >= 0; i--) {
-      const entry = this.extras[i];
-      if (
-        entry.type === AGY_SYNC_TYPE &&
-        typeof entry.agySessionId === "string" &&
-        entry.agySessionId.length > 0
-      ) {
-        return {
-          session: entry.agySessionId,
-          synced: nonEmptyString(entry.syncedUuid),
-          handedOff: toIntOrNull(entry.handedOff) ?? 0,
-          used: toIntOrNull(entry.used),
-          size: toIntOrNull(entry.size),
-        };
-      }
-      if (
-        entry.type === KERNEL_SYNC_TYPE &&
-        (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY) &&
-        typeof entry.remoteSessionId === "string" &&
-        entry.remoteSessionId.length > 0
-      ) {
-        return {
-          session: entry.remoteSessionId,
-          synced: nonEmptyString(entry.syncedUuid),
-          handedOff: toIntOrNull(entry.handedOff) ?? 0,
-          used: toIntOrNull(entry.used),
-          size: toIntOrNull(entry.size),
-        };
-      }
+  private static markerOf(entry: Record<string, unknown>): SyncMarker | null {
+    const step = nonEmptyString(entry.step);
+    const session =
+      entry.type === AGY_SYNC_TYPE || (entry.type === AGY_FORK_TYPE && step !== null)
+        ? entry.agySessionId
+        : entry.type === KERNEL_SYNC_TYPE &&
+            (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY)
+          ? entry.remoteSessionId
+          : null;
+    if (typeof session !== "string" || session.length === 0) return null;
+    return {
+      session,
+      synced: nonEmptyString(entry.syncedUuid),
+      step,
+      handedOff: toIntOrNull(entry.handedOff) ?? 0,
+      used: toIntOrNull(entry.used),
+      size: toIntOrNull(entry.size),
+    };
+  }
+
+  /**
+   * The last turn left of the conversation that agy has on record and told
+   * the step of: its session can be taken up from there.
+   */
+  private forkPoint(): SyncMarker | null {
+    const places = new Map(this.chain.map((entry, i) => [entry.uuid, i]));
+    let point: SyncMarker | null = null;
+    let at = 0;
+    for (const entry of this.extras) {
+      const marker = AgyTransport.markerOf(entry);
+      const place = marker?.step ? places.get(marker.synced) : undefined;
+      if (place === undefined || place < at) continue;
+      point = marker;
+      at = place;
     }
-    return null;
+    return point;
   }
 
   private applySyncMarkerFromExtras(): void {
-    const marker = this.findSyncMarker();
+    const entry = this.extras.findLast((e) => AgyTransport.markerOf(e) !== null);
+    const marker = entry && AgyTransport.markerOf(entry);
     if (!marker) return;
     this.agySession = marker.session;
     this.synced = marker.synced;
+    // The session is of the conversation this one was forked from.
+    this.forkAt = entry.type === AGY_FORK_TYPE ? marker.step : null;
     this.handedOff = marker.handedOff;
     this.used = marker.used;
     this.size = marker.size;
@@ -2640,11 +2681,10 @@ export class AgyTransport implements KernelSession {
       typeof message.uuid === "string" ? message.uuid : randomUUID();
     const turn = (this.turn = createTurn(uuid));
     const callerDone = this.queuedTurnDone.get(uuid);
-    if (callerDone) this.queuedTurnDone.delete(uuid);
-    const resolveTurn = () => {
-      turn.done.resolve();
-      callerDone?.resolve();
-    };
+    if (callerDone) {
+      this.queuedTurnDone.delete(uuid);
+      void turn.done.promise.then(() => callerDone.resolve());
+    }
 
     let touchedIdle = false;
     let modeChanged = false;
@@ -2666,7 +2706,7 @@ export class AgyTransport implements KernelSession {
         });
         this.emitStream({ type: "system", subtype: "session_state_changed", state: "idle" });
       }
-      resolveTurn();
+      turn.done.resolve();
       if (touchedIdle && !this.closed) this.idleSoon();
       this.next();
     };
@@ -2784,7 +2824,7 @@ export class AgyTransport implements KernelSession {
         subtype: "session_state_changed",
         state: "idle",
       });
-      resolveTurn();
+      turn.done.resolve();
       this.idleSoon();
       this.next();
       return;
@@ -2831,11 +2871,15 @@ export class AgyTransport implements KernelSession {
           }
 
           // Compute brief-change notes if rules/skills changed on a running session.
-          let briefNotes: string | null = null;
+          let briefNotes = this.cutOff && formatCutOff(this.cutOff);
+          this.cutOff = null;
           if (!this.ownPrompt) {
             const nextSig = briefSignature(this.currentBrief);
             if (this.toldBrief !== null && this.toldBriefSig !== nextSig) {
-              briefNotes = diffForeignBriefNotes(this.toldBrief, this.currentBrief);
+              briefNotes =
+                [briefNotes, diffForeignBriefNotes(this.toldBrief, this.currentBrief)]
+                  .filter(Boolean)
+                  .join("\n\n") || null;
               this.toldBrief = this.currentBrief ?? { files: [], skills: [] };
               this.toldBriefSig = nextSig;
             }
@@ -2913,6 +2957,7 @@ export class AgyTransport implements KernelSession {
           }
 
           stopWatching = this.watchRetries();
+          this.ahead = true;
           turn.prompt = this.connection.request(
             "session/prompt",
             {
@@ -3068,15 +3113,102 @@ export class AgyTransport implements KernelSession {
       }
     }
 
+    await this.finish(turn, {
+      error,
+      stopReason,
+      failedInSession,
+      isCompact,
+      preCheckpoints,
+      preCompactUsed,
+    });
+  }
+
+  /**
+   * agy is at work with nothing asked: a timer rang, or a program it left
+   * running ended. That is a turn as well, else the app shows it as going on
+   * for ever, and what it wants to do is turned down.
+   */
+  private beginOwnTurn(): void {
+    if (this.turn !== null || this.closed || !this.open) return;
+    const turn = (this.turn = createTurn(randomUUID()));
+    turn.own = true;
+    this.ahead = true;
+    this.lastUsed = new Date();
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.connection) this.connection.transport.idle = false;
+    this.emitStream({ type: "system", subtype: "session_state_changed", state: "running" });
+    this.emitStream({ type: "system", subtype: "status", status: "requesting" });
+  }
+
+  /**
+   * agy tells the end of what was asked for alone. Of its own work its record
+   * does: the reply last told is the last step in it. Without one, that nothing
+   * was heard of it for `ownTurnQuietMs`.
+   */
+  private watchOwnTurn(heard = Date.now()): void {
+    if (this.ownTurnTimer !== null) clearTimeout(this.ownTurnTimer);
+    this.ownTurnTimer = null;
+    const turn = this.turn;
+    if (!turn?.own || turn.ending || this.closed) return;
+    this.ownTurnTimer = setTimeout(async () => {
+      this.ownTurnTimer = null;
+      await this.drainNotifications();
+      await this.syncMainTranscriptAsync();
+      if (this.turn !== turn || turn.ending || this.ownTurnTimer !== null) return;
+      if (!this.hasActiveConnection) {
+        return this.finish(turn, { error: "Antigravity stopped" });
+      }
+      if (this.asked.size > 0 || this.hasRunningForegroundTool) return this.watchOwnTurn();
+      const failure = failureSaid(turn.held);
+      const { completedTextPlannerStep: reply, lastStepIndex } = this.mainTranscript;
+      const over =
+        failure !== null ||
+        (reply === lastStepIndex && turn.step === `step-${reply}`) ||
+        Date.now() - heard > this.timings.ownTurnQuietMs;
+      if (!over) return this.watchOwnTurn(heard);
+      await this.finish(turn, {
+        error: failure && saidError(failure.message, null),
+        failedInSession: failure !== null,
+      });
+    }, this.timings.ownTurnPollMs);
+  }
+
+  /** Ends `turn`: what it did is shown and on record, the next can begin. */
+  private async finish(
+    turn: ActiveTurn,
+    {
+      error = null,
+      stopReason = null,
+      failedInSession = false,
+      isCompact = false,
+      preCheckpoints = 0,
+      preCompactUsed = null,
+    }: {
+      error?: string | null;
+      stopReason?: string | null;
+      failedInSession?: boolean;
+      isCompact?: boolean;
+      preCheckpoints?: number;
+      preCompactUsed?: number | null;
+    },
+  ): Promise<void> {
+    if (turn.ending) return;
+    turn.ending = true;
     await this.drainNotifications();
     if (this.closed) {
       this.turn = null;
-      resolveTurn();
+      turn.done.resolve();
       return;
     }
 
-    this.closeOpen();
     const interrupted = turn.cancelled || stopReason === "cancelled";
+    // Stopped, agy has the turn all the same, but for the reply cut off.
+    const stoppedInSession = interrupted && stopReason === "cancelled";
+    if (stoppedInSession && this.block?.kind === "text") this.cutOff = this.block.text;
+    this.closeOpen();
     this.settleCalls(interrupted || error !== null);
     if (interrupted) {
       this.appendUser("[Request interrupted by user]");
@@ -3088,7 +3220,7 @@ export class AgyTransport implements KernelSession {
       const postCheckpoints = await this.readMainCheckpointsAsync();
       if (this.closed) {
         this.turn = null;
-        resolveTurn();
+        turn.done.resolve();
         return;
       }
       const newCheckpoint =
@@ -3108,19 +3240,21 @@ export class AgyTransport implements KernelSession {
       }
     }
 
-    // Record sync marker only on turns agy's session has whole, not interrupted, when agySession is known.
+    // Record sync marker only on turns agy's session has whole, when agySession is known.
     if (
       (error === null || failedInSession) &&
-      !interrupted &&
+      (!interrupted || stoppedInSession) &&
       this.agySession !== null
     ) {
       this.synced = this.leaf;
+      this.ahead = false;
       const syncNote: Record<string, unknown> = {
         type: AGY_SYNC_TYPE,
         agySessionId: this.agySession,
         syncedUuid: this.synced,
         handedOff: this.handedOff,
       };
+      if (turn.step !== null) syncNote.step = turn.step;
       if (this.used !== null) syncNote.used = this.used;
       if (this.size !== null) syncNote.size = this.size;
       this.storeNote(syncNote);
@@ -3166,7 +3300,7 @@ export class AgyTransport implements KernelSession {
       subtype: "session_state_changed",
       state: "idle",
     });
-    resolveTurn();
+    turn.done.resolve();
     this.idleSoon();
     this.next();
   }
@@ -3491,6 +3625,8 @@ export class AgyTransport implements KernelSession {
     } else if (this.agySession !== null) {
       this.connection?.notify("session/cancel", { sessionId: this.agySession });
     }
+    // Nothing answers for a turn of agy's own.
+    if (turn.own && !this.closed) void this.finish(turn, { stopReason: "cancelled" });
     setTimeout(() => {
       if (this.turn === turn) this.dropConnection();
     }, this.timings.cancelGraceMs);
@@ -4358,13 +4494,25 @@ export class AgyTransport implements KernelSession {
           return { rewound: false, error: `Message not found: ${target}` };
         }
       }
-      if (this.synced !== null && !this.onChain(this.synced)) {
-        this.synced = null;
-        this.agySession = null;
-        this.handedOff = 0;
-        this.used = null;
+      if (this.ahead || (this.synced !== null && !this.onChain(this.synced))) {
+        // agy's session has what is taken back: a fork of it that ends before
+        // that takes its place, or a new one told the rest as text.
+        const point = this.forkPoint();
+        this.dropConnection();
+        this.agySession = point?.session ?? null;
+        this.synced = point?.synced ?? null;
+        this.forkAt = point?.step ?? null;
+        this.handedOff = point?.handedOff ?? 0;
+        this.used = point?.used ?? null;
         this.syncBootstrapped = true;
+        this.ahead = false;
+        // For the app not to write the history out as text for the next message.
+        if (point) {
+          const { session, synced, ...rest } = point;
+          this.storeNote({ type: AGY_FORK_TYPE, agySessionId: session, syncedUuid: synced, ...rest });
+        }
       }
+      this.cutOff = null;
       return { rewound: true };
     } finally {
       this.rewinding--;
@@ -4386,6 +4534,7 @@ export class AgyTransport implements KernelSession {
     if (this.hasActiveConnection) this.dropConnection();
     this.agySession = null;
     this.synced = null;
+    this.forkAt = null;
     this.syncBootstrapped = true;
     this.handedOff = 0;
     this.used = null;
@@ -4574,11 +4723,26 @@ export class AgyTransport implements KernelSession {
     if (this.agySession && this.synced && this.onChain(this.synced)) {
       try {
         const resumedInfo = await connection.request(
-          "session/resume",
-          { ...base, sessionId: this.agySession },
+          this.forkAt === null ? "session/resume" : "session/fork",
+          {
+            ...base,
+            sessionId: this.agySession,
+            // As agy has it (1.5.28 on), after the turn that step is of.
+            ...(this.forkAt !== null
+              ? { _meta: { jetbrains: { air: { fork: { messageId: this.forkAt } } } } }
+              : {}),
+          },
           { timeoutMs: 60_000 },
         );
         if (startAborted() || this.connection !== connection) abortStart();
+        if (this.forkAt !== null) {
+          const forked = nonEmptyString(resumedInfo.sessionId);
+          if (forked === null) {
+            throw new AcpError(ACP_INTERNAL_ERROR, "Antigravity forked no session");
+          }
+          this.agySession = forked;
+          this.forkAt = null;
+        }
         sessionInfo = resumedInfo;
         this.updateCommands(resumedInfo);
         resumed = true;
@@ -4611,6 +4775,7 @@ export class AgyTransport implements KernelSession {
       sessionInfo = started;
       this.agySession = nonEmptyString(started.sessionId);
       this.synced = null;
+      this.forkAt = null;
       this.handedOff = 0;
       this.used = null;
       this.updateCommands(started);
@@ -5728,8 +5893,23 @@ export class AgyTransport implements KernelSession {
     }
     if (params.sessionId !== this.agySession) return null;
 
+    const newCall =
+      update.sessionUpdate === "tool_call" &&
+      typeof update.toolCallId === "string" &&
+      !this.isChildCallId(update.toolCallId) &&
+      !this.calls.has(update.toolCallId);
+    if (
+      newCall ||
+      update.sessionUpdate === "agent_message_chunk" ||
+      update.sessionUpdate === "agent_thought_chunk"
+    ) {
+      this.beginOwnTurn();
+    }
+    if (this.turn?.own) this.watchOwnTurn();
+
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
+        this.noteStep(update);
         const text = AgyTransport.textOf(update.content);
         this.tellHeld();
         if (this.turn && FAILURE_PATTERN.test(text)) this.turn.held = text;
@@ -5737,6 +5917,7 @@ export class AgyTransport implements KernelSession {
         break;
       }
       case "agent_thought_chunk":
+        this.noteStep(update);
         this.tellHeld();
         this.chunk("thinking", AgyTransport.textOf(update.content));
         break;
@@ -5798,6 +5979,11 @@ export class AgyTransport implements KernelSession {
       }
     }
     return null;
+  }
+
+  private noteStep(update: Record<string, unknown>): void {
+    const id = update.messageId;
+    if (this.turn && typeof id === "string" && /^step-\d+$/.test(id)) this.turn.step = id;
   }
 
   /** Something came after the text held back, so it was no failure. */
@@ -6755,6 +6941,10 @@ export class AgyTransport implements KernelSession {
     if (this.blockIdleTimer !== null) {
       clearTimeout(this.blockIdleTimer);
       this.blockIdleTimer = null;
+    }
+    if (this.ownTurnTimer !== null) {
+      clearTimeout(this.ownTurnTimer);
+      this.ownTurnTimer = null;
     }
     this.stopAllSubagentWatches();
     this.interrupt();
