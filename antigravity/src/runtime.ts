@@ -2,15 +2,12 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
-  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
-  readlink,
   rename,
   rm,
-  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -1282,13 +1279,13 @@ export class AgyRuntimeManager {
 
   /**
    * Puts the wanted add-ons into [addonsDir], and what is not wanted any more
-   * out of it. Of a repository's, a link to the copy the user's own agy keeps,
-   * so that one update serves both, else one agy installs there in the
-   * background; the app's own is written out as agy has them. Whether there is
-   * any to load.
+   * out of it. A repository's is installed there by agy, in the background;
+   * the app's own is written out as agy has them. The plugins in `~/.gemini`
+   * are those of the user's Antigravity, which is kept apart from this one:
+   * not looked at. Whether there is any to load.
    *
    * shortcut: a copy installed here stays at its version until switched off
-   * and on; install again once in a while if people without their own ask.
+   * and on; install again once in a while if people ask.
    */
   private syncAddons(): Promise<boolean> {
     // One after the other: a conversation and a warm-up begin at once.
@@ -1301,16 +1298,10 @@ export class AgyRuntimeManager {
     if (wanted.size === 0 && !existsSync(dir)) return false;
     try {
       await mkdir(dir, { recursive: true });
-      const remove = async (at: string) => {
-        const now = await lstat(at).catch(() => null);
-        // Never through a link: at its other end is the user's own copy.
-        if (now?.isSymbolicLink()) await unlink(at);
-        else if (now) await rm(at, { recursive: true, force: true });
-      };
+      const remove = (at: string) => rm(at, { recursive: true, force: true });
       for (const name of await readdir(dir)) {
         if (!wanted.has(name)) await remove(this.addonAt(name));
       }
-      const userHome = appHome(this.ctx.env, this.isWindows).trim();
       for (const [name, source] of wanted) {
         const at = this.addonAt(name);
         if (typeof source === "object") {
@@ -1329,12 +1320,7 @@ export class AgyRuntimeManager {
           for (const [file, text] of files) await writeFile(path.join(at, file), text, "utf8");
           continue;
         }
-        const own = path.join(userHome, ".gemini", "config", "plugins", name);
-        if (userHome && existsSync(path.join(own, "plugin.json"))) {
-          if ((await readlink(at).catch(() => null)) === own) continue;
-          await remove(at);
-          await symlink(own, at, "junction");
-        } else if (!existsSync(path.join(at, "plugin.json"))) {
+        if (!existsSync(path.join(at, "plugin.json"))) {
           await remove(at);
           void this.installAddon(name, source);
         }

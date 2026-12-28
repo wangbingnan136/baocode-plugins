@@ -1,16 +1,14 @@
 // The agy plugins the app switches on for this agent (its catalog's `addon`
-// entries), DioCode's own: which copy is taken, where it goes, and that the
-// user's own `~/.gemini` is only ever read.
+// entries), DioCode's own: where they go, and that the user's own Antigravity,
+// which keeps its plugins in `~/.gemini`, has no part in it.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
-  readlinkSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -33,7 +31,7 @@ const runs = (): { args: string[]; home: string; path: string }[] =>
     : [];
 const acpRuns = () => runs().filter(({ args }) => args[0] === "acp").map(({ args }) => args.slice(2));
 const installs = () => runs().filter(({ args }) => args[0] === "plugin");
-const linked = () => path.join(runtime.root, "addons", "config", "plugins", "agy-fast");
+const installed = () => path.join(runtime.root, "addons", "config", "plugins", "agy-fast");
 const own = () => path.join(home, ".gemini", "config", "plugins", "agy-fast");
 const plain = () => ["--gemini-dir", runtime.home];
 const withAddons = () => [
@@ -132,58 +130,31 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("the user's own copy is linked, for this machine's projects alone, and left as it was when switched off", async () => {
+test("agy installs one of a repository beside its home, for this machine's projects, whatever the user's own has", async () => {
   writePlugin(own(), "0.4.1");
 
+  // Not there yet: the conversation does not wait for it.
+  expect(await open()).toEqual(plain());
+  await waitFor(() => row() === "9.9.9");
+  expect(installs().map(({ args }) => args)).toEqual([["plugin", "install", SOURCE]]);
+  expect(installs()[0]!.home).not.toBe(home);
+
+  writePlugin(installed(), "9.9.9");
   expect(await open()).toEqual(withAddons());
-  expect(readlinkSync(linked())).toBe(own());
   expect(runtime.addonServers).toEqual(["agy-fast_fast"]);
   // A project of another machine: agy-fast would work on this one's files.
   expect(await open({ addons: false })).toEqual(plain());
-
-  await runtime.handleAddonsChanged();
-  expect(row()).toBe("0.4.1");
-  // Updated by the user's own agy: here too.
-  writePlugin(own(), "0.5.0");
-  await runtime.handleAddonsChanged();
-  expect(row()).toBe("0.5.0");
-
-  config = {};
-  await runtime.handleAddonsChanged();
-  expect(existsSync(linked())).toBe(false);
-  expect(readdirSync(own()).sort()).toEqual(["mcp_config.json", "plugin.json"]);
-  expect(await open()).toEqual(plain());
-  expect(row()).toBeUndefined();
-  expect(installs()).toEqual([]);
-});
-
-test("without a copy of the user's, agy installs one beside its home, and never in the user's", async () => {
-  // Not there yet: the conversation does not wait for it.
-  expect(await open()).toEqual(plain());
-  await waitFor(() => existsSync(path.join(linked(), "plugin.json")));
-  await waitFor(() => row() === "9.9.9");
-
-  expect(installs().map(({ args }) => args)).toEqual([["plugin", "install", SOURCE]]);
-  expect(installs()[0]!.home).not.toBe(home);
-  expect(existsSync(path.join(home, ".gemini"))).toBe(false);
-  expect(lstatSync(linked()).isSymbolicLink()).toBe(false);
-  expect(await open()).toEqual(withAddons());
   expect(installs()).toHaveLength(1);
 
-  // The user's own agy has it since: that one is taken instead.
-  writePlugin(own(), "10.0.0");
-  await open();
-  expect(readlinkSync(linked())).toBe(own());
-
-  // And has it no longer: installed again, nothing written through the link.
-  rmSync(own(), { recursive: true });
-  await open();
-  await waitFor(() => installs().length === 2 && existsSync(path.join(linked(), "plugin.json")));
-  expect(existsSync(own())).toBe(false);
-
   config = {};
   await runtime.handleAddonsChanged();
-  expect(existsSync(linked())).toBe(false);
+  expect(existsSync(installed())).toBe(false);
+  expect(await open()).toEqual(plain());
+  expect(row()).toBeUndefined();
+
+  // The user's own is as it was.
+  expect(readdirSync(own()).sort()).toEqual(["mcp_config.json", "plugin.json"]);
+  expect(readFileSync(path.join(own(), "plugin.json"), "utf8")).toContain("0.4.1");
 });
 
 test("one that cannot be installed says why, and is tried again by the next conversation", async () => {
@@ -203,7 +174,7 @@ test("a repository of another plugin is refused, not installed over and over", a
   await waitFor(() => installs().length === 1);
   await Bun.sleep(300);
   expect(installs()).toHaveLength(1);
-  expect(readdirSync(path.dirname(linked()))).toEqual([]);
+  expect(readdirSync(path.dirname(installed()))).toEqual([]);
   expect(await open()).toEqual(plain());
 });
 
