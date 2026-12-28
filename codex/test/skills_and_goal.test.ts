@@ -253,7 +253,7 @@ async function setupFixture(opts: {
   const requests = (method?: string) =>
     readFileSync(logFile, "utf8")
       .split("\n")
-      .filter(Boolean)
+      .slice(0, -1)
       .map((line) => JSON.parse(line))
       .filter((msg) => method === undefined || msg.method === method);
 
@@ -715,8 +715,12 @@ describe("Codex session /goal integration", () => {
 
     // Check-thread tool approval requests were declined automatically without leaking interactions.
     expect(env.events.some((e) => e.type === "interactionRequested")).toBe(false);
-    const checkDeclines = env.requests().filter((r) => r.result?.decision === "decline");
-    expect(checkDeclines.length).toBeGreaterThanOrEqual(2);
+    // The fixture logs approval replies asynchronously after sending turn/completed.
+    const approvals = () => env.requests().filter((r) => r.id === 901 || r.id === 902);
+    await waitUntil(() => approvals().length >= 2);
+    expect(approvals().map((r) => [r.id, r.result?.decision])).toEqual([
+      [901, "decline"], [902, "decline"],
+    ]);
 
     // Persisted goal_status sequence matches BaoCode's GoalPanel contract.
     const goalRecords = env.storedNotes
