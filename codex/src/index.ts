@@ -56,6 +56,7 @@ import {
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
+import { addonArgs, addonEnv, addonsForThread } from "./addons.ts";
 import { mismatch } from "./compat.ts";
 import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
@@ -2595,6 +2596,7 @@ class CodexSession implements KernelSession {
             // extraArgs) so Codex's clap parser never drops pre-subcommand `-c`.
             extraArgs: [
               ...separateArgs(this.ctx.host, ownHome),
+              ...addonArgs(this.ctx.host, !this.disablesBuiltinTools),
               ...attemptMcpConfig.args,
               ...resolveExtraArgs(this.ctx.host),
               ...[...this.mcpOverrides].flatMap(([name, enabled]) => [
@@ -2605,6 +2607,7 @@ class CodexSession implements KernelSession {
             cwd: this.ctx.cwd,
             env: {
               ...codexEnvironment(this.ctx.host, ownHome ?? accountCodexHome),
+              ...addonEnv(this.ctx.host, !this.disablesBuiltinTools, this.ctx.host.env),
               ...attemptMcpConfig.env,
             },
             onNotification: (method, params) => {
@@ -3016,6 +3019,13 @@ class CodexSession implements KernelSession {
     const { approvalPolicy, sandbox } = this.policy();
     const targetContextWindow = this.resolveContextWindow();
     const targetServiceTier = this.resolveServiceTierForRequest();
+    const addons = await addonsForThread(
+      this.ctx.host,
+      !this.disablesBuiltinTools,
+      client,
+      this.ctx.cwd,
+    );
+    if (client !== this.client) throw Error("Codex session released");
     const resumeId = this.resumeId;
     if (resumeId) {
       const params: Record<string, unknown> = {
@@ -3030,6 +3040,7 @@ class CodexSession implements KernelSession {
       if (targetContextWindow !== undefined) {
         params.config = { model_context_window: targetContextWindow };
       }
+      if (addons.config["hooks.state"]) params.config = { ...(params.config ?? {}), ...addons.config };
       if (targetServiceTier !== undefined) {
         params.serviceTier = targetServiceTier;
       }
@@ -3191,13 +3202,18 @@ class CodexSession implements KernelSession {
     if (targetContextWindow !== undefined) {
       params.config = { model_context_window: targetContextWindow };
     }
+    if (addons.config["hooks.state"]) params.config = { ...(params.config ?? {}), ...addons.config };
     if (targetServiceTier !== undefined) {
       params.serviceTier = targetServiceTier;
     }
 
     if (this.ctx.persist === false) params.ephemeral = true;
     const brief = this.resolveBrief();
-    const briefBody = brief ? formatForeignBriefBody(brief) : null;
+    const briefText = brief ? formatForeignBriefBody(brief) : null;
+    const briefBody =
+      brief?.ownPrompt === true
+        ? briefText
+        : [briefText, ...addons.instructions].filter(Boolean).join("\n\n") || null;
     let usedNativeBrief = false;
     let needsFallbackReminder = false;
     if (briefBody) {
