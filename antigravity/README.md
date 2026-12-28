@@ -19,7 +19,19 @@ BaoCode agent plugin for **Google Antigravity CLI** (`antigravity` / `agy`), com
 | `apiKey` | string (secret) | *(empty)* | Gemini API Key stored in the OS keychain and injected as `GEMINI_API_KEY` when `authMode` is `apiKey`. |
 | `apiBaseUrl` | string | *(empty)* | Optional custom Gemini-compatible gateway URL injected as `GOOGLE_GEMINI_BASE_URL` when `authMode` is `apiKey`. |
 | `binaryPath` | string | *(empty)* | Optional override path to a custom Antigravity CLI executable. |
+| `preferSystemCli` | boolean | `false` | Use the `agy` / `antigravity` already on this machine in place of a managed copy. |
 | `autoWarm` | boolean | `true` | Keep one idle pre-warmed process ready for faster conversation startup. |
+
+## In DioCode
+
+DioCode 0.8.0 or later. The files are upstream's, with these changes, held by the tests in `test/` and the repository's `health.test.ts`:
+
+- **agy goes with what it started.** Closing a session, a query that times out or a cancelled sign-in ends the whole process group.
+- **A newer sign-in on a remote host takes the older one's place**, also one that has not started its CLI yet.
+- **A session that fails to open leaves no CLI behind.**
+- **A worker or command the agent stopped is told as stopped**, once, and only when the stop went through.
+- **An older agy reads the terminal's login too.** Upstream brings it over under the file names of agy 1.6; one such as 1.5.18, kept from before, knows only the first name and said it was signed out.
+- **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout
 

@@ -355,11 +355,23 @@ function readDirTokenFile(
   return null;
 }
 
-/** The file-mode CLI uses the primary path even when OAuth wrote only the companion. */
+/**
+ * The file-mode CLI uses the primary path even when OAuth wrote only the
+ * companion. One from before the unified login (1.5.18) knows no other path,
+ * and took a login brought over from a newer terminal agy for none.
+ */
 export function ensurePrimaryFileToken(geminiDir: string, isWindows: boolean): void {
   const token = readDirTokenFile(geminiDir);
-  if (!token || path.basename(token.file) !== COMPANION_TOKEN_RELATIVE) return;
-  writePrivateFile(path.join(geminiDir, PRIMARY_TOKEN_RELATIVE), token.bytes, {
+  const primary = path.join(geminiDir, PRIMARY_TOKEN_RELATIVE);
+  if (!token || token.file === primary) return;
+  if (token.isUnified && existsSync(primary) && statSync(primary).size > 0) {
+    const same =
+      parseAgyCredentialJson(readFileSync(primary)).fingerprint ===
+      parseAgyCredentialJson(token.bytes).fingerprint;
+    // A newer one of another login is a sign-in by that older CLI.
+    if (same || statSync(primary).mtimeMs >= token.modifiedMs) return;
+  }
+  writePrivateFile(primary, token.bytes, {
     minModifiedMs: token.modifiedMs,
     isWindows,
   });

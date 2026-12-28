@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -262,7 +263,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.6");
+    expect(pkg.version).toBe("0.1.7");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -1582,6 +1583,98 @@ exit 1
     expect(linuxFile?.email).toBe("stale@example.com");
   });
 
+  test.skipIf(process.platform === "win32")("models timeout stops a CLI tree ignoring SIGTERM", async () => {
+    const dir = makeTempDir();
+    const bin = path.join(dir, "fake-stuck.mjs");
+    const startedFile = path.join(dir, "started");
+    const childPidFile = path.join(dir, "child-pid");
+    writeExecutable(bin, [
+      "#!/bin/sh",
+      "trap '' TERM",
+      "echo started > \"" + startedFile + "\"",
+      "/bin/sh -c 'trap \"\" TERM; echo $$ > \"" + childPidFile + "\"; exec sleep 5' &",
+      "wait",
+      "",
+    ].join("\n"));
+    const started = Date.now();
+    await expect(runAgyModels({
+      executable: bin, timeoutMs: 800, environment: { PATH: process.env.PATH, HOME: dir },
+    })).rejects.toThrow("did not list its models");
+    expect(existsSync(startedFile)).toBe(true);
+    expect(existsSync(childPidFile)).toBe(true);
+    const childPid = Number(readFileSync(childPidFile, "utf8"));
+    let childExited = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        childExited = true;
+        break;
+      }
+    }
+    expect(childExited).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+
+  test.skipIf(process.platform === "win32")("replacing a remote login and stopping the runtime cancel both process groups", async () => {
+    const dir = makeTempDir();
+    const bin = path.join(dir, "fake-login");
+    const pids = path.join(dir, "children");
+    writeExecutable(bin, [
+      "#!/bin/sh",
+      "/bin/sh -c 'trap \"\" TERM; echo $$ >> \"$1\"; exec sleep 10' child \"" + pids + "\" &",
+      "wait",
+    ].join("\n"));
+    const host = createMockHost({ dataDir: path.join(dir, "data"), homeDir: dir, isRemote: true });
+    const runtime = new AgyRuntimeManager(host.ctx, {
+      binaryPath: bin, autoWarm: false, adoptLegacy: false, signInTimeoutMs: 6000,
+    });
+    const children = () => existsSync(pids) ? readFileSync(pids, "utf8").trim().split("\n").map(Number) : [];
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
+    const signIn = () => runtime.signIn().catch((error: unknown) => error);
+    try {
+      const first = signIn();
+      for (let i = 0; i < 150 && children().length < 1; i++) await Bun.sleep(10);
+      expect(children()).toHaveLength(1);
+      const second = signIn();
+      for (let i = 0; i < 150 && children().length < 2; i++) await Bun.sleep(10);
+      expect(children()).toHaveLength(2);
+      expect(await first).toMatchObject({ cancelled: true });
+      expect(runtime.statusState.signingIn).toBe(true);
+      await runtime.stopAll();
+      expect(await second).toMatchObject({ cancelled: true });
+      for (let i = 0; i < 100 && children().some(alive); i++) await Bun.sleep(10);
+      expect(children().filter(alive)).toEqual([]);
+      expect(runtime.statusState.signingIn).toBe(false);
+    } finally {
+      await runtime.stopAll();
+      for (const pid of children()) {
+        if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      }
+    }
+  }, 9000);
+
+  test.skipIf(process.platform === "win32")("remote sign-in timeout stops an unresponsive login CLI", async () => {
+    const dir = makeTempDir();
+    const bin = path.join(dir, "fake-login.mjs");
+    writeExecutable(bin, `#!${process.execPath}
+process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 3500);
+`);
+    const started = Date.now();
+    await expect(runHeadlessRemoteSignIn({
+      executable: bin,
+      timeoutMs: 800,
+      geminiDir: path.join(dir, "gemini"),
+      environment: { PATH: process.env.PATH ?? "", HOME: dir },
+      openUrl: async () => {},
+    })).rejects.toThrow("timed out");
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+
   test("runAgyQuota and runAgyModels keep signIn=false on network token refresh errors", async () => {
     const dir = makeTempDir();
     const fakeHome = path.join(dir, "user-home");
@@ -1733,7 +1826,7 @@ exit 1
     await shim!.dispose();
     expect(existsSync(shim!.directory)).toBe(false);
 
-    // Log watcher + WebSocket missing probe
+    // Log watcher
     const seen: string[] = [];
     const watcher = await AgyOnboardingLogWatcher.start({
       onUrl: (u) => {
@@ -1754,22 +1847,37 @@ exit 1
       "http://127.0.0.1:7777/onboarding?acpOnboarding=1&useWebSocket=false",
     ]);
     await watcher!.dispose();
+  });
 
-    const wsServer = http.createServer((req, res) => {
-      if (req.url === "/connect-websocket") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end("<html>spa</html>");
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
+  test("onboarding detects only an HTML fallback to the WebSocket upgrade", async () => {
+    // Bun's HTTP server routes upgrades away from the normal request handler.
+    // Reply on the wire to exercise the actual headers sent by the probe.
+    const requests: string[] = [];
+    let response = "";
+    const wsServer = net.createServer((socket) => {
+      let headers = "";
+      socket.on("data", (part) => {
+        headers += part.toString();
+        if (!headers.includes("\r\n\r\n")) return;
+        requests.push(headers);
+        socket.end(response);
+      });
     });
     await new Promise<void>((r) => wsServer.listen(0, "127.0.0.1", r));
     const wsPort = (wsServer.address() as { port: number }).port;
     try {
-      expect(
-        await isAgyOnboardingWebSocketMissing(`http://127.0.0.1:${wsPort}/onboarding`),
-      ).toBe(true);
+      const url = `http://127.0.0.1:${wsPort}/onboarding`;
+      response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4\r\n\r\nhtml";
+      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(true);
+      response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(false);
+      response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+      expect(await isAgyOnboardingWebSocketMissing(url)).toBe(false);
+      expect(requests).toHaveLength(3);
+      for (const headers of requests) {
+        expect(headers).toMatch(/^GET \/connect-websocket HTTP\/1\.1\r\n/);
+        expect(headers).toMatch(/\r\nupgrade: websocket\r\n/i);
+      }
     } finally {
       wsServer.close();
     }

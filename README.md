@@ -84,19 +84,20 @@ bun test
 
 ## Taking upstream's plugin changes
 
-The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), and Codex's up to `6448d879`, after 2.0.18 (its 0.2.10); in 2.0.15 upstream dropped every plugin but Antigravity and Codex (`9bdd1e06`), so a `git subtree split` of its `main` would delete the others here. Take later changes commit by commit, leaving out any that deletes a plugin:
+The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), where it dropped every plugin but Antigravity and Codex (`9bdd1e06`): a merge or a `git subtree split` of its `main` would delete the others here. Those two are taken since, Codex up to `6448d879` (its 0.2.10) and Antigravity up to `6a56f03b` (its 0.1.6 and twelve fixes after it).
+
+Both are upstream's own files with a few changes on them. Take a new version whole, as a commit of its own:
 
 ```sh
 # in ../baocode
 git fetch upstream
-git format-patch --relative=kernels/plugins -o /tmp/upstream-plugins 845971ee..upstream/main -- kernels/plugins
+git log --oneline 6a56f03b..upstream/main -- kernels/plugins/antigravity
 # here
-git am /tmp/upstream-plugins/*.patch
+rm -r antigravity
+git -C ../baocode archive upstream/main kernels/plugins/antigravity | tar -x --strip-components=2
 ```
 
-Then raise the version of each plugin they change, and the commit above to the last one taken.
-
-Codex is upstream's own files with a few changes on them: take a new version whole, then `codex/test/diocode.test.ts` and `health.test.ts` say what is missing.
+Then put DioCode's changes back, listed in each readme under "In DioCode": `git merge-file` with the version taken before as the base does most of it, and the plugin's tests with `health.test.ts` say what is missing. Raise the plugin's version, and the commits above to the last one taken.
 
 Upstream's `kernels/catalog.json` is not part of that; copy new entries into `catalog.json` by hand, with the `source` above.
 

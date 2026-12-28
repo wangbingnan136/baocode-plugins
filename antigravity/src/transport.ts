@@ -2398,7 +2398,7 @@ export class AgyTransport implements KernelSession {
         return ok(this.computeContextUsage());
       }
       case "rewind_conversation": {
-        return ok(await this.rewind(request));
+        return ok(await this.rewindConversation(request));
       }
       case "rewind_files":
         return ok({ canRewind: false });
@@ -3728,7 +3728,10 @@ export class AgyTransport implements KernelSession {
   }
 
   private bindSubagentConv(call: TrackedCall, convId: string): void {
-    if (!convId) return;
+    // Progress and completion can carry the same binding. Re-polling it
+    // synchronously consumes the missing-transcript budget twice and can
+    // even re-open an already settled task on a late update.
+    if (!convId || this.subagentConvIds.get(call.claudeId) === convId) return;
     this.subagentConvIds.set(call.claudeId, convId);
     this.convToSubagentToolUseId.set(convId, call.claudeId);
     if (!call.acp.failed && !this.activeSubagentTasks.has(call.claudeId)) {
@@ -4223,7 +4226,9 @@ export class AgyTransport implements KernelSession {
 
   // --- Rewind ----------------------------------------------------------------
 
-  private rewind(
+  // Only the Claude stream protocol takes a target UUID and returns an object.
+  // The host treats a method named rewind as the boolean KernelSession RPC.
+  private rewindConversation(
     request: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const run =
@@ -4403,7 +4408,11 @@ export class AgyTransport implements KernelSession {
       return Promise.resolve(this.agySession);
     }
     if (this.starting) return this.starting;
-    this.starting = this.startSession().finally(() => {
+    this.starting = this.startSession().catch((error) => {
+      // An initialize/session-new error can leave a live but unusable CLI.
+      this.dropConnection();
+      throw error;
+    }).finally(() => {
       this.starting = null;
     });
     return this.starting;
@@ -6162,12 +6171,47 @@ export class AgyTransport implements KernelSession {
     return [...set];
   }
 
+  private applyCompletedStop(call: TrackedCall): void {
+    if (call.parentToolUseId !== null || call.acp.status !== "completed") return;
+    if (
+      call.acp.name === "manage_task" &&
+      call.acp.input.Action === "kill"
+    ) {
+      const killedId = String(call.acp.input.TaskId ?? "").trim();
+      const targetToolUseId = this.agyBgTaskIdToCall.get(killedId);
+      if (targetToolUseId) this.settleBgCommand(targetToolUseId, "stopped");
+    } else if (call.acp.name === "manage_subagents") {
+      const action = String(call.acp.input.Action ?? "");
+      if (action === "kill_all") {
+        for (const toolUseId of [...this.activeSubagentTasks.keys()]) {
+          this.subagentWatches.get(toolUseId)?.markStopped();
+          this.settleSubagentTask(toolUseId, "stopped");
+        }
+      } else if (
+        action === "kill" &&
+        Array.isArray(call.acp.input.ConversationIds)
+      ) {
+        for (const rawId of call.acp.input.ConversationIds) {
+          const convId = String(rawId).trim();
+          const toolUseId = this.convToSubagentToolUseId.get(convId);
+          if (toolUseId) {
+            this.subagentWatches.get(toolUseId)?.markStopped();
+            this.settleSubagentTask(toolUseId, "stopped");
+          }
+        }
+      }
+    }
+  }
+
   private finishCall(
     call: TrackedCall,
     connection: AgyTransportConnection,
   ): Promise<void> | null {
     call.done = true;
     this.claimPendingMcpResult(call);
+    // Process a confirmed stop before a transcript retry gives the watcher
+    // time to report a missing transcript as a normal completion.
+    this.applyCompletedStop(call);
     const targetPath = this.targetPathOf(call);
     const isBrainArtifact = this.isBrainArtifactPath(targetPath);
     const isPlanArtifact = this.isPlanArtifactPath(targetPath);
@@ -6344,36 +6388,6 @@ export class AgyTransport implements KernelSession {
           bgSummary,
         );
         this.ensureBgCommandPolling();
-      }
-    }
-
-    if (
-      isMain &&
-      call.acp.name === "manage_task" &&
-      call.acp.input.Action === "kill"
-    ) {
-      const killedId = String(call.acp.input.TaskId ?? "").trim();
-      const targetToolUseId = this.agyBgTaskIdToCall.get(killedId);
-      if (targetToolUseId) this.settleBgCommand(targetToolUseId, "stopped");
-    } else if (isMain && call.acp.name === "manage_subagents") {
-      const action = String(call.acp.input.Action ?? "");
-      if (action === "kill_all") {
-        for (const toolUseId of [...this.activeSubagentTasks.keys()]) {
-          this.subagentWatches.get(toolUseId)?.markStopped();
-          this.settleSubagentTask(toolUseId, "stopped");
-        }
-      } else if (
-        action === "kill" &&
-        Array.isArray(call.acp.input.ConversationIds)
-      ) {
-        for (const rawId of call.acp.input.ConversationIds) {
-          const convId = String(rawId).trim();
-          const toolUseId = this.convToSubagentToolUseId.get(convId);
-          if (toolUseId) {
-            this.subagentWatches.get(toolUseId)?.markStopped();
-            this.settleSubagentTask(toolUseId, "stopped");
-          }
-        }
       }
     }
 

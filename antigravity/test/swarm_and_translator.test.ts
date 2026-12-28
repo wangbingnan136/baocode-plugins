@@ -809,7 +809,7 @@ describe("SwarmModel & parsers", () => {
     const dartSource = readFileSync(
       join(
         import.meta.dir,
-        "../../../../packages/bao_remote/lib/src/acp/swarm_model.dart",
+        "../../../baocode/packages/bao_remote/lib/src/acp/swarm_model.dart",
       ),
       "utf8",
     );

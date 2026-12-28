@@ -334,6 +334,7 @@ async function execCli(opts: {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([opts.executable, ...opts.args], {
+      detached: !isWindowsPlatform(),
       env: {
         ...opts.environment,
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -355,7 +356,7 @@ async function execCli(opts: {
   if (opts.timeoutMs > 0) {
     timer = setTimeout(() => {
       timedOut = true;
-      killProcessBestEffort(proc);
+      stopCli(proc);
     }, opts.timeoutMs);
     timer.unref?.();
   }
@@ -1579,6 +1580,24 @@ export interface HeadlessRemoteSignInOptions {
   onProcess?: (proc: ReturnType<typeof Bun.spawn> | null) => void;
 }
 
+function stopCli(proc: ReturnType<typeof Bun.spawn>): void {
+  if (isWindowsPlatform()) {
+    killProcessBestEffort(proc);
+    return;
+  }
+  try {
+    process.kill(-proc.pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  // Keep the escalation timer after the leader exits. Descendants can still
+  // hold stdout or stderr open while ignoring SIGTERM.
+  const force = setTimeout(() => {
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Already stopped. */ }
+  }, 500);
+  force.unref?.();
+}
+
 export function killProcessBestEffort(
   proc: ReturnType<typeof Bun.spawn>,
 ): void {
@@ -1677,6 +1696,7 @@ export async function runHeadlessRemoteSignIn(
         opts.geminiDir,
       ],
       {
+        detached: !isWindowsPlatform(),
         env: {
           ...opts.environment,
           AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -1705,7 +1725,7 @@ export async function runHeadlessRemoteSignIn(
 
   const cancelProc = () => {
     cancelled = true;
-    killProcessBestEffort(proc);
+    stopCli(proc);
   };
   opts.signal?.addEventListener("abort", cancelProc, { once: true });
 
@@ -1714,7 +1734,7 @@ export async function runHeadlessRemoteSignIn(
   if (timeoutMs > 0) {
     timer = setTimeout(() => {
       timedOut = true;
-      killProcessBestEffort(proc);
+      stopCli(proc);
     }, timeoutMs);
     timer.unref?.();
   }
@@ -1749,7 +1769,7 @@ export async function runHeadlessRemoteSignIn(
           urlError = new AgyUnavailable(
             "Signing in to Antigravity requires entering an authorization code",
           );
-          killProcessBestEffort(proc);
+          stopCli(proc);
           return;
         }
         const host = opts.hostName?.trim();
@@ -1786,7 +1806,7 @@ export async function runHeadlessRemoteSignIn(
         const trimmed = code?.trim() ?? "";
         if (!trimmed) {
           cancelled = true;
-          killProcessBestEffort(proc);
+          stopCli(proc);
           return;
         }
         if (proc.stdin && typeof proc.stdin !== "number") {
@@ -1803,7 +1823,7 @@ export async function runHeadlessRemoteSignIn(
                 detail: error instanceof Error ? error.message : String(error),
                 cause: error,
               });
-        killProcessBestEffort(proc);
+        stopCli(proc);
       }
     }
   };

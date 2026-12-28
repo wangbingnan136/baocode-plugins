@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -202,11 +203,27 @@ describe("Antigravity multi-account vault & cross-platform file storage", () => 
 
     rmSync(primary);
     writeToken(geminiDir, "team@company.com", "r-unified", { unified: true });
-    expect(await run(isolated)).toBeNull();
+    expect(await run({})).toBeNull();
+    // An agy from before the unified login reads the primary path alone.
+    expect(await run(isolated)).toContain("r-unified");
     expect(readGeminiDirTokenIdentity(geminiDir)).toMatchObject({
       email: "team@company.com",
       isUnified: true,
     });
+
+    // What that agy refreshed itself stays; another login brought over does not.
+    const refreshed = readFileSync(primary, "utf8").replace('"at"', '"at-2"');
+    writeFileSync(primary, refreshed);
+    expect(await run(isolated)).toBe(refreshed);
+    writeToken(geminiDir, "other@gmail.com", "r-other", { unified: true });
+    const older = new Date(Date.now() - 60_000);
+    utimesSync(primary, older, older);
+    expect(await run(isolated)).toContain("r-other");
+
+    // A later sign-in by that agy is not undone by the unified login beside it.
+    writeToken(geminiDir, "signed-in@gmail.com", "r-new");
+    utimesSync(path.join(geminiDir, UNIFIED_TOKEN_RELATIVE), older, older);
+    expect(await run(isolated)).toContain("r-new");
   });
 
   test("copyTokensBetweenDirs swaps legacy and unified token formats cleanly without stale markers", () => {

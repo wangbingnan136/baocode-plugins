@@ -178,11 +178,7 @@ export interface AgyAcpConnectionHandlers {
  */
 export class AgyProcessTransport {
   private readonly proc: ReturnType<typeof Bun.spawn>;
-  private readonly stdin: {
-    write(data: string | Uint8Array): number | Promise<number>;
-    flush?(): void | Promise<void>;
-    end?(): void | Promise<void>;
-  };
+  private readonly stdin: Bun.FileSink;
   private readonly messageListeners = new Set<
     (message: Record<string, unknown>) => void
   >();
@@ -302,25 +298,30 @@ export class AgyProcessTransport {
       } catch {
         // Ignore already closed stdin.
       }
-      if (this.exitCode !== null) return;
-      killProcessBestEffort(this.proc);
+      if (this.finished) return;
+      const signal = (sig: "SIGTERM" | "SIGKILL") => {
+        if (process.platform !== "win32") process.kill(-this.proc.pid, sig);
+        else if (sig === "SIGTERM") killProcessBestEffort(this.proc);
+        else this.proc.kill(sig);
+      };
+      try { signal("SIGTERM"); } catch { /* Already stopped. */ }
       const wait = (ms: number): Promise<boolean> =>
         new Promise((resolve) => {
-          if (this.exitCode !== null) {
+          if (this.finished) {
             resolve(true);
             return;
           }
           const timer = setTimeout(() => resolve(false), ms);
           timer.unref?.();
-          void this.proc.exited.then(() => {
+          void this.exited.then(() => {
             clearTimeout(timer);
             resolve(true);
           });
         });
       const exited = await wait(graceMs);
-      if (!exited && this.exitCode === null) {
+      if (!exited && !this.finished) {
         try {
-          this.proc.kill("SIGKILL");
+          signal("SIGKILL");
         } catch {
           // Ignore.
         }
@@ -855,7 +856,7 @@ export class AgyRuntimeManager {
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
-  private activeRemoteSignInProc: ReturnType<typeof Bun.spawn> | null = null;
+  private remoteSignIn: AbortController | null = null;
 
   private cacheLoaded = false;
   private modelsCache: AgyModelsCache | null = null;
@@ -881,7 +882,8 @@ export class AgyRuntimeManager {
   private _installProgress: number | null = null;
   private _installMessage: LocalizedText | null = null;
   private _signedIn: boolean | null = null;
-  private _signingIn = false;
+  // A count: on a remote host a newer sign-in runs while it cancels the last.
+  private signIns = 0;
   private _refreshingModels = false;
   private _refreshingQuota = false;
   private _checkingUpdate = false;
@@ -1845,6 +1847,7 @@ export class AgyRuntimeManager {
           ],
           {
             cwd,
+            detached: process.platform !== "win32",
             env: processEnv,
             stdin: "pipe",
             stdout: "pipe",
@@ -2831,38 +2834,50 @@ export class AgyRuntimeManager {
       this.options.openUrl ?? ((url: string) => this.ctx.openUrl(url));
 
     if (this.isRemote) {
-      const executable = await this.resolveExecutable(baseEnv);
-      if (this.activeRemoteSignInProc) {
-        killProcessBestEffort(this.activeRemoteSignInProc);
-        this.activeRemoteSignInProc = null;
+      // Own the cancellation before resolving the executable: a newer sign-in
+      // must also cancel an earlier one that has not spawned its CLI yet.
+      const login = new AbortController();
+      this.remoteSignIn?.abort();
+      this.remoteSignIn = login;
+      const cancel = signal
+        ? AbortSignal.any([signal, login.signal])
+        : login.signal;
+      try {
+        const executable = await this.resolveExecutable(baseEnv);
+        await runHeadlessRemoteSignIn({
+          executable,
+          geminiDir: targetGeminiDir,
+          environment: baseEnv,
+          openUrl,
+          promptInput:
+            this.options.promptInput ??
+            (typeof this.ctx.promptInput === "function"
+              ? (opts) => this.ctx.promptInput(opts)
+              : undefined),
+          forwardLoopback:
+            this.options.forwardLoopback ??
+            (typeof this.ctx.forwardLoopback === "function"
+              ? (port) => this.ctx.forwardLoopback(port)
+              : undefined),
+          closeLoopback:
+            this.options.closeLoopback ??
+            (typeof this.ctx.closeLoopback === "function"
+              ? (id) => this.ctx.closeLoopback(id)
+              : undefined),
+          signal: cancel,
+          timeoutMs: this.signInTimeoutMs,
+          hostName: this.hostName,
+        });
+      } catch (error) {
+        if (!cancel.aborted) throw error;
+      } finally {
+        if (this.remoteSignIn === login) this.remoteSignIn = null;
       }
-      await runHeadlessRemoteSignIn({
-        executable,
-        geminiDir: targetGeminiDir,
-        environment: baseEnv,
-        openUrl,
-        promptInput:
-          this.options.promptInput ??
-          (typeof this.ctx.promptInput === "function"
-            ? (opts) => this.ctx.promptInput(opts)
-            : undefined),
-        forwardLoopback:
-          this.options.forwardLoopback ??
-          (typeof this.ctx.forwardLoopback === "function"
-            ? (port) => this.ctx.forwardLoopback(port)
-            : undefined),
-        closeLoopback:
-          this.options.closeLoopback ??
-          (typeof this.ctx.closeLoopback === "function"
-            ? (id) => this.ctx.closeLoopback(id)
-            : undefined),
-        signal,
-        timeoutMs: this.signInTimeoutMs,
-        hostName: this.hostName,
-        onProcess: (proc) => {
-          this.activeRemoteSignInProc = proc;
-        },
-      });
+      if (cancel.aborted) {
+        throw new AgyUnavailable("Signing in to Antigravity was cancelled", {
+          cancelled: true,
+        });
+      }
       return;
     }
 
@@ -2948,7 +2963,7 @@ export class AgyRuntimeManager {
         cancelled: true,
       });
     }
-    this._signingIn = true;
+    this.signIns++;
     this._error = null;
     this.emitStatus();
     try {
@@ -2972,7 +2987,7 @@ export class AgyRuntimeManager {
       }
       throw error;
     } finally {
-      this._signingIn = false;
+      this.signIns--;
       this.emitStatus();
     }
   }
@@ -3055,7 +3070,7 @@ export class AgyRuntimeManager {
         cancelled: true,
       });
     }
-    this._signingIn = true;
+    this.signIns++;
     this._error = null;
     this.emitStatus();
 
@@ -3126,7 +3141,7 @@ export class AgyRuntimeManager {
       if (stagingDir) {
         await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
       }
-      this._signingIn = false;
+      this.signIns--;
       this.emitStatus();
     }
   }
@@ -3759,10 +3774,7 @@ export class AgyRuntimeManager {
       controller.abort();
     }
     this.backgroundQuotaControllers.clear();
-    if (this.activeRemoteSignInProc) {
-      killProcessBestEffort(this.activeRemoteSignInProc);
-      this.activeRemoteSignInProc = null;
-    }
+    this.remoteSignIn?.abort();
     const procs = [...this.live];
     this.live.clear();
     await Promise.allSettled(procs.map((t) => t.close()));
@@ -3780,7 +3792,7 @@ export class AgyRuntimeManager {
       installProgress: this._installProgress,
       installMessage: this._installMessage,
       signedIn: this.isApiKeyMode ? Boolean(this.apiKey) : this._signedIn,
-      signingIn: this._signingIn,
+      signingIn: this.signIns > 0,
       account: this.signedInAccount,
       modelsCount: this.modelsCache?.models.length ?? 0,
       models: this.cachedModels,
