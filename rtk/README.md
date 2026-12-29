@@ -16,3 +16,12 @@ Edit the `rtk` entry of `catalog.json`. A session started after the app next dow
 
 - A new platform upstream builds for: add it to `tool.release.assets`.
 - Upstream words its note for the agent anew (`rtk init` writes it as `RTK.md`): copy it into `tool.instructions`.
+
+## Remote projects
+
+With a compatible desktop and RTK enabled, install RTK on the SSH or WSL host's login PATH. Verify `rtk --version` there and start a new conversation. The desktop checks the version and the required subcommand. A missing or incompatible tool leaves commands unchanged. No desktop binary, local PATH or global settings are copied to the host.
+
+- Claude Code runs on the host. DioCode adds the native `rtk hook claude` to the session unless the user's settings already provide it.
+- Codex and Antigravity use the desktop's remote Bash tool. The desktop authorizes the original command first. It then calls the host's `rtk rewrite` and only accepts an exact `rtk ` prefix on that command. Rewrites that would change arguments or restructure a pipeline are skipped. A denial with a message stops the command. There is no retry after execution.
+
+The Linux ARM64 build linked against glibc may need a newer distribution. The upstream musl build also works on Debian 12 ARM64. This was tested with RTK 1.2.1.

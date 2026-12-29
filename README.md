@@ -64,7 +64,9 @@ It is off until the user turns it on. A DioCode that does not know the type does
 }
 ```
 
-Antigravity's and Codex's plugins read it (each one's README, "In DioCode"); others do not know it. A project of another machine gets the words alone: programs and agents' own plugins work on this one's files.
+Antigravity's and Codex's plugins read it (each one's README, "In DioCode"); others do not know it. Remote projects use the desktop's remote tools. A tool with `remote` set to `rewrite` can also use an existing host installation, as described in [RTK](rtk/README.md).
+
+An add-on can also provide `mode` and `commands`. The desktop lists these skills for the declared agents and sends a command's `body` only on invocation. The main command has the add-on's id, and the other names start with that id and a hyphen. An optional `include` names one additional skill to provide with that command. The mode lists the levels, default, stop phrases and optional project map. Older apps use `instructions` alone. See [Ponytail](ponytail/README.md).
 
 A `feature` entry may have a `feature` object, whose keys are that feature's own. The swarm's (DioCode's `lib/swarm/swarm_policy.dart` reads it):
 
