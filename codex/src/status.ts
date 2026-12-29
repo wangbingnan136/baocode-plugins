@@ -173,8 +173,8 @@ async function cliPanel(ctx: KernelHostContext): Promise<PluginStatusPanel> {
   const cards: PluginStatusCard[] = [{
     id: "cli", title: "Codex CLI", actions,
     rows: [
-      { label: t("Version", "版本", "Phiên bản"), value: version ?? "—", monospace: true },
-      ...(latest ? [{ label: t("Latest", "最新版", "Mới nhất"), value: latest, monospace: true }] : []),
+      { label: t("CLI version", "CLI 版本", "Phiên bản CLI"), value: version ?? "—", monospace: true },
+      ...(latest ? [{ label: t("Latest CLI", "CLI 最新版本", "CLI mới nhất"), value: latest, monospace: true }] : []),
       ...(binary ? [{ label: "CLI", value: binary, monospace: true }] : []),
       ...(missing ? [{ label: t("Terminal", "终端安装", "Terminal"), value: INSTALL_COMMAND,
         copyValue: INSTALL_COMMAND, monospace: true }] : []),
