@@ -1511,6 +1511,7 @@ class CodexSession implements KernelSession {
       this.turnLatestTotal = null;
       this.turnLastAccum = null;
       this.turnPrevTotalKey = null;
+      emit.output({ tokens: 0 });
 
       const review =
         !this.pendingBrief &&
@@ -3680,6 +3681,9 @@ class CodexSession implements KernelSession {
           if (totalKey !== null) {
             this.turnPrevTotalKey = totalKey;
           }
+          // Told as each request ends, thoughts and calls included: the app times the model by it.
+          const taken = this.turnTokens();
+          if (taken) this.currentEmit.output({ tokens: taken.output });
         }
         return;
       }
@@ -4144,22 +4148,19 @@ class CodexSession implements KernelSession {
     resolve?.(interrupted);
   }
 
+  /** What the turn under way has taken so far. */
+  private turnTokens(): CodexTokenBreakdown | null {
+    const { turnBaselineTotal: baseline, turnLatestTotal: latest } = this;
+    return (latest && baseline && diffCodexBreakdown(latest, baseline)) || this.turnLastAccum;
+  }
+
   private consumeTurnUsage(): TurnUsage | undefined {
-    const baseline = this.turnBaselineTotal;
-    const latest = this.turnLatestTotal;
-    const accum = this.turnLastAccum;
+    const delta = this.turnTokens();
     this.turnBaselineTotal = null;
     this.turnLatestTotal = null;
     this.turnLastAccum = null;
     this.turnPrevTotalKey = null;
 
-    let delta: CodexTokenBreakdown | null = null;
-    if (latest && baseline) {
-      delta = diffCodexBreakdown(latest, baseline);
-    }
-    if (!delta) {
-      delta = accum;
-    }
     if (
       !delta ||
       (delta.input === 0 &&
