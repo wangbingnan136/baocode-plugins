@@ -24,7 +24,7 @@ import {
   AgyUnavailable,
   type AgyRuntimeOptions,
 } from "./runtime.ts";
-import { buildAgyQuotaSnapshot, toModelListResult } from "./status.ts";
+import { buildAgyQuotaSnapshot, defaultWindow, toModelListResult } from "./status.ts";
 import {
   readSwarmSnapshotSync,
   readSwarmWorkerTranscript,
@@ -41,6 +41,7 @@ export const ANTIGRAVITY_CAPABILITIES: readonly KernelCapability[] = [
   "mode",
   "permission",
   "effort",
+  "contextSize",
   "commands",
   "context",
   "usage",
@@ -168,6 +169,7 @@ export function createAntigravityKernel(
   let lastProxyKey = "";
   let lastAuthKey = "";
   let lastAddons = "";
+  let lastWindow: number | null = null;
 
   const authConfigKey = (
     config: Record<string, unknown>,
@@ -195,6 +197,7 @@ export function createAntigravityKernel(
     lastProxyKey = JSON.stringify(ctx.proxyEnv ?? {});
     lastAuthKey = authConfigKey(ctx.config ?? {}, ctx.secrets ?? {});
     lastAddons = JSON.stringify(ctx.config.addons ?? {});
+    lastWindow = defaultWindow(ctx.config);
     if (typeof ctx.onConfigUpdated === "function") {
       unsubConfig = ctx.onConfigUpdated((update) => {
         if (update.config.autoWarm === false) runtime?.dropSpare();
@@ -202,6 +205,11 @@ export function createAntigravityKernel(
         if (nextAddons !== lastAddons) {
           lastAddons = nextAddons;
           void runtime?.handleAddonsChanged?.();
+        }
+        const nextWindow = defaultWindow(update.config);
+        if (nextWindow !== lastWindow) {
+          lastWindow = nextWindow;
+          for (const transport of new Set(AgyTransport.running.values())) transport.takeUpWindow();
         }
         const nextBinary =
           typeof update.config.binaryPath === "string"
@@ -501,7 +509,7 @@ export function createAntigravityKernel(
     ): Promise<ModelListResult> {
       const rt = ensureRuntime(ctx);
       const models = await rt.models({ refresh: opts?.refresh === true });
-      return toModelListResult(models, rt.signedInAccount);
+      return toModelListResult(models, rt.signedInAccount, ctx.locale);
     },
 
     async getQuota(
