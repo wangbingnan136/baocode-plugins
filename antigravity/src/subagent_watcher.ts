@@ -10,6 +10,7 @@ import {
 import { open, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { GOAL_GOES_ON } from "./goal.ts";
 import {
   WorkerTranscriptAccumulator,
   type MemberTranscriptSummary,
@@ -472,6 +473,8 @@ export class MainTranscriptState {
   lastStepIndex = -1;
   completedTextPlannerStep = -1;
   completedTextPlannerContent: string | null = null;
+  /** How often agy had the model go on with a goal, less those the reader took off. */
+  goalRounds = 0;
 
   reset(newPath: string | null = null): void {
     this.path = newPath;
@@ -485,6 +488,7 @@ export class MainTranscriptState {
     this.lastStepIndex = -1;
     this.completedTextPlannerStep = -1;
     this.completedTextPlannerContent = null;
+    this.goalRounds = 0;
   }
 
   /** Estimates how many bytes a sync against `filePath` with `st` would read. */
@@ -701,6 +705,8 @@ export class MainTranscriptState {
       if (typeof text === "string" && text.trim().length > 0) {
         this.checkpoints.push(text);
       }
+    } else if (type === "SYSTEM_MESSAGE" && String(decoded.content).includes(GOAL_GOES_ON)) {
+      this.goalRounds++;
     }
   }
 

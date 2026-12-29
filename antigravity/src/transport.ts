@@ -53,6 +53,7 @@ import { agyContextUsage, agyTokens } from "./context.ts";
 import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
 import { antigravityPoolName, type AgyModel, type AgyQuota } from "./cli.ts";
 import { explained } from "./failures.ts";
+import { type Goal, goalAsked, goalOf, goalOver, isGoalStatus, withoutGoal, withoutGoalMark } from "./goal.ts";
 import {
   handOver,
   type Handing,
@@ -1908,12 +1909,14 @@ export class AgyTransport implements KernelSession {
   private starting: Promise<string> | null = null;
   private agySession: string | null = null;
   private synced: string | null = null;
-  /** agy's session goes on past `synced`: to be forked after this step. */
+  /** agy's session goes on past `synced`: to be forked after this step ("": as it is). */
   private forkAt: string | null = null;
   /** agy's session has more than is on record: a turn began and was not. */
   private ahead = false;
   /** What the user had seen of a reply they stopped, which agy forgets. */
   private cutOff: string | null = null;
+  /** The goal agy's session works toward, null for none; "" where it may have one. Undefined until looked up. */
+  private agyGoal: string | null | undefined;
   private ownTurnTimer: ReturnType<typeof setTimeout> | null = null;
   private syncBootstrapped = false;
   private handedOff = 0;
@@ -2234,7 +2237,11 @@ export class AgyTransport implements KernelSession {
           return;
         }
         this.queue.push(message);
-        if (this.turn?.quiet) this.interrupt();
+        // A goal is set or dropped between turns: "now" is for the one under way to end.
+        const goalNow =
+          message.priority === "now" &&
+          AgyTransport.slashCommandIn(AgyTransport.contentOf(message))?.name === "goal";
+        if (this.turn && (this.turn.quiet || goalNow)) this.interrupt();
         this.drainSteerableQueued();
         // At work on its own, agy takes a message up as it comes.
         if (this.turn?.own && this.asked.size === 0) void this.finish(this.turn, {});
@@ -2453,6 +2460,10 @@ export class AgyTransport implements KernelSession {
           if (!this.syncBootstrapped) this.applySyncMarkerFromExtras();
         }
         this.extrasHydrated = true;
+        // Forked in the app, a conversation leaves the goal to the other one, as in agy.
+        if (this.forkAt !== null && !this.extras.some((e) => e.type === AGY_SYNC_TYPE)) {
+          this.recordGoal({ met: true, sentinel: true });
+        }
       }
       this.storeHydrated = true;
     } catch {
@@ -2471,7 +2482,7 @@ export class AgyTransport implements KernelSession {
   private static stubChainEntry(
     entry: Record<string, unknown>,
   ): Record<string, unknown> {
-    if (entry._agyStub === true) return entry;
+    if (entry._agyStub === true || isGoalStatus(entry)) return entry;
     const stub: Record<string, unknown> = { _agyStub: true };
     if (typeof entry.uuid === "string") stub.uuid = entry.uuid;
     if (typeof entry.type === "string") stub.type = entry.type;
@@ -2561,7 +2572,7 @@ export class AgyTransport implements KernelSession {
   private storeRewindTo(uuid: string): boolean {
     const at = this.chain.findIndex((e) => e.uuid === uuid);
     if (at < 0) return false;
-    this.chain.splice(at);
+    const gone = this.chain.splice(at);
     // Rewinding past a compact_boundary exposes pre-compaction stubs in the
     // active tail; force the next hydrateStore() to re-fetch full entries.
     if (this.hasStubbedActiveChain()) {
@@ -2572,6 +2583,9 @@ export class AgyTransport implements KernelSession {
     // `plugin_process_io.dart` unwraps `{ op, entry }` when `runner.ts` forwards
     // `op: "note"`, routing directly to `PluginClaudeTransport._handleStoreNote('rewindTo', ...)`.
     this.sendHostStore({ op: "rewindTo", entry: { uuid } }, "note");
+    // The app goes by the last entry written of a goal, also by one taken back.
+    const told = gone.findLast(isGoalStatus)?.attachment;
+    if (told) this.recordGoal({ met: !this.goal, sentinel: true }, this.goal?.condition ?? String(asRecord(told).condition));
     return true;
   }
 
@@ -2855,6 +2869,7 @@ export class AgyTransport implements KernelSession {
     const slashName = AgyTransport.slashCommandIn(content)?.name;
     if (
       slashName === "compact" ||
+      slashName === "goal" ||
       slashName === "plan" ||
       (slashName === "swarm" && this.mode === "plan")
     ) {
@@ -2958,6 +2973,9 @@ export class AgyTransport implements KernelSession {
     const isSwarmSlash = slash?.name === "swarm";
     const hasImages = content.some((b) => b.type === "image");
     const isBarePlan = isPlanSlash && slash!.args.length === 0 && !hasImages;
+    const goal = slash?.name === "goal" ? goalAsked(slash.args) : undefined;
+    // agy has nothing to do: `/goal clear` would be a goal of that name to it.
+    const isLocal = isBarePlan || goal === null || goal === "";
     turn.compacting = isCompact;
     turn.startedWithPlanSlash = isPlanSlash;
 
@@ -3003,13 +3021,15 @@ export class AgyTransport implements KernelSession {
     this.syncBootstrapped = true;
 
     const syncedBeforeTurn = this.synced;
-    if (!isBarePlan) {
+    if (!isLocal) {
       await this.syncCredentials({ hasHistory: before.length > 0 });
       if (this.closed || turn.cancelled) return abortEarly();
       await this.ensureAvailableAccountForTurn({ hasHistory: before.length > 0 });
     }
     if (this.closed || turn.cancelled) return abortEarly();
-    this.takeUp(uuid, content, { localOnly: isBarePlan });
+    this.takeUp(uuid, content, { localOnly: isLocal });
+    if (goal) this.recordGoal({ met: false, sentinel: true }, goal);
+    else if (goal === "") this.recordGoal({ met: true, sentinel: true });
 
     if (enteredPlanBySlash || isBarePlan || exitedPlanBySwarm) {
       this.emitStream({
@@ -3019,7 +3039,7 @@ export class AgyTransport implements KernelSession {
       });
     }
 
-    if (isBarePlan) {
+    if (isLocal) {
       if (this.open && this.connection && this.agySession) {
         await this.applyAcpMode();
       }
@@ -3064,6 +3084,13 @@ export class AgyTransport implements KernelSession {
       });
     }
 
+    if (this.agyGoal === undefined) this.agyGoal = this.goalAtAgy();
+    // Dropped here, or met with another model: agy lets go of a goal in a fork alone.
+    if (!this.goal && this.agyGoal !== null) {
+      this.dropConnection();
+      this.forkAt ??= "";
+    }
+
     let error: string | null = null;
     let stopReason: string | null = null;
     let preCheckpoints = 0;
@@ -3072,10 +3099,12 @@ export class AgyTransport implements KernelSession {
     const triedAccounts = new Set<string>();
     let refreshedExhausted = false;
     let resumeMidTurn = false;
-    // agy's own commands are no work to plan, and in plan mode the plan is the user's to approve.
+    // agy's own commands are no work to plan (nor is what has a goal, which agy lets
+    // nobody hand over), and in plan mode the plan is the user's to approve.
     turn.orchestrated =
       this.seats.executor !== null &&
       this.mode !== "plan" &&
+      !this.goal &&
       !(slash && this.builtinCommandNames().has(slash.name));
     const notes = orchestratorNotes(this.ctx.host.locale);
     /** What the orchestrator's other model is told, once it has been handed the work. */
@@ -3096,6 +3125,7 @@ export class AgyTransport implements KernelSession {
           if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
           preCheckpoints = (await this.readMainCheckpointsAsync()).length;
+          this.mainTranscript.goalRounds = 0;
           this.flushedTextPlannerStep = Math.max(
             this.flushedTextPlannerStep,
             this.mainTranscript.completedTextPlannerStep,
@@ -3444,6 +3474,7 @@ export class AgyTransport implements KernelSession {
     turn.ending = true;
     this.noted = undefined;
     await this.drainNotifications();
+    if (this.agyGoal) await this.noteGoalRounds();
     this.bookExecutor(turn);
     if (this.closed) {
       this.turn = null;
@@ -3494,6 +3525,8 @@ export class AgyTransport implements KernelSession {
       this.agySession !== null
     ) {
       this.noteSynced(turn);
+    } else if (this.agyGoal) {
+      this.agyGoal = "";
     }
 
     this.swarmWatcher?.checkNow();
@@ -3655,6 +3688,8 @@ export class AgyTransport implements KernelSession {
     if (
       set.keepWarm === false ||
       this.approvesAll ||
+      // Asked for one word, agy would go on toward its goal, unseen.
+      this.agyGoal !== null ||
       !this.open ||
       !this.hasActiveConnection ||
       this.answered.by !== seatName(this.seat) ||
@@ -5061,6 +5096,49 @@ export class AgyTransport implements KernelSession {
     }
   }
 
+  // --- The goal (see goal.ts) -------------------------------------------------
+
+  /** What the conversation is to work toward. */
+  private get goal(): Goal | null {
+    return goalOf(this.chain);
+  }
+
+  /** Puts on record how a goal stands, and has the app read it, which takes these words for that alone. */
+  private recordGoal(status: Record<string, unknown>, condition = this.goal?.condition): void {
+    if (!condition) return;
+    this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition, ...status } });
+    const text = `${status.met ? "Goal cleared" : "Goal active"}: ${condition}`;
+    this.emitStream({
+      type: "assistant",
+      message: { ...this.buildAssistantMessage(this.messageId(), [{ type: "text", text }]), model: "<synthetic>" },
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+    });
+  }
+
+  /** The goal agy's session was left with, by what the conversation tells. */
+  private goalAtAgy(): string | null {
+    const since = this.chain.findIndex((e) => e.uuid === this.synced) + 1;
+    return goalOf(this.chain.slice(0, since))?.condition ?? (this.chain.slice(since).some(isGoalStatus) ? "" : null);
+  }
+
+  /** Whether the goal is over, as agy takes it from what the model said. */
+  private hearGoal(reply: string): void {
+    const over = this.agyGoal == null ? null : goalOver(reply);
+    if (!over) return;
+    this.agyGoal = null;
+    const { goal } = this;
+    if (goal) this.recordGoal(over === "COMPLETE" ? { met: true, durationMs: Date.now() - goal.setAt } : { met: true, sentinel: true });
+  }
+
+  /** That agy had the model go on stands in its record alone. */
+  private async noteGoalRounds(): Promise<void> {
+    await this.syncMainTranscriptAsync();
+    for (; this.mainTranscript.goalRounds > 0 && this.goal; this.mainTranscript.goalRounds--) {
+      this.recordGoal({ met: false });
+    }
+  }
+
   // --- Credential sync & account switch --------------------------------------
 
   private applyAccountSwitch(opts: {
@@ -5271,7 +5349,7 @@ export class AgyTransport implements KernelSession {
             ...base,
             sessionId: this.agySession,
             // As agy has it (1.5.28 on), after the turn that step is of.
-            ...(this.forkAt !== null
+            ...(this.forkAt
               ? { _meta: { jetbrains: { air: { fork: { messageId: this.forkAt } } } } }
               : {}),
           },
@@ -5285,6 +5363,7 @@ export class AgyTransport implements KernelSession {
           }
           this.agySession = forked;
           this.forkAt = null;
+          this.agyGoal = null;
         }
         sessionInfo = resumedInfo;
         this.updateCommands(resumedInfo);
@@ -5319,6 +5398,7 @@ export class AgyTransport implements KernelSession {
       this.agySession = nonEmptyString(started.sessionId);
       this.synced = null;
       this.forkAt = null;
+      this.agyGoal = null;
       this.handedOff = 0;
       this.used = null;
       this.updateCommands(started);
@@ -6553,7 +6633,9 @@ export class AgyTransport implements KernelSession {
 
   private noteStep(update: Record<string, unknown>): void {
     const id = update.messageId;
-    if (this.turn && typeof id === "string" && /^step-\d+$/.test(id)) this.turn.step = id;
+    if (!this.turn || typeof id !== "string" || !/^step-\d+$/.test(id)) return;
+    if (this.agyGoal && id !== this.turn.step) void this.noteGoalRounds().catch(() => {});
+    this.turn.step = id;
   }
 
   /** Something came after the text held back, so it was no failure. */
@@ -6789,13 +6871,27 @@ export class AgyTransport implements KernelSession {
     handoff: string | null = null,
   ) {
     const expanded = this.expandSlashContent(content);
+    const command = AgyTransport.slashCommandIn(content)?.name;
+    const goal = command === "compact" ? null : this.goal;
+    const sets = command === "goal";
+    // A session that does not have the goal, a new one or a fork, is given it first.
+    const again = goal && !sets && this.agyGoal !== goal.condition ? `/goal ${cutUtf8(goal.condition, 8_000)}\n\n` : "";
+    const limit = PROMPT_LIMIT - Buffer.byteLength(again);
     const history = Math.min(Buffer.byteLength(handoff ?? ""), HANDOFF_LEAST);
-    const said = fitContent(expanded, PROMPT_LIMIT - history, (text) =>
+    const said = fitContent(expanded, limit - history, (text) =>
       this.writeScratch(this.agySession, "message", text),
     );
-    const told = handoff && fitHandoff(handoff, PROMPT_LIMIT - textBytes(said));
+    // agy says all that came with a goal once more each time it has the model go on.
+    const room = Math.min(limit - textBytes(said), sets || again ? HANDOFF_LEAST : Infinity);
+    const told = handoff && fitHandoff(handoff, room);
     if (told) this.handedOff += agyTokens(told);
-    return AgyTransport.acpPrompt(said, told, expanded !== content);
+    if (goal) this.agyGoal = goal.condition;
+    const prompt = AgyTransport.acpPrompt(said, told, expanded !== content).map((block, i) =>
+      block.type !== "text"
+        ? block
+        : { ...block, text: sets && i === 0 ? String(block.text).replace(/^\/goal/i, "/goal") : withoutGoal(String(block.text)) },
+    );
+    return again ? [{ type: "text", text: again }, ...prompt] : prompt;
   }
 
   private expandSlashContent(
@@ -6981,7 +7077,9 @@ export class AgyTransport implements KernelSession {
       });
       return;
     }
-    this.emitAssistant(block.id, [{ type: "text", text: block.text }]);
+    const text = this.agyGoal == null ? block.text : withoutGoalMark(block.text);
+    this.emitAssistant(block.id, [{ type: "text", text }]);
+    this.hearGoal(block.text);
   }
 
   private buildAssistantMessage(
@@ -7804,7 +7902,7 @@ export async function runAgyAuxiliaryPrompt(
       const response = await withTimeout(
         connection.request("session/prompt", {
           sessionId,
-          prompt: [{ type: "text", text: params.prompt }],
+          prompt: [{ type: "text", text: withoutGoal(params.prompt) }],
         }),
         timeoutMs,
         () => new Error("Antigravity took too long to answer."),

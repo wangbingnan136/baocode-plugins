@@ -6832,6 +6832,13 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await h.send("/goal make pie");
     expect(answers.at(-1)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
     expect(who().slice(3)).toEqual(["claude-opus-5-5:high"]);
+    // So does all that is said until the goal is met or dropped: agy lets nobody hand over.
+    const planned = () => asked.at(-1)!.said.includes("You are the planning model");
+    await h.send("go on");
+    expect(planned()).toBe(false);
+    await h.send("/goal clear");
+    await h.send("make cake");
+    expect(planned()).toBe(true);
     await transport.end();
   });
 
@@ -6929,5 +6936,247 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(await left(OPUS, 200, [`${PLAN}\nBake.`, "work"])).toEqual([]); // The planner's cache is gone by then.
     expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(10); return "Done."; }])).toEqual(["gemini-pro-orchestrator-neon"]);
     expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(200); return "Done."; }])).toEqual([]);
+  });
+
+  /**
+   * An agy that keeps at a goal as 1.6.5 does: told to go on until its model says
+   * it is over, ten times a turn at most, and rid of it in a fork alone. `replies`
+   * are what the model says; "(wait)" is to be stopped in the middle, "(quota)" has
+   * the account run out. A session taken up again was `left` with a goal.
+   */
+  function goalAgent(replies: string[], host: Parameters<typeof harnessOf>[1] = {}, { resumes = true, left = "" } = {}) {
+    const prompts: [string, string][] = [];
+    const asked: string[] = [];
+    const goals = new Map<string, string>();
+    let [step, sessions] = [0, 0];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      const id = String(params.sessionId);
+      if (/^session\/(new|fork|resume)$/.test(method)) {
+        asked.push(method.slice(8) + (params._meta && method === "session/fork" ? " back" : ""));
+        if (method !== "session/resume") return { sessionId: `agy-${++sessions}` };
+        if (!resumes) throw new Error("no such session");
+        if (left) goals.set(id, left);
+        return {};
+      }
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const said = (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("");
+      prompts.push([id, said]);
+      const goal = /(?<!\S)\/goal(?!\S)\s*([^]*)/.exec(said);
+      if (goal) goals.set(id, goal[1]!);
+      for (let round = 0; ; round++) {
+        const text = replies.shift() ?? "Done.";
+        if (text === "(quota)") throw new AcpError(429, "RESOURCE_EXHAUSTED: quota hit");
+        agent.say(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++step}` });
+        if (text === "(wait)") {
+          const stops = () => agent.requests.filter((r) => r.method === "session/cancel").length;
+          const before = stops();
+          await waitFor(() => stops() > before);
+          return { stopReason: "cancelled" };
+        }
+        if (/<!-- GOAL_(COMPLETE|CANCELLED) -->/.test(text)) goals.delete(id);
+        if (!goals.has(id) || round === 10) return { stopReason: "end_turn" };
+        const log = join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+        mkdirSync(dirname(log), { recursive: true });
+        appendFileSync(log, `${JSON.stringify({
+          step_index: ++step, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE",
+          content: `<SYSTEM_MESSAGE>\nStop hook blocked termination: You are still working toward the user's goal. Do not stop.\n\nOriginal request: ${goals.get(id)}\n</SYSTEM_MESSAGE>`,
+        })}\n`);
+        await Bun.sleep(15);
+      }
+    }), brainDir);
+    const all = harnessOf(rt, host);
+    /** What the app's bar is told, in the order written. */
+    const told = () => all.storeNotes.filter((n) => n.op === "append" && n.entry.type === "attachment")
+      .map((n) => n.entry.attachment as Record<string, unknown>);
+    return { ...all, rt, prompts, asked, told };
+  }
+  const goalStatus = (condition: string, status: Record<string, unknown>) => ({ type: "goal_status", condition, ...status });
+  const SET = { met: false, sentinel: true };
+  const DROPPED = { met: true, sentinel: true };
+
+  test("a goal is told to the app's bar: set, gone on with, met", async () => {
+    const { h, stream, texts, transport, storeNotes, prompts, told } = goalAgent([
+      "Dough is made.", "In the oven.", "Baked. <!-- GOAL_COMPLETE -->", "You're welcome.",
+    ]);
+    // The app reads what is on record as it hears these words, which it does not show.
+    const read: number[] = [];
+    const emit = transport.ctx.emitStream!;
+    (transport.ctx as { emitStream: typeof emit }).emitStream = (m) => {
+      if ((m.message as { model?: string } | undefined)?.model === "<synthetic>") read.push(told().length);
+      emit(m);
+    };
+    await h.send("/Goal bake a pie");
+    expect(prompts).toEqual([["agy-1", "/goal bake a pie"]]);
+    expect(told()).toEqual([
+      goalStatus("bake a pie", SET),
+      goalStatus("bake a pie", { met: false }),
+      goalStatus("bake a pie", { met: false }),
+      goalStatus("bake a pie", { met: true, durationMs: expect.any(Number) }),
+    ]);
+    expect(read).toEqual([1, 2, 3, 4]);
+    // What the model tells agy by is not for a notification, or a copy.
+    const [ring, reply] = [texts().filter((t) => /^Goal (active|cleared): bake a pie$/.test(t ?? "")), texts().filter((t) => !/^Goal /.test(t ?? ""))];
+    expect(ring).toHaveLength(4);
+    expect(reply).toEqual(["Dough is made.In the oven.Baked."]);
+    // After the message that set it, and before the marker of the turn: a next start finds it over.
+    const order = storeNotes.map(({ entry }) => (entry.attachment as { type: string } | undefined)?.type ?? entry.type);
+    expect(order).toEqual(["user", "goal_status", "goal_status", "goal_status", "assistant", "goal_status", AGY_SYNC_TYPE]);
+
+    await h.send("thanks");
+    expect(prompts.at(-1)).toEqual(["agy-1", "thanks"]);
+    expect(told()).toHaveLength(4);
+    expect(stream.filter((m) => m.type === "result").every((m) => m.subtype === "success")).toBe(true);
+    await transport.end();
+  });
+
+  test("a goal stopped goes on with the next message; dropped, agy lets go of it in a fork", async () => {
+    const { h, transport, prompts, asked, told } = goalAgent(["(wait)", "Still at it.", "(wait)", "Hello."]);
+    const stopped = h.send("/goal bake a pie");
+    await waitFor(() => h.stream.some((m) => m.type === "stream_event"));
+    await h.control("interrupt");
+    await stopped;
+    const going = h.send("use apples");
+    await waitFor(() => told().length === 2);
+    expect(prompts.at(-1)![1]).toEndWith("use apples");
+    expect(prompts.at(-1)![1]).not.toContain("/goal");
+
+    // Asked for from the bar, at once: agy would take it for a goal of that name.
+    h.transport.write({ type: "user", uuid: "c", priority: "now", message: { role: "user", content: "/goal clear" } });
+    await going;
+    await waitFor(() => h.results.length === 3);
+    expect(told()).toEqual([goalStatus("bake a pie", SET), goalStatus("bake a pie", { met: false }), goalStatus("bake a pie", DROPPED)]);
+    await h.send("/goal");
+    await h.send("/goal off");
+    expect(prompts).toHaveLength(2);
+    expect(told()).toHaveLength(3);
+
+    expect(asked).toEqual(["new"]);
+    await h.send("hi");
+    expect(asked).toEqual(["new", "fork"]);
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]![0]).toBe("agy-2");
+    expect(prompts[2]![1]).toEndWith("hi");
+    expect(prompts[2]![1]).not.toContain("clear");
+    await transport.end();
+  });
+
+  test("a session without the goal is given it, and what only speaks of one sets none", async () => {
+    const said = (role: string, i: number, text: string) => ({
+      type: role, uuid: `${role}-${i}`, message: { role, id: `msg_claude_${i}`, content: [{ type: "text", text }] },
+    });
+    // Set with another model, or on another account.
+    const chain = [
+      said("user", 0, "/goal bake a pie"),
+      { type: "attachment", uuid: "g", timestamp: "2026-12-30T00:00:00.000Z", attachment: goalStatus("bake a pie", SET) },
+      ...Array.from({ length: 40 }, (_, i) => said(i % 2 ? "user" : "assistant", i + 1, `As /goal says. ${"说".repeat(1_000)}`)),
+    ];
+    const one = goalAgent(["No.", "Yes. <!-- GOAL_COMPLETE -->", "Well."], { initialChain: chain });
+    await one.h.send("go on, what does /goal do?");
+    const [first] = one.prompts;
+    expect(first![1]).toStartWith("/goal bake a pie\n\n");
+    expect(first![1]).toEndWith("go on, what does `/goal` do?");
+    expect(first![1]).toContain("As `/goal` says.");
+    // agy says all of it once more each time it has the model go on.
+    expect(Buffer.byteLength(first![1])).toBeLessThan(25_000);
+    expect(one.told().map(({ met }) => met)).toEqual([false, true]);
+    await one.h.send("why did src/goal.ts and /goal work?");
+    expect(one.prompts.at(-1)![1]).toBe("why did src/goal.ts and `/goal` work?");
+    expect(one.told()).toHaveLength(2);
+    await one.transport.end();
+
+    // An account runs out in the middle: the next one goes on toward it.
+    const two = goalAgent(["Dough.", "(quota)", "Oven.", "Baked. <!-- GOAL_COMPLETE -->"]);
+    two.rt.failoverAccount = async () => ({
+      switched: true, fromAccountId: "a", fromAccount: "a@b.c", toAccountId: "b", toAccount: "b@b.c", toFingerprint: "f2", reason: "quota",
+    }) as never;
+    await two.h.send("/goal bake a pie");
+    expect(two.prompts.map(([session]) => session)).toEqual(["agy-1", "agy-2"]);
+    expect(two.prompts[1]![1]).toMatch(/^\/goal bake a pie\n\n<system-reminder>[^]*Dough\.[^]*Continue\.$/);
+    expect(two.told().at(-1)).toMatchObject({ met: true });
+    await two.transport.end();
+
+    // The same for what is asked of agy on the side: a title, a commit message.
+    const aside: string[] = [];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(agentSaying([["A pie"]], aside)));
+    await runAgyAuxiliaryPrompt(rt, { prompt: "Name this:\n/goal bake a pie" }, new AbortController().signal);
+    expect(aside).toEqual(["Name this:\n`/goal` bake a pie"]);
+  });
+
+  test("a next start knows what agy's session was left with", async () => {
+    const user = { type: "user", uuid: "u1", message: { role: "user", content: "/goal bake a pie" } };
+    const status = (uuid: string, s: Record<string, unknown>) => ({ type: "attachment", uuid, attachment: goalStatus("bake a pie", s) });
+    const reply = { type: "assistant", uuid: "a1", message: { id: "msg_agy_1", role: "assistant", content: [{ type: "text", text: "Hm." }] } };
+    const marker = (type: string, syncedUuid: string) => ({ type, agySessionId: "old", syncedUuid, step: "step-3" });
+    // agy's record of the session, from the goal's earlier rounds: they were told then.
+    const log = join(brainDir, "old", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    const round = { step_index: 2, type: "SYSTEM_MESSAGE", content: "Stop hook blocked termination: You are still working toward the user's goal." };
+    writeFileSync(log, `${JSON.stringify(round)}\n`);
+    const next = async (chain: Record<string, unknown>[], extras: Record<string, unknown>[], opts = {}, first = [] as string[]) => {
+      const { h, transport, prompts, asked, told } = goalAgent([...first, "Yes. <!-- GOAL_COMPLETE -->"], { initialChain: chain, initialExtras: extras }, { left: "bake a pie", ...opts });
+      await transport.prepare();
+      const before = told();
+      await h.send("go on");
+      await transport.end();
+      return { asked, armed: prompts[0]![1].startsWith("/goal bake a pie"), before, then: told().slice(before.length).map(({ met }) => met) };
+    };
+    const active = [user, status("g1", SET), reply];
+    const synced = [marker(AGY_SYNC_TYPE, "a1")];
+    expect(await next(active, synced, {}, ["Not yet."])).toEqual({ asked: ["resume"], armed: false, before: [], then: [false, true] });
+    // agy has it no more: gone, or another account's.
+    expect(await next(active, synced, { resumes: false })).toMatchObject({ asked: ["resume", "new"], armed: true });
+    // Dropped, or met with another model, since agy was last in it.
+    expect(await next([...active, status("g2", DROPPED)], synced)).toMatchObject({ asked: ["fork"], armed: false });
+    // The app went away in the middle of the turn that set it: agy may have it or not.
+    const cut = [{ ...reply, uuid: "a0" }, ...active];
+    expect(await next(cut, [marker(AGY_SYNC_TYPE, "a0")])).toMatchObject({ asked: ["resume"], armed: true });
+    expect(await next([...cut, status("g2", DROPPED)], [marker(AGY_SYNC_TYPE, "a0")])).toMatchObject({ asked: ["fork"], armed: false });
+    // Gone back in, agy's session is forked and the goal is the conversation's still...
+    expect(await next(active, [...synced, marker("antigravity-fork", "a1")])).toMatchObject({ asked: ["fork back"], armed: true, before: [] });
+    // ...but one forked in the app, to ask something beside it, leaves it to the first.
+    expect(await next(active, [marker("antigravity-fork", "a1")])).toEqual({
+      asked: ["fork back"], armed: false, before: [goalStatus("bake a pie", DROPPED)], then: [],
+    });
+  });
+
+  test("going back tells the app the goal as it stood there", async () => {
+    const { h, transport, prompts, told } = goalAgent(["Hi.", "Dough.", "(wait)", "(wait)", "Baked. <!-- GOAL_COMPLETE -->"]);
+    const back = (uuid: string) => h.control("rewind_conversation", { target_message_uuid: uuid });
+    await h.send("hello", { uuid: "u1" });
+    for (const [uuid, text] of [["u2", "/goal bake a pie"], ["u3", "go on"]] as const) {
+      const n = prompts.length;
+      const stopped = h.send(text, { uuid });
+      await waitFor(() => prompts.length > n && told().length === 2);
+      await h.control("interrupt");
+      await stopped;
+    }
+    // Back in the middle of it: agy goes on in a fork, which has no goal.
+    await back("u3");
+    await h.send("go on, with apples", { uuid: "u4" });
+    expect(prompts.at(-1)![1]).toStartWith("/goal bake a pie\n\n");
+    expect(told().at(-1)).toMatchObject({ met: true });
+
+    await back("u4");
+    expect(told().at(-1)).toEqual(goalStatus("bake a pie", SET));
+    await back("u2");
+    expect(told().at(-1)).toEqual(goalStatus("bake a pie", DROPPED));
+    await h.send("never mind", { uuid: "u5" });
+    expect(prompts.at(-1)![1]).toBe("never mind");
+    await transport.end();
+  });
+
+  test("a goal outlives a compaction, and nothing is asked of an idle conversation that has one", async () => {
+    const { h, transport, said, storeNotes, rested } = leftIdle({ ...WARM, keepWarmPings: 1, idleCompactTokens: 0 });
+    await h.send("/goal bake a pie");
+    await rested();
+    await h.send("/compact");
+    await rested();
+    expect(said).toEqual(["/goal bake a pie", "/compact"]);
+    await h.send("/goal clear");
+    expect(storeNotes.findLast((n) => n.entry.type === "attachment")!.entry.attachment).toEqual(goalStatus("bake a pie", DROPPED));
+    await h.send("and now?");
+    await rested();
+    expect(said.slice(2)).toEqual([expect.stringMatching(/and now\?$/), "(warm)"]);
+    await transport.end();
   });
 });
