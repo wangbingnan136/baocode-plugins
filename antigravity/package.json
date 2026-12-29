@@ -165,6 +165,101 @@
           "vi": "https://api.example.com"
         }
       },
+      "keepWarm": {
+        "type": "boolean",
+        "group": {
+          "en": "Cache keep-warm",
+          "zh": "缓存保温",
+          "vi": "Giữ ấm bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Keep idle conversations warm",
+          "zh": "闲置时给缓存保温",
+          "vi": "Giữ ấm khi để không"
+        },
+        "description": {
+          "en": "Google forgets a conversation a few minutes after its last message, and reads all of it again at full price when you go on. Turned on, a short request is sent before that (Carbon after 1.5 minutes, Neon 3.4, others 4) for about 5% of that price. It is not shown in the chat. Not while something Antigravity started still runs.",
+          "zh": "你停下几分钟后，Google 就会忘掉这段对话，再接着聊要按全价重读一遍。打开后，会赶在它忘掉之前（Carbon 1.5 分钟，Neon 3.4 分钟，其他约 4 分钟）替你轻碰一次，每次约花重读一遍的 5%，聊天里不显示。Antigravity 还有程序在后台跑时不碰。",
+          "vi": "Vài phút sau tin nhắn cuối, Google quên cuộc trò chuyện và phải đọc lại toàn bộ với giá đầy đủ khi bạn tiếp tục. Khi bật, một yêu cầu ngắn được gửi trước lúc đó (Carbon sau 1,5 phút, Neon 3,4, còn lại 4) với khoảng 5% mức giá ấy và không hiện trong khung chat. Không gửi khi Antigravity còn chương trình chạy nền."
+        },
+        "default": false
+      },
+      "keepWarmPings": {
+        "type": "number",
+        "group": {
+          "en": "Cache keep-warm",
+          "zh": "缓存保温",
+          "vi": "Giữ ấm bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Times at most",
+          "zh": "最多保温几次",
+          "vi": "Số lần tối đa"
+        },
+        "description": {
+          "en": "After each reply, 0 to 10. With 0 only the compaction below is done.",
+          "zh": "每次回复后最多保温几次，0 到 10。填 0 就只做下面的趁热压缩。",
+          "vi": "Sau mỗi câu trả lời, từ 0 đến 10. Với 0, chỉ thực hiện việc nén bên dưới."
+        },
+        "default": 3
+      },
+      "keepWarmMinTokens": {
+        "type": "number",
+        "group": {
+          "en": "Cache keep-warm",
+          "zh": "缓存保温",
+          "vi": "Giữ ấm bộ nhớ đệm"
+        },
+        "title": {
+          "en": "From this many tokens",
+          "zh": "对话多大才保温（token）",
+          "vi": "Từ số token này"
+        },
+        "description": {
+          "en": "A smaller conversation is let be: to read it again costs little.",
+          "zh": "上下文不到这么多就不管它：小对话重读一遍也花不了多少。",
+          "vi": "Cuộc trò chuyện nhỏ hơn được bỏ qua: đọc lại không tốn bao nhiêu."
+        },
+        "default": 150000
+      },
+      "keepWarmMinQuota": {
+        "type": "number",
+        "group": {
+          "en": "Cache keep-warm",
+          "zh": "缓存保温",
+          "vi": "Giữ ấm bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Stop below this quota (%)",
+          "zh": "额度低于多少就停（%）",
+          "vi": "Dừng khi hạn mức dưới (%)"
+        },
+        "description": {
+          "en": "With less than this left for the model in use, nothing is kept warm or compacted. 0 does not look at the quota.",
+          "zh": "所用模型的剩余额度低于这个百分比时，不保温也不压缩。填 0 不看额度。",
+          "vi": "Khi mô hình đang dùng còn ít hơn mức này, không giữ ấm cũng không nén. 0 là không xét hạn mức."
+        },
+        "default": 15
+      },
+      "idleCompactTokens": {
+        "type": "number",
+        "group": {
+          "en": "Cache keep-warm",
+          "zh": "缓存保温",
+          "vi": "Giữ ấm bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Then compact from this many tokens",
+          "zh": "对话多大才趁热压缩（token）",
+          "vi": "Sau đó nén từ số token này"
+        },
+        "description": {
+          "en": "When you are not back after the last time, a conversation this large is compacted while it is still cheap to read, and every message after that costs less. Details may be lost. 0 never compacts.",
+          "zh": "保温次数用完你还没回来，上下文达到这么多就在 Google 忘掉之前先压缩：这时压缩便宜，之后每条消息也更省，但可能丢掉一些细节。填 0 不压缩。",
+          "vi": "Nếu bạn chưa quay lại sau lần cuối, cuộc trò chuyện lớn cỡ này được nén khi việc đọc còn rẻ, và mỗi tin nhắn sau đó tốn ít hơn. Có thể mất vài chi tiết. 0 là không bao giờ nén."
+        },
+        "default": 280000
+      },
       "binaryPath": {
         "type": "string",
         "title": {

@@ -83,10 +83,10 @@ import {
   type MainTranscriptEntry,
   type SubagentTaskState,
 } from "./subagent_watcher.ts";
-import type {
-  SwarmSnapshot,
-  SwarmWorkerStep,
+import {
   WorkerUsageEntry,
+  type SwarmSnapshot,
+  type SwarmWorkerStep,
 } from "./swarm_model.ts";
 import { SwarmWatcher } from "./swarm_watcher.ts";
 import {
@@ -176,6 +176,18 @@ Keep the user posted while you work, in the chat and in their language: before y
 /** Below this share left a limit is told of, looked up this often at most. */
 const LOW_QUOTA = 0.2;
 const QUOTA_LOOKUP_MS = 10 * 60 * 1000;
+
+/** Asks nothing but that Google reads the conversation again. Called off by a message, it stays before that one. */
+const KEEP_WARM_PROMPT = `<system-reminder>
+Sent by the app, not by the user, only to keep the model's cache of this conversation. If nothing follows this note, reply with OK alone and call no tools. If anything does, ignore this note.
+</system-reminder>`;
+/** So late, the machine was asleep: the cache is gone, and to ask again costs in full. */
+const WARM_LATE_MS = 20_000;
+/** How long Google keeps a conversation's cache, less some time to spare: Carbon drops it soonest. */
+const warmFor = (model: string | null): number =>
+  /carbon/i.test(model ?? "") ? 90_000 : /neon/i.test(model ?? "") ? 204_000 : 255_000;
+/** What agy tells of a quiet turn that is taken in. */
+const QUIET_UPDATES = new Set(["usage_update", "config_option_update", "current_mode_update"]);
 
 const PLAN_PRESENTED_FALLBACK =
   "Your plan is now shown to the user, who will start it or say what " +
@@ -284,6 +296,8 @@ export interface AgyTransportTimings {
   ownTurnPollMs?: number;
   ownTurnQuietMs?: number;
   stallAfterMs?: number;
+  warmAfterMs?: number | null;
+  warmLimitMs?: number;
 }
 
 export interface ResolvedAgyTransportTimings {
@@ -308,6 +322,10 @@ export interface ResolvedAgyTransportTimings {
   ownTurnPollMs: number;
   ownTurnQuietMs: number;
   stallAfterMs: number;
+  /** How long after Google's last answer it is asked again; null goes by the model. */
+  warmAfterMs: number | null;
+  /** How long it may take over that; a compaction, five times as long. */
+  warmLimitMs: number;
 }
 
 export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
@@ -332,6 +350,8 @@ export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
   ownTurnPollMs: 400,
   ownTurnQuietMs: 3 * 60 * 1000,
   stallAfterMs: 5 * 60 * 1000,
+  warmAfterMs: null,
+  warmLimitMs: 60 * 1000,
 };
 
 // --- Small helpers -----------------------------------------------------------
@@ -1599,6 +1619,8 @@ interface ActiveTurn {
   step: string | null;
   /** Of agy's own: a timer rang, or a background program ended. */
   own: boolean;
+  /** Of the app's own, for an idle conversation: unseen, and gives way to a message. */
+  quiet: boolean;
   ending: boolean;
   readonly calls: Set<string>;
   inputTokens: number | null;
@@ -1628,6 +1650,7 @@ function createTurn(uuid: string): ActiveTurn {
     held: null,
     step: null,
     own: false,
+    quiet: false,
     ending: false,
     calls: new Set(),
     inputTokens: null,
@@ -1732,11 +1755,13 @@ export class AgyTransport implements KernelSession {
   static readonly running = new Map<string, AgyTransport>();
   /** When the quota was last looked up, and the limits told to be low, over all conversations. */
   private static quotaLookedUp = 0;
+  private static quota: AgyQuota | null = null;
   private static readonly lowTold = new Set<string>();
 
   /** For tests, which do not wait for it to be due. */
   static forgetQuotaLookup(): void {
     AgyTransport.quotaLookedUp = 0;
+    AgyTransport.quota = null;
   }
 
   /** Last command catalog reported by any Antigravity ACP session in this process. */
@@ -1783,6 +1808,11 @@ export class AgyTransport implements KernelSession {
   private noted: AgyContextRecord | null | undefined;
   /** When agy last told anything of the session. */
   private heardAt = 0;
+  /** Google's last answer in it: it keeps a cache from then on, for that model alone. */
+  private answered = { at: 0, by: "" };
+  /** How often that cache was kept since the last turn, and the clock for the next time. */
+  private warmed = 0;
+  private warmTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly ownPrompt: boolean;
   private readonly directories: string[];
   private readonly instructions: string | null;
@@ -2145,6 +2175,7 @@ export class AgyTransport implements KernelSession {
           return;
         }
         this.queue.push(message);
+        if (this.turn?.quiet) this.interrupt();
         this.drainSteerableQueued();
         // At work on its own, agy takes a message up as it comes.
         if (this.turn?.own && this.asked.size === 0) void this.finish(this.turn, {});
@@ -2748,6 +2779,7 @@ export class AgyTransport implements KernelSession {
     if (priority === "next" && this.hasRunningForegroundTool) return false;
     if (
       turn === null ||
+      turn.quiet ||
       turn.cancelled ||
       turn.prompt === null ||
       !this.open ||
@@ -3375,18 +3407,7 @@ export class AgyTransport implements KernelSession {
       (!interrupted || stoppedInSession) &&
       this.agySession !== null
     ) {
-      this.synced = this.leaf;
-      this.ahead = false;
-      const syncNote: Record<string, unknown> = {
-        type: AGY_SYNC_TYPE,
-        agySessionId: this.agySession,
-        syncedUuid: this.synced,
-        handedOff: this.handedOff,
-      };
-      if (turn.step !== null) syncNote.step = turn.step;
-      if (this.used !== null) syncNote.used = this.used;
-      if (this.size !== null) syncNote.size = this.size;
-      this.storeNote(syncNote);
+      this.noteSynced(turn);
     }
 
     this.swarmWatcher?.checkNow();
@@ -3424,13 +3445,146 @@ export class AgyTransport implements KernelSession {
       };
     }
     this.emitStream(resultMsg);
-    this.emitStream({
-      type: "system",
-      subtype: "session_state_changed",
-      state: "idle",
-    });
+    this.warmed = 0;
+    this.rest(error === null);
     turn.done.resolve();
     this.idleSoon();
+    this.next();
+    void this.tellLowQuota().catch(() => {});
+  }
+
+  /** Puts on record that agy's session has all there is of the conversation. */
+  private noteSynced(turn: ActiveTurn): void {
+    this.synced = this.leaf;
+    this.ahead = false;
+    const syncNote: Record<string, unknown> = {
+      type: AGY_SYNC_TYPE,
+      agySessionId: this.agySession,
+      syncedUuid: this.synced,
+      handedOff: this.handedOff,
+    };
+    if (turn.step !== null) syncNote.step = turn.step;
+    if (this.used !== null) syncNote.used = this.used;
+    if (this.size !== null) syncNote.size = this.size;
+    this.storeNote(syncNote);
+  }
+
+  // --- Left idle: Google's cache kept, a large context compacted ---------------
+
+  /** What is to be asked of agy for a conversation left idle, as the user set it; null for nothing. */
+  private quietRequest(): string | null {
+    const set = this.ctx.host.config ?? {};
+    if (
+      set.keepWarm !== true ||
+      this.approvesAll ||
+      !this.open ||
+      !this.hasActiveConnection ||
+      this.answered.by !== `${this.model} ${this.effort}` ||
+      // To call a request off ends what agy left running: a server, a standing job.
+      this.hasBackgroundWork ||
+      !this.isSessionIdle()
+    ) {
+      return null;
+    }
+    const picked = (key: string, normal: number): number => {
+      const value = set[key];
+      return typeof value === "number" && value >= 0 ? value : normal;
+    };
+    const left = (this.quotaGroup?.buckets ?? []).map((b) => b.remainingFraction * 100);
+    if (Math.min(100, ...left) < picked("keepWarmMinQuota", 15)) return null;
+    const used = this.used ?? 0;
+    if (
+      this.warmed < Math.min(picked("keepWarmPings", 3), 10) &&
+      used >= picked("keepWarmMinTokens", 150_000)
+    ) {
+      return KEEP_WARM_PROMPT;
+    }
+    const most = picked("idleCompactTokens", 280_000);
+    return most > 0 && used >= most ? "/compact" : null;
+  }
+
+  /**
+   * Nothing is under way. The app is told, and ends the process of a conversation
+   * that is not in view; one to be kept warm (`warm`) only once that is over.
+   */
+  private rest(warm: boolean): void {
+    if (this.warmTimer !== null) clearTimeout(this.warmTimer);
+    this.warmTimer = null;
+    const due = this.answered.at + (this.timings.warmAfterMs ?? warmFor(this.model));
+    if (!warm || due <= Date.now() || !this.quietRequest()) {
+      this.emitStream({ type: "system", subtype: "session_state_changed", state: "idle" });
+      return;
+    }
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = null;
+      if (this.turn !== null) return; // It rests again after that.
+      const text = Date.now() - due > WARM_LATE_MS ? null : this.quietRequest();
+      if (text) void this.askQuietly(text);
+      else this.rest(false);
+    }, due - Date.now());
+  }
+
+  /** Asks agy between turns: nothing of it shows but a compaction, and what it took is told apart. */
+  private async askQuietly(text: string): Promise<void> {
+    const { connection, agySession, lastUsed, used } = this;
+    const turn = (this.turn = createTurn(randomUUID()));
+    turn.quiet = true;
+    turn.compacting = text === "/compact";
+    connection!.transport.idle = false;
+    const limit = setTimeout(
+      () => this.interrupt(),
+      this.timings.warmLimitMs * (turn.compacting ? 5 : 1),
+    );
+    try {
+      const before = (await this.readMainCheckpointsAsync()).length;
+      if (!turn.cancelled) {
+        turn.prompt = connection!.request(
+          "session/prompt",
+          { sessionId: agySession, prompt: [{ type: "text", text }] },
+          { timeoutMs: 0 },
+        );
+        const { usage } = await turn.prompt;
+        turn.prompt = null;
+        this.applyUsage(usage);
+        await this.drainNotifications();
+      }
+      // Over its own limit, agy compacts for the shortest of requests as well.
+      const summary = (await this.readMainCheckpointsAsync()).slice(before).at(-1);
+      if (summary) {
+        this.recordCompaction({ trigger: "auto", beforeUsed: used, summary });
+        this.noteSynced(turn);
+      }
+    } catch {
+      // The process ended or Google turned it down: the conversation is as it was.
+    }
+    clearTimeout(limit);
+    this.turn = null;
+    turn.done.resolve();
+    if (this.closed) return;
+    this.emitSubagentUsage({
+      source: "idle",
+      convId: turn.uuid,
+      agentId: turn.compacting ? "idle-compaction" : "keep-warm",
+      agentType: resolveLocalized(
+        turn.compacting
+          ? { en: "Compaction while idle", zh: "闲置时压缩", vi: "Nén khi nhàn rỗi" }
+          : { en: "Cache keep-warm", zh: "缓存保温", vi: "Giữ ấm bộ nhớ đệm" },
+        this.ctx.host.locale,
+      ),
+      usage: new WorkerUsageEntry({
+        stepIndex: 0,
+        inputTokens: turn.inputTokens ?? 0,
+        cacheReadTokens: turn.cacheRead,
+        cacheWriteTokens: turn.cacheWrite,
+        outputTokens: turn.outputTokens ?? 0,
+        reasoningTokens: turn.thought,
+      }),
+    });
+    this.warmed++;
+    // Mostly not from the cache, it was gone: the next would cost in full as well.
+    this.rest(!turn.cancelled && !turn.compacting && turn.cacheRead > (turn.inputTokens ?? 0));
+    this.idleSoon();
+    this.lastUsed = lastUsed; // The user's own use says whose process is ended first.
     this.next();
     void this.tellLowQuota().catch(() => {});
   }
@@ -3446,17 +3600,23 @@ export class AgyTransport implements KernelSession {
     });
   }
 
+  /** The limits of the model in use, as last looked up. */
+  private get quotaGroup(): AgyQuota["groups"][number] | undefined {
+    if (this.runtime.isApiKeyMode) return undefined;
+    const others = /claude|gpt/i;
+    return AgyTransport.quota?.groups.find(
+      ({ name }) => others.test(name) === others.test(this.model ?? ""),
+    );
+  }
+
   /** Tells once of a limit of the model in use that runs out, until it has recovered. */
   private async tellLowQuota(): Promise<void> {
     const now = Date.now();
     if (this.runtime.isApiKeyMode || !this.runtime.quota) return;
     if (now - AgyTransport.quotaLookedUp < QUOTA_LOOKUP_MS) return;
     AgyTransport.quotaLookedUp = now;
-    const quota = await this.runtime.quota().catch(() => null);
-    const others = /claude|gpt/i;
-    const group = quota?.groups.find(
-      ({ name }) => others.test(name) === others.test(this.model ?? ""),
-    );
+    AgyTransport.quota = await this.runtime.quota().catch(() => null);
+    const group = this.quotaGroup;
     for (const bucket of group?.buckets ?? []) {
       const key = `${this.credentialFingerprint}|${bucket.id}`;
       if (bucket.remainingFraction >= LOW_QUOTA) AgyTransport.lowTold.delete(key);
@@ -3731,7 +3891,7 @@ export class AgyTransport implements KernelSession {
     }
     this.handedOff = 0;
     // One agy made by itself is in the middle of a turn: `used` was told since.
-    if (trigger === "manual") {
+    if (this.turn?.compacting) {
       this.used = afterUsed ?? this.used;
       if (this.noted) this.noted = { ...this.noted, parts: [] };
     }
@@ -3824,7 +3984,8 @@ export class AgyTransport implements KernelSession {
     this.abortInFlightMcp();
     if (!this.open && this.starting !== null) {
       this.dropConnection();
-    } else if (this.agySession !== null) {
+    } else if (this.agySession !== null && (!turn.quiet || turn.prompt !== null)) {
+      // With nothing asked, agy may take it for what it is asked next.
       this.connection?.notify("session/cancel", { sessionId: this.agySession });
     }
     // Nothing answers for a turn of agy's own.
@@ -4681,7 +4842,7 @@ export class AgyTransport implements KernelSession {
         return { rewound: true };
       }
       if (this.turn !== null) {
-        if (request.interrupt_if_running !== true) {
+        if (request.interrupt_if_running !== true && !this.turn.quiet) {
           return { rewound: false, error: "A turn is running" };
         }
         dropQueueFrom(0);
@@ -5649,6 +5810,7 @@ export class AgyTransport implements KernelSession {
         : { outcome: { outcome: "selected", optionId: id } };
 
     await this.drainNotifications();
+    if (this.turn?.quiet) return selected(null); // Tracked, the call would count as running for good.
     const update = isRecord(params.toolCall) ? params.toolCall : null;
 
     // Subagent interaction prompt (not a tool approval).
@@ -6106,6 +6268,11 @@ export class AgyTransport implements KernelSession {
       typeof update.toolCallId === "string" &&
       !this.isChildCallId(update.toolCallId) &&
       !this.calls.has(update.toolCallId);
+    if (this.turn?.quiet && !QUIET_UPDATES.has(String(update.sessionUpdate))) {
+      // Asked for no work, it is to do none unseen.
+      if (newCall) this.interrupt();
+      return null;
+    }
     if (
       newCall ||
       update.sessionUpdate === "agent_message_chunk" ||
@@ -6315,7 +6482,10 @@ export class AgyTransport implements KernelSession {
     const beforeSize = this.size;
     const compacting = this.turn?.compacting === true;
     // Of a request, not of a session taken up again.
-    if (isRecord(asRecord(usage._meta).antigravity)) this.noted = undefined;
+    if (isRecord(asRecord(usage._meta).antigravity)) {
+      this.noted = undefined;
+      this.answered = { at: Date.now(), by: `${this.model} ${this.effort}` };
+    }
 
     const rawUsed = toIntOrNull(usage.used);
     if (rawUsed !== null && (rawUsed > 0 || this.used === null)) {
@@ -7169,6 +7339,7 @@ export class AgyTransport implements KernelSession {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    if (this.warmTimer !== null) clearTimeout(this.warmTimer);
     this.swarmWatcher?.dispose();
     this.swarmWatcher = null;
     if (this.bgPollTimer !== null) {

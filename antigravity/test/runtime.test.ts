@@ -341,6 +341,14 @@ describe("package.json manifest", () => {
       schema.autoWarm?.description as LocalizedText,
       "autoWarm.description",
     );
+    // As the transport takes them when they are left alone.
+    const idle = { keepWarm: false, keepWarmPings: 3, keepWarmMinTokens: 150_000, keepWarmMinQuota: 15, idleCompactTokens: 280_000 };
+    for (const [key, normal] of Object.entries(idle)) {
+      expect(schema[key]).toMatchObject({ type: typeof normal, default: normal });
+      for (const part of ["group", "title", "description"]) {
+        assertTrilingualClean(schema[key]![part] as LocalizedText, `${key}.${part}`);
+      }
+    }
   });
 });
 
