@@ -140,6 +140,7 @@ export type AntigravityRuntimeLike = Pick<
   handleCliConfigChanged?: () => void;
   handleAddonsChanged?: () => Promise<void>;
   syncAddons?: () => Promise<string>;
+  updateAddon?: (name: string) => Promise<string>;
 };
 
 export interface CreateAntigravityKernelOptions {
@@ -314,6 +315,20 @@ export function createAntigravityKernel(
     ): Promise<PluginActionResult> {
       const rt = ensureRuntime(ctx);
       try {
+        // The app's own card of an add-on asks for it by this id too.
+        if (actionId.startsWith("updateAddon:")) {
+          const name = actionId.slice("updateAddon:".length);
+          const version = await rt.updateAddon!(name);
+          return {
+            ok: true,
+            message: t(
+              `Updated ${name} to ${version}. New conversations use it.`,
+              `${name} 已更新到 ${version}，新对话会用上。`,
+              `Đã cập nhật ${name} lên ${version}. Cuộc trò chuyện mới sẽ dùng bản này.`,
+            ),
+            refreshStatus: true,
+          };
+        }
         switch (actionId) {
           case "install":
           case "update": {

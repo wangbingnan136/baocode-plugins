@@ -786,6 +786,7 @@ export interface AgyRuntimeOptions {
     | Promise<Record<string, string | undefined>>
     | Record<string, string | undefined>;
   release?: AgyRelease;
+  fetchFn?: typeof fetch;
   feed?: string;
   downloadsPrefix?: string;
   remoteProbeTimeoutMs?: number;
@@ -887,6 +888,8 @@ export class AgyRuntimeManager {
   private installInFlight: Promise<AgyBuild> | null = null;
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
+  /** The version each one's repository has, once it was asked. */
+  private readonly addonLatest = new Map<string, string>();
   private addonSync = Promise.resolve("");
   /** Settles once agy is installing none; [addonStop] makes it stop. */
   private addonsDone: Promise<unknown> = Promise.resolve();
@@ -1303,9 +1306,7 @@ export class AgyRuntimeManager {
    * the app's own is written out as agy has them. The plugins in `~/.gemini`
    * are those of the user's Antigravity, which is kept apart from this one:
    * not looked at. Returns the names ready to load, for matching a spare.
-   *
-   * shortcut: a copy installed here stays at its version until switched off
-   * and on; install again once in a while if people ask.
+   * A copy installed here stays at its version until [updateAddon].
    */
   syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
@@ -1379,6 +1380,47 @@ export class AgyRuntimeManager {
       this.ctx.log("warn", `Add-on ${name} not installed: ${String(error)}`);
     }
     this.emitStatus();
+  }
+
+  private addonVersion(name: string): string | null {
+    return this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version ?? null;
+  }
+
+  /** Asks the repositories of the add-ons here for their version, past those that fail. */
+  async checkAddons(): Promise<void> {
+    await Promise.all(
+      this.addons.map(async ([name, source]) => {
+        if (typeof source !== "string" || !this.addonVersion(name)) return;
+        const url = `${source.replace("//github.com/", "//raw.githubusercontent.com/")}/HEAD/plugin.json`;
+        try {
+          const response = await (this.options.fetchFn ?? fetch)(url, {
+            proxy: resolveProxyUrl(this.ctx.proxyEnv, url),
+            signal: AbortSignal.timeout(10_000),
+          } as RequestInit);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const { version } = (await response.json()) as { version?: unknown };
+          if (typeof version === "string") this.addonLatest.set(name, version);
+        } catch (error) {
+          this.ctx.log("warn", `No version of add-on ${name} to compare: ${String(error)}`);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Has agy install the add-on `name` over the one here: agy swaps it in
+   * whole, or leaves the old one there. New conversations have it.
+   */
+  async updateAddon(name: string): Promise<string> {
+    const source = this.wantedAddons.get(name);
+    if (typeof source !== "string") throw new AgyUnavailable(`No add-on ${name} is on`);
+    if (this.addonInstalls.get(name) !== null) {
+      this.addonsDone = Promise.all([this.addonsDone, this.installAddon(name, source)]);
+    }
+    await this.addonsDone;
+    const failed = this.addonInstalls.get(name);
+    if (failed) throw new AgyUnavailable(failed);
+    return this.addonVersion(name) ?? "?";
   }
 
   /** The app switched an add-on on or off: the next conversation has it so. */
@@ -4112,11 +4154,17 @@ export class AgyRuntimeManager {
       apiBaseUrl: this.apiBaseUrl,
       addons: this.addons
         .filter(([, addon]) => typeof addon === "string")
-        .map(([name]) => ({
-          name,
-          version: this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version ?? null,
-          error: this.addonInstalls.get(name) ?? null,
-        })),
+        .map(([name]) => {
+          const version = this.addonVersion(name);
+          const latest = this.addonLatest.get(name);
+          return {
+            name,
+            version,
+            latest: version && latest && Bun.semver.order(latest, version) > 0 ? latest : null,
+            updating: version !== null && this.addonInstalls.get(name) === null,
+            error: this.addonInstalls.get(name) ?? null,
+          };
+        }),
       now: this.now(),
     };
   }
@@ -4145,11 +4193,11 @@ export class AgyRuntimeManager {
         }
       }
       if (opts?.refresh) {
-        try {
-          await this.latestVersion(undefined, { silent: true });
-        } catch {
+        await Promise.all([
           // Offline: keep installed version only.
-        }
+          this.latestVersion(undefined, { silent: true }).catch(() => {}),
+          this.checkAddons(),
+        ]);
       }
     }
     return buildAgyStatusPanel(this.statusState);
