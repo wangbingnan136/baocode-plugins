@@ -29,7 +29,7 @@ import {
   AcpError,
   formatAcpMcpServers,
 } from "@baocode/kernel-acp";
-import { startLocalMcpEndpoint } from "@baocode/kernel-sdk";
+import { resolveLocalized, startLocalMcpEndpoint } from "@baocode/kernel-sdk";
 import type {
   AuxiliaryPromptParams,
   CredentialSyncResult,
@@ -40,6 +40,7 @@ import type {
   KernelSessionContext,
   KernelTurn,
   LocalMcpEndpoint,
+  LocalizedText,
   McpHttpServerConfig,
   SessionEmitter,
 } from "@baocode/kernel-sdk";
@@ -49,6 +50,10 @@ import {
   type AgyFailoverErrorKind,
 } from "./accounts.ts";
 import { agyContextUsage, agyTokens } from "./context.ts";
+import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
+import { antigravityPoolName, type AgyQuota } from "./cli.ts";
+import { explained } from "./failures.ts";
+import { formatQuotaWindowLabel } from "./status.ts";
 import { maskEmail } from "./credentials.ts";
 import {
   AgyUnavailable,
@@ -163,6 +168,15 @@ Writing style:
 /** Default BaoCode chat formatting/citation prompt appended when omitted. */
 export const DEFAULT_APPENDED_SYSTEM_PROMPT = `${CITING_CODE}\n\n${FILE_LINKS}\n\n${FORMATTING}`;
 
+/** Left to itself Gemini works for minutes without a word to the user. */
+const STAGE_UPDATES = `<progress_updates>
+Keep the user posted while you work, in the chat and in their language: before your first tool call, one sentence on what you do first and why; after a finding that matters, a change of course or a few steps, one or two on what came of it and what is next. These are not your final answer: go on working in the same turn. Do not tell every command, and do not leave the news to your thinking, tool summaries or files. Where the user's own instructions say when to report, those hold.
+</progress_updates>`;
+
+/** Below this share left a limit is told of, looked up this often at most. */
+const LOW_QUOTA = 0.2;
+const QUOTA_LOOKUP_MS = 10 * 60 * 1000;
+
 const PLAN_PRESENTED_FALLBACK =
   "Your plan is now shown to the user, who will start it or say what " +
   "should change in their next message. End your turn here without " +
@@ -269,6 +283,7 @@ export interface AgyTransportTimings {
   swarmPollIntervalMs?: number;
   ownTurnPollMs?: number;
   ownTurnQuietMs?: number;
+  stallAfterMs?: number;
 }
 
 export interface ResolvedAgyTransportTimings {
@@ -292,6 +307,7 @@ export interface ResolvedAgyTransportTimings {
   swarmPollIntervalMs: number;
   ownTurnPollMs: number;
   ownTurnQuietMs: number;
+  stallAfterMs: number;
 }
 
 export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
@@ -315,6 +331,7 @@ export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
   swarmPollIntervalMs: 1200,
   ownTurnPollMs: 400,
   ownTurnQuietMs: 3 * 60 * 1000,
+  stallAfterMs: 5 * 60 * 1000,
 };
 
 // --- Small helpers -----------------------------------------------------------
@@ -329,6 +346,12 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** A context size of the app's picker (`786K`) in tokens; null for the default. */
+function contextTokens(id: unknown): number | null {
+  const [, number, unit] = /^(\d+)(K?)$/i.exec(String(id)) ?? [];
+  return number ? Number(number) * (unit ? 1000 : 1) : null;
 }
 
 function trimmedString(value: unknown): string | null {
@@ -1308,7 +1331,10 @@ export class AgyTransportConnection {
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
   version(): Promise<string | null>;
-  start(cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport>;
+  start(
+    cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyAcpTransport>;
   warm(): void | Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
   syncCredentials?(): Promise<CredentialSyncResult>;
@@ -1330,6 +1356,7 @@ export interface AgyTransportRuntime {
   readonly brainDir?: string | null;
   readonly addonServers?: readonly string[];
   readonly addonInstructions?: readonly string[];
+  quota?(): Promise<AgyQuota>;
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -1703,6 +1730,14 @@ export type ControlOutcome =
 export class AgyTransport implements KernelSession {
   /** Open transports keyed by conversation `sessionId`. */
   static readonly running = new Map<string, AgyTransport>();
+  /** When the quota was last looked up, and the limits told to be low, over all conversations. */
+  private static quotaLookedUp = 0;
+  private static readonly lowTold = new Set<string>();
+
+  /** For tests, which do not wait for it to be due. */
+  static forgetQuotaLookup(): void {
+    AgyTransport.quotaLookedUp = 0;
+  }
 
   /** Last command catalog reported by any Antigravity ACP session in this process. */
   private static cachedCommands: Record<string, unknown>[] = [];
@@ -1742,7 +1777,12 @@ export class AgyTransport implements KernelSession {
   private readonly cwd: string;
   private readonly persist: boolean;
   private readonly approvesAll: boolean;
-  private readonly autocompact: number | null;
+  /** Where the user wants the conversation compacted, in tokens; null leaves it to Google. */
+  private autocompact: number | null;
+  /** What agy noted of the context with its last request; undefined until looked up. */
+  private noted: AgyContextRecord | null | undefined;
+  /** When agy last told anything of the session. */
+  private heardAt = 0;
   private readonly ownPrompt: boolean;
   private readonly directories: string[];
   private readonly instructions: string | null;
@@ -2504,6 +2544,7 @@ export class AgyTransport implements KernelSession {
       case "set_model": {
         const raw = request.model;
         if (typeof raw === "string" && raw.length > 0 && raw !== "default") {
+          if (raw !== this.model) this.noted = null;
           this.model = raw;
         }
         const outcome = ok();
@@ -2515,6 +2556,15 @@ export class AgyTransport implements KernelSession {
         if (typeof settings.effortLevel === "string") {
           this.effort = settings.effortLevel;
           void this.applyOption("thought_level", this.effort);
+        }
+        if ("contextSize" in settings) {
+          const picked = contextTokens(settings.contextSize);
+          if (picked !== this.autocompact) {
+            this.autocompact = picked;
+            this.noted = null;
+            // agy takes it from its environment, as it does the proxy.
+            this.recycleForProxyChange();
+          }
         }
         return ok();
       }
@@ -3033,7 +3083,8 @@ export class AgyTransport implements KernelSession {
               });
             }
           }
-          stopWatching = this.watchRetries();
+          const watches = [this.watchRetries(), this.watchSilence()];
+          stopWatching = () => watches.forEach((stop) => stop());
           this.ahead = true;
           turn.prompt = this.connection.request(
             "session/prompt",
@@ -3274,6 +3325,7 @@ export class AgyTransport implements KernelSession {
   ): Promise<void> {
     if (turn.ending) return;
     turn.ending = true;
+    this.noted = undefined;
     await this.drainNotifications();
     if (this.closed) {
       this.turn = null;
@@ -3365,7 +3417,7 @@ export class AgyTransport implements KernelSession {
             reasoning_tokens: turn.thought,
           },
     };
-    if (error !== null) resultMsg.result = error;
+    if (error !== null) resultMsg.result = explained(error, this.ctx.host.locale);
     if (this.model !== null) {
       resultMsg.modelUsage = {
         [this.model]: this.size !== null ? { contextWindow: this.size } : {},
@@ -3380,6 +3432,72 @@ export class AgyTransport implements KernelSession {
     turn.done.resolve();
     this.idleSoon();
     this.next();
+    void this.tellLowQuota().catch(() => {});
+  }
+
+  /** A line in the chat, for as long as it is open. */
+  private tellUser(text: LocalizedText): void {
+    this.emitStream({
+      type: "system",
+      subtype: "informational",
+      level: "notice",
+      content: resolveLocalized(text, this.ctx.host.locale),
+      uuid: randomUUID(),
+    });
+  }
+
+  /** Tells once of a limit of the model in use that runs out, until it has recovered. */
+  private async tellLowQuota(): Promise<void> {
+    const now = Date.now();
+    if (this.runtime.isApiKeyMode || !this.runtime.quota) return;
+    if (now - AgyTransport.quotaLookedUp < QUOTA_LOOKUP_MS) return;
+    AgyTransport.quotaLookedUp = now;
+    const quota = await this.runtime.quota().catch(() => null);
+    const others = /claude|gpt/i;
+    const group = quota?.groups.find(
+      ({ name }) => others.test(name) === others.test(this.model ?? ""),
+    );
+    for (const bucket of group?.buckets ?? []) {
+      const key = `${this.credentialFingerprint}|${bucket.id}`;
+      if (bucket.remainingFraction >= LOW_QUOTA) AgyTransport.lowTold.delete(key);
+      else if (!AgyTransport.lowTold.has(key)) {
+        AgyTransport.lowTold.add(key);
+        const locale = this.ctx.host.locale.replaceAll("_", "-");
+        const of = `${antigravityPoolName(group!.name)} · ${resolveLocalized(formatQuotaWindowLabel(bucket), locale)}`;
+        const left = `${Math.round(bucket.remainingFraction * 100)}%`;
+        const at = bucket.resetTime?.toLocaleString(locale, {
+          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+        });
+        this.tellUser({
+          en: `Quota running low: ${left} left of ${of}${at ? `, back in full at ${at}` : ""}.`,
+          zh: `额度快用完了：${of} 只剩 ${left}${at ? `，${at} 恢复` : ""}。`,
+          vi: `Hạn mức sắp hết: ${of} chỉ còn ${left}${at ? `, đặt lại lúc ${at}` : ""}.`,
+        });
+      }
+    }
+  }
+
+  /**
+   * Tells once in a turn that nothing has come of it for long, with nothing in
+   * sight that it waits for. Until the returned function is called.
+   */
+  private watchSilence(): () => void {
+    const { stallAfterMs } = this.timings;
+    this.heardAt = Date.now();
+    const timer = setInterval(() => {
+      if (this.asked.size > 0 || this.hasBackgroundWork || this.hasRunningForegroundTool) {
+        this.heardAt = Date.now();
+      }
+      if (Date.now() - this.heardAt < stallAfterMs) return;
+      clearInterval(timer);
+      const minutes = Math.round(stallAfterMs / 60_000);
+      this.tellUser({
+        en: `Nothing has come from Google for ${minutes} minutes: the model may still be thinking, or the request is stuck. agy waits up to 10 minutes and then tries again; to go on sooner, stop and send the message again.`,
+        zh: `已经 ${minutes} 分钟没有新进展：模型可能还在想，也可能请求卡住了。agy 最多等 10 分钟会自己重试；不想等的话，点停止再重发。`,
+        vi: `Đã ${minutes} phút không có gì mới: mô hình có thể vẫn đang nghĩ, hoặc yêu cầu bị kẹt. agy đợi tối đa 10 phút rồi tự thử lại; muốn nhanh hơn, hãy dừng và gửi lại.`,
+      });
+    }, stallAfterMs / 10);
+    return () => clearInterval(timer);
   }
 
   private static isSystemReminderText(text: string): boolean {
@@ -3587,6 +3705,7 @@ export class AgyTransport implements KernelSession {
     summary: string | null;
   }): void {
     const { trigger, beforeUsed, summary } = params;
+    const window = this.compactsAt ?? this.size;
     let afterUsed: number | null = null;
     if (beforeUsed !== null && beforeUsed > 0 && summary !== null) {
       const breakdown = this.computeContextUsage(beforeUsed);
@@ -3611,8 +3730,10 @@ export class AgyTransport implements KernelSession {
       }
     }
     this.handedOff = 0;
-    if (afterUsed !== null) {
-      this.used = afterUsed;
+    // One agy made by itself is in the middle of a turn: `used` was told since.
+    if (trigger === "manual") {
+      this.used = afterUsed ?? this.used;
+      if (this.noted) this.noted = { ...this.noted, parts: [] };
     }
 
     let boundaryUuid: string | null = null;
@@ -3621,9 +3742,7 @@ export class AgyTransport implements KernelSession {
       if (beforeUsed !== null && beforeUsed > 0) {
         compactMetadata.preTokens = beforeUsed;
       }
-      if (this.size !== null && this.size > 0) {
-        compactMetadata.contextWindow = this.size;
-      }
+      if (window) compactMetadata.contextWindow = window;
       const boundary = this.storeAppend({
         type: "system",
         subtype: "compact_boundary",
@@ -3652,9 +3771,7 @@ export class AgyTransport implements KernelSession {
     if (afterUsed !== null) {
       compactMeta.post_tokens = afterUsed;
     }
-    if (this.size !== null && this.size > 0) {
-      compactMeta.context_window = this.size;
-    }
+    if (window) compactMeta.context_window = window;
     this.emitStream({
       type: "system",
       subtype: "compact_boundary",
@@ -4781,6 +4898,7 @@ export class AgyTransport implements KernelSession {
     // On a project of another machine agy is to use the `remote` tools alone.
     const transport = await this.runtime.start(this.cwd, {
       addons: !this.disablesBuiltinTools,
+      compactAt: this.autocompact,
     });
     if (startAborted()) abortStart(transport);
     const connection = new AgyTransportConnection(transport, {
@@ -4923,6 +5041,10 @@ export class AgyTransport implements KernelSession {
     ];
     if (this.instructions) parts.push(this.instructions);
     parts.push(...(this.runtime.addonInstructions ?? []));
+    // A bot passes on all it is told: there the reply alone counts.
+    if (this.ctx.host.config?.stageUpdates !== false && !this.approvesAll) {
+      parts.push(STAGE_UPDATES);
+    }
     if (briefText) parts.push(briefText);
     parts.push(
       "Notes from BaoCode, the app you run in, come in <system-reminder> " +
@@ -5927,6 +6049,7 @@ export class AgyTransport implements KernelSession {
     params: Record<string, unknown>,
   ): void {
     if (this.closed || this.connection !== connection) return;
+    this.heardAt = Date.now();
     if (this.notificationDrain !== null) {
       this.pendingNotifications.push({ connection, method, params });
       return;
@@ -6148,17 +6271,35 @@ export class AgyTransport implements KernelSession {
 
   // --- Context usage & commands ----------------------------------------------
 
+  /** In tokens: as agy noted with its last request, until there is one as the user picked. */
+  private get compactsAt(): number | null {
+    if (this.noted === undefined) {
+      this.cachedUsageKey = null;
+      this.noted =
+        this.brainDir && this.agySession && isSafeSegment(this.agySession)
+          ? readContextRecord(
+              join(dirname(this.brainDir), "conversations", `${this.agySession}.db`),
+            )
+          : null;
+    }
+    if (this.noted || this.autocompact === null) return this.noted?.limit ?? null;
+    return Math.min(this.autocompact, this.size ?? this.autocompact);
+  }
+
   private computeContextUsage(usedOverride?: number): Record<string, unknown> {
     const effectiveUsed = usedOverride ?? this.used ?? 0;
     const effectiveSize = this.size ?? this.autocompact ?? 0;
+    const limit = this.compactsAt;
     const brief = this.toldBrief ?? this.currentBrief ?? { files: [], skills: [] };
-    const key = `${effectiveUsed}|${effectiveSize}|${this.handedOff}|${this.chain.length}|${this.leaf ?? ""}|${briefSignature(brief)}`;
+    const key = `${effectiveUsed}|${effectiveSize}|${limit}|${this.handedOff}|${this.chain.length}|${this.leaf ?? ""}|${briefSignature(brief)}`;
     if (this.cachedUsage !== null && this.cachedUsageKey === key) {
       return this.cachedUsage;
     }
     const result = agyContextUsage({
       used: effectiveUsed,
       size: effectiveSize,
+      limit,
+      parts: this.noted?.parts,
       brief,
       chain: this.chain,
       handedOff: this.handedOff,
@@ -6173,6 +6314,8 @@ export class AgyTransport implements KernelSession {
     const beforeUsed = this.used;
     const beforeSize = this.size;
     const compacting = this.turn?.compacting === true;
+    // Of a request, not of a session taken up again.
+    if (isRecord(asRecord(usage._meta).antigravity)) this.noted = undefined;
 
     const rawUsed = toIntOrNull(usage.used);
     if (rawUsed !== null && (rawUsed > 0 || this.used === null)) {

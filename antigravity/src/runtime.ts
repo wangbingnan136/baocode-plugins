@@ -868,6 +868,8 @@ export class AgyRuntimeManager {
   private pendingPrune = false;
   private spare: AgyProcessTransport | null = null;
   private spareAddons = "";
+  /** Where the next conversation is compacted, most likely: as the last one was. */
+  private compactAt: number | null = null;
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
@@ -1941,7 +1943,10 @@ export class AgyRuntimeManager {
    * `addons: false` leaves the add-ons out: their tools work on this machine's
    * files, not on those of the one the conversation is about.
    */
-  async start(cwd: string, opts?: { addons?: boolean }): Promise<AgyProcessTransport> {
+  async start(
+    cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyProcessTransport> {
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
       throw new AgyUnavailable(`The folder ${cwd} is gone`);
     }
@@ -1958,8 +1963,13 @@ export class AgyRuntimeManager {
     this.evictIfNeeded();
     const available = await this.syncAddons();
     const addons = opts?.addons === false ? "" : available;
+    // agy takes it from its environment: a spare for another one is of no use.
+    const compactAt = opts?.compactAt ?? null;
+    const asBefore = compactAt === this.compactAt;
+    if (!asBefore) this.dropSpare();
+    this.compactAt = compactAt;
     // One still warming up is ahead of any started now: Google is asked already.
-    if (addons === available && this.warmInFlight) {
+    if (asBefore && addons === available && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
     }
     // Local tools can appear or disappear without a settings change.
@@ -1971,7 +1981,7 @@ export class AgyRuntimeManager {
       if (this.autoWarm) this.warm();
       return spare;
     }
-    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons });
+    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons, compactAt });
     if (this.autoWarm) this.warm();
     return transport;
   }
@@ -2060,6 +2070,7 @@ export class AgyRuntimeManager {
       sync?: boolean;
       geminiDir?: string;
       addons?: boolean;
+      compactAt?: number | null;
     },
   ): Promise<AgyProcessTransport> {
     const resolvedEnv = opts?.env ?? (await this.runEnvironment());
@@ -2079,7 +2090,8 @@ export class AgyRuntimeManager {
       const geminiDir = opts?.geminiDir ?? this.home;
       await mkdir(geminiDir, { recursive: true });
       await this.syncProviderSettings(geminiDir);
-      const given = opts?.processEnvironment ?? resolvedEnv;
+      const given = { ...(opts?.processEnvironment ?? resolvedEnv) };
+      if (opts?.compactAt) given.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(opts.compactAt);
       const processEnv = opts?.addons ? this.withAddonPaths(given) : given;
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
@@ -2207,7 +2219,11 @@ export class AgyRuntimeManager {
         await mkdir(this.home, { recursive: true });
         const addons = await this.syncAddons();
         if (generation !== this.spareGeneration) return;
-        const transport = await this.launch(this.home, { sync: false, addons: !!addons });
+        const transport = await this.launch(this.home, {
+          sync: false,
+          addons: !!addons,
+          compactAt: this.compactAt,
+        });
         const connection = this.queryConnection(transport);
         try {
           await connection.request("initialize", AGY_HELLO, {

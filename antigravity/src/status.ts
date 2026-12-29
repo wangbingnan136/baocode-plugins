@@ -82,6 +82,15 @@ function formatEffortLabel(effort: string): string {
 }
 
 /** Converts Antigravity models into the Wire Protocol v2 `ModelListResult`. */
+/** Where a conversation is compacted; the first is picked while the user has not. */
+const CONTEXT_SIZES: KernelOption[] = [
+  { id: "default", label: "Default", description: "Compacted where Google has it" },
+  { id: "256K", label: "256K", description: "Compacted early: spares the quota" },
+  { id: "512K", label: "512K", description: "Half of what Gemini holds" },
+  { id: "786K", label: "786K", description: "Compacted late: takes more quota" },
+  { id: "900K", label: "900K", description: "Nearly all Gemini holds: takes the most quota" },
+];
+
 export function toModelListResult(
   models: readonly AgyModel[],
   account?: string | null,
@@ -101,6 +110,7 @@ export function toModelListResult(
     models: options,
     effortsByModel,
     defaultEfforts: [],
+    defaultContexts: CONTEXT_SIZES,
     account: account ?? null,
   };
 }
@@ -763,9 +773,9 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
         id: "quota",
         title: t("Plan usage", "套餐用量", "Mức sử dụng gói"),
         subtitle: t(
-          "Runs the official CLI's local /usage command with zero model calls or token cost. Results are cached locally and refreshed only on demand.",
-          "调用官方 CLI 内置的本地 /usage 指令查询配额，不触发模型推理、不消耗 token。结果缓存于本地，仅按需刷新。",
-          "Chạy lệnh cục bộ /usage của CLI chính thức, không gọi mô hình hay tốn token. Kết quả được lưu đệm và chỉ làm mới theo yêu cầu.",
+          "Runs the official CLI's local /usage command with zero model calls or token cost. Results are cached locally, and refreshed on demand or after a reply, every ten minutes at most.",
+          "调用官方 CLI 内置的本地 /usage 指令查询配额，不触发模型推理、不消耗 token。结果缓存于本地，手动刷新，或在回复结束后刷新（最多每十分钟一次）。",
+          "Chạy lệnh cục bộ /usage của CLI chính thức, không gọi mô hình hay tốn token. Kết quả được lưu đệm, làm mới theo yêu cầu hoặc sau một câu trả lời, nhiều nhất mười phút một lần.",
         ),
         ...(snapshot ? { quotaGroups: snapshot.groups } : {}),
         rows: quotaRows,

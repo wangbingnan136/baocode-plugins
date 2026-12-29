@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
@@ -245,8 +246,15 @@ class FakeRuntime implements AgyTransportRuntime {
   addonServers: string[] = [];
   addonInstructions: string[] = [];
 
-  async start(_cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport> {
+  readonly compactAt: (number | null | undefined)[] = [];
+  quota?: AgyTransportRuntime["quota"];
+
+  async start(
+    _cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyAcpTransport> {
     this.withAddons.push(opts?.addons);
+    this.compactAt.push(opts?.compactAt);
     const agent = this.makeAgent();
     this.started.push(agent);
     return agent;
@@ -5834,6 +5842,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   function harnessOf(
     rt: AgyTransportRuntime,
     host: Partial<Parameters<typeof createHostAndSessionCtx>[0]> = {},
+    timings: AgyTransportTimings = {},
   ) {
     const { ctx, stream, onStream, storeNotes } = createHostAndSessionCtx({
       root,
@@ -5844,7 +5853,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const transport = new AgyTransport(ctx, {
       runtime: rt,
       brainDir,
-      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10, ownTurnPollMs: 10, ownTurnQuietMs: 1_500 },
+      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10, ownTurnPollMs: 10, ownTurnQuietMs: 1_500, ...timings },
     });
     const texts = () =>
       stream
@@ -6067,7 +6076,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
     const gone = await h.send("one");
     expect(gone.is_error).toBe(true);
-    expect(gone.result).toBe("You have exhausted your quota on this model.");
+    expect(gone.result).toBe(
+      "You have exhausted your quota on this model.\n\n" +
+        "The quota is used up: wait until it resets, or go on with another model or account.",
+    );
     expect(texts()).toEqual(["Let me look."]);
 
     // With more after it, it was the model's own. agy's session has the turn
@@ -6180,6 +6192,148 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(prompts[1]).toEndWith("END");
     const file = /in (\S+message-1\.md)/.exec(prompts[1]!)![1]!;
     expect(readFileSync(file, "utf8")).toBe(`START ${"长".repeat(100_000)} END`);
+    await transport.end();
+  });
+
+  /** agy's own note of the context, as it leaves it in the conversation's database. */
+  function noteContext(limit: number, tools: number, messages: number): void {
+    const varint = (n: number): number[] => (n < 128 ? [n] : [(n % 128) | 128, ...varint(Math.floor(n / 128))]);
+    const num = (no: number, n: number) => [...varint(no * 8), ...varint(n)];
+    const msg = (no: number, ...body: number[][]) => [...varint(no * 8 + 2), ...varint(body.flat().length), ...body.flat()];
+    const part = (name: string, tokens: number) => msg(1, msg(1, [...Buffer.from(name)]), num(4, tokens));
+    mkdirSync(join(root, "conversations"), { recursive: true });
+    const db = new Database(join(root, "conversations", "agy-1.db"));
+    db.run("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+    db.query("INSERT INTO gen_metadata (data) VALUES (?)").run(Buffer.from(
+      msg(1, msg(9, msg(10, msg(3, part("Tools", tools), part("Chat Messages", messages)), num(4, limit)))),
+    ));
+    db.close();
+  }
+
+  test("the context is told against where agy compacts it, and that is the user's to pick", async () => {
+    let used = 0;
+    const agents = () =>
+      new FakeAcpTransport(async (agent, method, params) => {
+        if (method === "session/prompt") {
+          noteContext(rt.compactAt.at(-1) ?? 512_000, 100, used - 100);
+          agent.say("agy-1", {
+            sessionUpdate: "usage_update", used, size: 1_048_576,
+            _meta: { antigravity: { turnUsage: { inputTokens: used } } },
+          });
+        }
+        return defaultAgent()(agent, method, params);
+      });
+    const rt: FakeRuntime = new FakeRuntime(agents);
+    const { h, stream, transport } = harnessOf(rt);
+    const usage = () => stream.findLast((m) => m.subtype === "context_usage")!.usage as Record<string, unknown>;
+    used = 1_000;
+    await h.send("one");
+    expect(rt.compactAt).toEqual([null]);
+    expect(usage()).toMatchObject({ maxTokens: 512_000, rawMaxTokens: 1_048_576, autoCompactThreshold: 512_000 });
+    expect(usage().categories).toEqual([
+      { name: "Messages", tokens: 900, kind: "used" },
+      { name: "System tools", tokens: 100, kind: "used" },
+      { name: "Free space", tokens: 511_000, kind: "free" },
+    ]);
+
+    // Picked: agy is started anew for the next message, and told at once.
+    await h.control("apply_flag_settings", { settings: { contextSize: "786K" } });
+    expect((await h.control("get_context_usage")).response).toMatchObject({ maxTokens: 786_000 });
+    used = 2_000;
+    await h.send("two");
+    expect(rt.compactAt).toEqual([null, 786_000]);
+    expect(usage()).toMatchObject({ totalTokens: 2_000, maxTokens: 786_000 });
+    await h.control("apply_flag_settings", { settings: { contextSize: "786K", effortLevel: "low" } });
+    await h.send("three");
+    expect(rt.compactAt).toHaveLength(2);
+    await h.control("apply_flag_settings", { settings: { contextSize: "default" } });
+    used = 3_000;
+    await h.send("four");
+    expect(rt.compactAt).toEqual([null, 786_000, null]);
+    expect(usage()).toMatchObject({ maxTokens: 512_000 });
+    await transport.end();
+
+    const picked = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const other = harnessOf(picked, { autocompact: 256_000 });
+    await other.h.send("one");
+    expect(picked.compactAt).toEqual([256_000]);
+    await other.transport.end();
+  });
+
+  test("a word to the user while it works, unless they or a bot want none", async () => {
+    const appended = async (host: Parameters<typeof harnessOf>[1]) => {
+      const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+      const { h, transport } = harnessOf(rt, host);
+      await h.send("go");
+      await transport.end();
+      return JSON.stringify(rt.started[0]!.requests.find((r) => r.method === "session/new")!.params._meta);
+    };
+    expect(await appended({})).toContain("<progress_updates>");
+    expect(await appended({ config: { stageUpdates: false } })).not.toContain("<progress_updates>");
+    expect(await appended({ approvesAll: true })).not.toContain("<progress_updates>");
+  });
+
+  test("a limit that runs out is told once, until it has recovered", async () => {
+    const lines = (stream: Record<string, unknown>[]) =>
+      stream.filter((m) => m.subtype === "informational").map((m) => m.content as string);
+    let left = 0.18;
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const bucket = (id: string, remainingFraction: number) => ({
+      id, window: "5h", name: id, remainingFraction, resetTime: null, description: null,
+    });
+    let lookups = 0;
+    rt.quota = async () => ({
+      groups: [
+        { name: "Gemini Models", description: null, buckets: [bucket("gemini-5h", left)] },
+        { name: "Claude and GPT models", description: null, buckets: [bucket("3p-5h", 0.01)] },
+      ],
+      fetchedAt: new Date(), description: `${++lookups}`,
+    });
+    const { h, stream, transport } = harnessOf(rt);
+    const turn = async (at: number) => {
+      AgyTransport.forgetQuotaLookup();
+      left = at;
+      await h.send("go");
+      await new Promise((r) => setTimeout(r, 20));
+      return lines(stream).length;
+    };
+    expect(await turn(0.18)).toBe(1);
+    expect(lines(stream)[0]).toBe("Quota running low: 18% left of Gemini · 5 hours.");
+    await h.send("not looked up again so soon");
+    expect(lookups).toBe(1);
+    expect(await turn(0.1)).toBe(1);
+    expect(await turn(0.9)).toBe(1);
+    expect(await turn(0.15)).toBe(2);
+    await transport.end();
+  });
+
+  test("silence is told of once, but not while something runs or waits for the user", async () => {
+    let answer!: () => void;
+    let step: "ask" | "silent" = "ask";
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method === "session/prompt" && step === "ask") {
+        const call = { toolCallId: "c1", name: "run_command", kind: "execute", rawInput: { CommandLine: "sleep" } };
+        agent.say("agy-1", { sessionUpdate: "tool_call", status: "in_progress", ...call });
+        await new Promise((r) => setTimeout(r, 250));
+        agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed" });
+      } else if (method === "session/prompt") {
+        await new Promise<void>((r) => { answer = r; });
+      }
+      return defaultAgent()(agent, method, params);
+    }));
+    const { h, stream, transport } = harnessOf(rt, {}, { stallAfterMs: 100 });
+    const told = () => stream.filter((m) => m.subtype === "informational");
+    await h.send("a long command");
+    expect(told()).toEqual([]);
+    step = "silent";
+    const done = h.send("nothing comes");
+    await waitFor(() => told().length === 1);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(told()).toHaveLength(1);
+    answer();
+    await done;
+    await new Promise((r) => setTimeout(r, 250));
+    expect(told()).toHaveLength(1);
     await transport.end();
   });
 });

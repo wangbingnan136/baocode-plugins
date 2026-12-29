@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-antigravity",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "BaoCode kernel plugin for Google Antigravity CLI (ACP)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -42,6 +42,7 @@
       "mode",
       "permission",
       "effort",
+      "contextSize",
       "commands",
       "context",
       "usage",
@@ -196,6 +197,20 @@
           "vi": "Tự động phát hiện và dùng lại CLI agy / antigravity đã cài trên máy thay vì tải bản quản lý riêng. Nếu chưa đặt, chỉ dùng khi mới hơn bản đó."
         },
         "default": false
+      },
+      "stageUpdates": {
+        "type": "boolean",
+        "title": {
+          "en": "Progress updates",
+          "zh": "阶段汇报",
+          "vi": "Báo cáo tiến độ"
+        },
+        "description": {
+          "en": "Have Antigravity say in a sentence or two what it is doing and what it found while it works. For new conversations.",
+          "zh": "让 Antigravity 在干活途中用一两句话说明正在做什么、发现了什么。对新对话生效。",
+          "vi": "Để Antigravity nói ngắn gọn đang làm gì và tìm thấy gì trong lúc làm việc. Áp dụng cho cuộc trò chuyện mới."
+        },
+        "default": true
       },
       "autoWarm": {
         "type": "boolean",

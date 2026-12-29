@@ -264,7 +264,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.8");
+    expect(pkg.version).toBe("0.1.9");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -293,6 +293,7 @@ describe("package.json manifest", () => {
       "mode",
       "permission",
       "effort",
+      "contextSize",
       "commands",
       "context",
       "usage",
@@ -2039,6 +2040,39 @@ describe("context", () => {
     expect(scaled.messageBreakdown.userMessageTokens).toBeLessThanOrEqual(100);
   });
 
+  test("agyContextUsage takes agy's own count where there is one, and fills up to where it compacts", () => {
+    const usage = agyContextUsage({
+      used: 1000,
+      size: 1_048_576,
+      limit: 5000,
+      brief: { files: [{ path: "CLAUDE.md", type: "User", text: "a".repeat(400) }], skills: [] },
+      // Twice what Google counted.
+      parts: [
+        { name: "System Prompt", tokens: 100, items: [{ name: "identity", tokens: 100 }] },
+        { name: "Unspecified", tokens: 300, items: [{ name: "acp_system_prompt", tokens: 300 }] },
+        { name: "Rules", tokens: 60, items: [{ name: "user_rules", tokens: 60 }] },
+        { name: "Tools", tokens: 540, items: [{ name: "read_file", tokens: 500 }, { name: "x", tokens: 40 }] },
+        { name: "Chat Messages", tokens: 1000, items: [] },
+      ],
+    });
+    expect(usage.categories).toEqual([
+      { name: "System prompt", tokens: 150, kind: "used" },
+      { name: "Memory files", tokens: 80, kind: "used" },
+      { name: "Messages", tokens: 500, kind: "used" },
+      { name: "System tools", tokens: 270, kind: "used" },
+      { name: "Free space", tokens: 4000, kind: "free" },
+    ]);
+    expect(usage.systemPromptSections).toEqual([
+      { name: "identity", tokens: 50 },
+      { name: "app_instructions", tokens: 100 },
+    ]);
+    expect(usage.systemTools).toEqual([{ name: "read_file", tokens: 250 }, { name: "x", tokens: 20 }]);
+    expect(usage.memoryFiles.map((f) => [f.path, f.tokens])).toEqual([["CLAUDE.md", 50], ["Antigravity", 30]]);
+    expect(usage).toMatchObject({
+      maxTokens: 5000, rawMaxTokens: 1_048_576, percentage: 20, isAutoCompactEnabled: true, autoCompactThreshold: 5000,
+    });
+  });
+
   test("agyContextUsage ignores entries before the last compact_boundary", () => {
     const usage = agyContextUsage({
       used: 1000,
@@ -2304,6 +2338,50 @@ for await (const line of console) {
       inUse = false;
       await Bun.sleep(150);
       expect(runtime.hasSpare).toBe(false);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
+  test("agy is started to compact where the conversation wants it, the spare one as the last was", async () => {
+    const dir = makeTempDir();
+    const [dataDir, homeDir, workDir] = ["data", "home", "work"].map((name) => path.join(dir, name));
+    for (const folder of [dataDir!, homeDir!, workDir!]) mkdirSync(folder);
+    const fakeAgy = path.join(dir, "fake-acp");
+    writeExecutable(
+      fakeAgy,
+      `#!${process.execPath}
+await Bun.write("${dir}/env-" + process.pid, process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? "none");
+for await (const line of console) console.log(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(line).id, result: {} }));
+`,
+    );
+    const runtime = new AgyRuntimeManager(createMockHost({ dataDir: dataDir!, homeDir: homeDir! }).ctx, {
+      binaryPath: fakeAgy, autoWarm: false, adoptLegacy: false, probeCredential: async () => null,
+    });
+    const windowOf = async (pid: number | undefined): Promise<string> => {
+      const file = path.join(dir, `env-${pid}`);
+      while (!existsSync(file) || !readFileSync(file, "utf8")) await Bun.sleep(5);
+      return readFileSync(file, "utf8");
+    };
+    const sparePid = () => (runtime as unknown as { spare: { pid: number } | null }).spare?.pid;
+    try {
+      await runtime.warmAndWait();
+      const plain = sparePid();
+      expect(await windowOf(plain)).toBe("none");
+      // The spare would compact elsewhere: not taken, and the next is as wanted.
+      const wide = await runtime.start(workDir!, { compactAt: 786_000 });
+      expect(wide.pid).not.toBe(plain);
+      expect(await windowOf(wide.pid)).toBe("786000");
+      await runtime.warmAndWait();
+      const spare = sparePid();
+      expect(await windowOf(spare)).toBe("786000");
+      expect((await runtime.start(workDir!, { compactAt: 786_000 })).pid).toBe(spare!);
+      // Two at once keep to their own.
+      const both = await Promise.all([
+        runtime.start(workDir!, { compactAt: 256_000 }),
+        runtime.start(workDir!),
+      ]);
+      expect(await Promise.all(both.map((t) => windowOf(t.pid)))).toEqual(["256000", "none"]);
     } finally {
       await runtime.stopAll();
     }

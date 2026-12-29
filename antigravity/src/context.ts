@@ -1,8 +1,13 @@
 import type { ForeignBrief } from "@baocode/kernel-sdk";
+import type { AgyContextPart } from "./context_record.ts";
 
 export interface AgyContextUsageInput {
   used: number;
   size: number;
+  /** Where agy compacts the conversation; null while that is not known. */
+  limit?: number | null;
+  /** What fills the context as agy counted it; without, it is estimated. */
+  parts?: readonly AgyContextPart[];
   brief?: Pick<ForeignBrief, "files" | "skills"> | null;
   chain?: readonly Record<string, unknown>[];
   handedOff?: number;
@@ -47,7 +52,10 @@ export interface AgyContextUsage {
     toolResultTokens: number;
     toolCallsByType: AgyContextToolBreakdown[];
   };
-  isAutoCompactEnabled: false;
+  systemPromptSections: AgyContextPart["items"];
+  systemTools: AgyContextPart["items"];
+  isAutoCompactEnabled: boolean;
+  autoCompactThreshold?: number;
   [key: string]: unknown;
 }
 
@@ -62,11 +70,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * / `toolu_agy_` turns are estimated with {@link agyTokens}, and the remainder
  * is attributed to Antigravity's own system prompt and tools. When estimates
  * exceed `used` (e.g. after compaction), conversation estimates are scaled down
- * into the remaining room.
+ * into the remaining room. With `parts` agy's own count takes the place of all
+ * but the app's instructions and skills, which it does not tell apart.
  */
 export function agyContextUsage({
   used,
   size,
+  limit = null,
+  parts = [],
   brief,
   chain = [],
   handedOff = 0,
@@ -170,32 +181,65 @@ export function agyContextUsage({
   const scale = estimated > room && estimated > 0 ? room / estimated : 1.0;
   const scaled = (tokens: number): number => Math.round(tokens * scale);
   const messages = Math.min(scaled(estimated), room);
-  const system = room - messages;
 
   const tools = new Set<string>([...calls.keys(), ...results.keys()]);
+  const filled: Record<string, number> = {
+    "System prompt": room - messages,
+    "Memory files": memory,
+    Skills: skillTokens,
+    Messages: messages,
+  };
+  let sections: AgyContextPart["items"] = [];
+  let systemTools: AgyContextPart["items"] = [];
+  const counted = sumTokens(parts);
+  if (counted > 0) {
+    // Its count is an estimate as well: brought to what Google counted.
+    const real = (tokens: number): number => Math.round((tokens * used) / counted);
+    const items = (part?: AgyContextPart) =>
+      (part?.items ?? []).map(({ name, tokens }) => ({ name, tokens: real(tokens) }));
+    const part = (name: string) => parts.find((p) => p.name === name);
+    const appended = memory + skillTokens;
+    sections = parts
+      .filter((p) => !(p.name in PART_NAMES))
+      .flatMap((p) => p.items)
+      .map(({ name, tokens }) =>
+        name === "acp_system_prompt"
+          ? { name: "app_instructions", tokens: real(Math.max(tokens - appended, 0)) }
+          : { name, tokens: real(tokens) },
+      );
+    systemTools = items(part("Tools"));
+    for (const [theirs, ours] of Object.entries(PART_NAMES)) {
+      const own = ours === "Memory files" ? memory : ours === "Skills" ? skillTokens : 0;
+      filled[ours] = real((part(theirs)?.tokens ?? 0) + own);
+    }
+    for (const item of [...files, ...skills]) item.tokens = real(item.tokens);
+    const rules = part("Rules")?.tokens;
+    if (rules) files.push({ path: "Antigravity", type: "Rules", tokens: real(rules) });
+    const others = Object.entries(filled).filter(([name]) => name !== "System prompt");
+    filled["System prompt"] = Math.max(used - others.reduce((sum, [, n]) => sum + n, 0), 0);
+  }
+
+  const window = limit ?? size;
   const categories: AgyContextCategory[] = [];
   if (used > 0) {
-    categories.push({ name: "System prompt", tokens: system, kind: "used" });
-    if (memory > 0) {
-      categories.push({ name: "Memory files", tokens: memory, kind: "used" });
+    for (const [name, tokens] of Object.entries(filled)) {
+      if (tokens > 0) categories.push({ name, tokens, kind: "used" });
     }
-    if (skillTokens > 0) {
-      categories.push({ name: "Skills", tokens: skillTokens, kind: "used" });
-    }
-    categories.push({ name: "Messages", tokens: messages, kind: "used" });
   }
-  if (size > used) {
-    categories.push({ name: "Free space", tokens: size - used, kind: "free" });
+  if (window > used) {
+    categories.push({ name: "Free space", tokens: window - used, kind: "free" });
   }
 
   return {
     categories,
     totalTokens: used,
-    maxTokens: size,
+    maxTokens: window,
     rawMaxTokens: size,
-    percentage: size === 0 ? 0 : Math.round((used * 100) / size),
+    percentage: window === 0 ? 0 : Math.round((used * 100) / window),
     memoryFiles: files,
     skills: { skillFrontmatter: skills },
+    systemPromptSections: sections,
+    systemTools,
     messageBreakdown: {
       userMessageTokens: scaled(user),
       assistantMessageTokens: scaled(assistant),
@@ -207,9 +251,19 @@ export function agyContextUsage({
         resultTokens: scaled(results.get(name) ?? 0),
       })),
     },
-    isAutoCompactEnabled: false,
+    isAutoCompactEnabled: limit !== null,
+    ...(limit !== null ? { autoCompactThreshold: limit } : {}),
   };
 }
+
+/** agy's names of the parts, and the app's; what is not here is its system prompt. */
+const PART_NAMES: Readonly<Record<string, string>> = {
+  Rules: "Memory files",
+  Skills: "Skills",
+  Tools: "System tools",
+  "Mcp Tools": "MCP tools",
+  "Chat Messages": "Messages",
+};
 
 /**
  * Estimates Gemini token count: roughly four ASCII characters per token and

@@ -20,6 +20,7 @@ BaoCode agent plugin for **Google Antigravity CLI** (`antigravity` / `agy`), com
 | `apiBaseUrl` | string | *(empty)* | Optional custom Gemini-compatible gateway URL injected as `GOOGLE_GEMINI_BASE_URL` when `authMode` is `apiKey`. |
 | `binaryPath` | string | *(empty)* | Optional override path to a custom Antigravity CLI executable. |
 | `preferSystemCli` | boolean | *(unset)* | Use the `agy` / `antigravity` already on this machine in place of a managed copy (`false`: never). Unset, the newer of the two. |
+| `stageUpdates` | boolean | `true` | Ask Antigravity for a sentence or two in the chat on what it does and finds while it works. For new conversations; never for bots. |
 | `autoWarm` | boolean | `true` | Keep one idle pre-warmed process (about 100 MB) ready for the next message, for as long as a conversation is open. |
 
 ## In DioCode
@@ -41,6 +42,9 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **A process is ready for whoever comes back.** One idle for ten minutes is ended, and a new one asks Google for seconds before the first word goes out. The spare is kept while a conversation is open, and made anew as the login runs out; a message sent while one warms up waits for that one, not for a second.
 - **Every file of agy-fast's `apply_edits` can be undone.** It is an MCP tool, so agy tells of no edit; the app is told of each file before the call is let through, and after.
 - **What the user says always arrives.** agy (1.6.4) takes 192,000 bytes of a message, about 64,000 Chinese characters, and drops the rest off its end without a word. The history of a conversation begun on another model goes before the user's words, so a long one with a long paste cost them their question. Now the history gives way. A message too long by itself keeps its beginning and end, and agy is told of a file with the whole.
+- **How long a conversation grows before it is compacted is the user's to pick** beside the model (256K, 512K, 786K, 900K; the app's `contextSize`), for each model by itself. agy takes it from `AGY_CLI_AUTO_COMPACT_OVERRIDE` as it starts, over ACP from 1.5.32 on, so a change starts it anew for the next message; the session and Google's cache of it stay. "Default" is what Google has set for the account.
+- **The context is told as agy has it.** ACP says how full it is against all the model holds, 1M, though agy compacts long before. With each request agy notes in the conversation's database (`conversations/<id>.db`, `gen_metadata`) where that is and what fills the context, part by part: the ring is full where it is compacted, and the panel shows those numbers. Where the note is missing or kept another way, all is estimated as upstream does.
+- **From the user's own Antigravity Max:** progress updates (`stageUpdates`), what to do about a failure in the user's language below Google's words, a line when a limit of the model in use falls under 20% (once until it has recovered), and one when nothing has come for five minutes. Left there: keeping Google's cache warm while idle, which on their record costs about what it saves, and freezing the prompt's beginning, which is so here already.
 - **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout
