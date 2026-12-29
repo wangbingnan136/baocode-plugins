@@ -55,6 +55,7 @@ import { antigravityPoolName, type AgyModel, type AgyQuota } from "./cli.ts";
 import { explained } from "./failures.ts";
 import { type Goal, goalAsked, goalOf, goalOver, isGoalStatus, withoutGoal, withoutGoalMark } from "./goal.ts";
 import type { AgyMcpServer } from "./mcp_servers.ts";
+import { mediaIn, mediaNamed } from "./media.ts";
 import {
   handOver,
   type Handing,
@@ -2929,7 +2930,9 @@ export class AgyTransport implements KernelSession {
       slashName === "goal" ||
       slashName === "plan" ||
       this.terminalCommandOf(slashName) ||
-      (slashName === "swarm" && this.mode === "plan")
+      (slashName === "swarm" && this.mode === "plan") ||
+      // It takes a moment to get ready: a turn of its own.
+      (this.takesMedia && mediaNamed(content, this.cwd).length > 0)
     ) {
       return false;
     }
@@ -3089,6 +3092,9 @@ export class AgyTransport implements KernelSession {
     this.takeUp(uuid, content, { localOnly: isLocal });
     if (goal) this.recordGoal({ met: false, sentinel: true }, goal);
     else if (goal === "") this.recordGoal({ met: true, sentinel: true });
+    // Not on record with the user's words, which name the file: it would grow by all of it.
+    const media = isLocal || isCompact || !this.takesMedia ? [] : await this.mediaOf(content);
+    if (this.closed || turn.cancelled) return abortEarly();
 
     if (enteredPlanBySlash || isBarePlan || exitedPlanBySwarm) {
       this.emitStream({
@@ -3222,7 +3228,7 @@ export class AgyTransport implements KernelSession {
           }
 
           let handoff: string | null = null;
-          let promptContent: ReadonlyArray<Record<string, unknown>> = content;
+          let promptContent: ReadonlyArray<Record<string, unknown>> = [...media, ...content];
           if (passed !== null) {
             promptContent = [{ type: "text", text: passed }];
             handoff = briefNotes && `<system-reminder>\n${briefNotes}\n</system-reminder>`;
@@ -3249,7 +3255,7 @@ export class AgyTransport implements KernelSession {
               transcriptFile,
               sessionFile,
             });
-            promptContent = [{ type: "text", text: "Continue." }];
+            promptContent = [...media, { type: "text", text: "Continue." }];
           } else {
             // Use host-provided `_handoff` (object from `PluginClaudeTransport` or plain
             // string) when sync point wasn't reset by account switch/failed resume and
@@ -4090,6 +4096,7 @@ export class AgyTransport implements KernelSession {
         return { type: "image", mimeType: src.media_type, data: src.data };
       }
     }
+    if (block.type === "audio" || block.type === "resource") return block; // From media.ts.
     return null;
   }
 
@@ -4174,6 +4181,38 @@ export class AgyTransport implements KernelSession {
       return filePath;
     } catch {
       return null;
+    }
+  }
+
+  /** Claude neither watches nor listens, and a file of another machine is not here to be read. */
+  private get takesMedia(): boolean {
+    return !this.disablesBuiltinTools && !/claude/i.test(this.seat.model ?? "");
+  }
+
+  /** What the user's words name that the model is to watch or listen to itself (see media.ts). */
+  private async mediaOf(content: ReadonlyArray<Record<string, unknown>>): Promise<Record<string, unknown>[]> {
+    try {
+      const { blocks, shrunk, left } = await mediaIn(content, this.cwd);
+      const mb = (size: number): string => (size < 10 ? size.toFixed(1) : size.toFixed(0));
+      for (const { name: file, from, to } of shrunk) {
+        const name = basename(file);
+        const how = `${mb(from)} MB → ${mb(to)} MB`;
+        this.tellUser({
+          en: `${name} goes to the model smaller (${how}): two frames a second at most, with its sound.`,
+          zh: `${name} 压小后交给模型（${how}）：视频每秒最多 2 帧，声音保留。`,
+          vi: `${name} được thu nhỏ trước khi gửi (${how}): tối đa hai khung hình mỗi giây, giữ âm thanh.`,
+        });
+      }
+      for (const name of left.map((file) => basename(file))) {
+        this.tellUser({
+          en: `${name} is too big to go into the message (20 MB, 30 MB in all): Antigravity is to open it by its path.`,
+          zh: `${name} 太大，放不进消息（单个 20 MB，合计 30 MB），只能让 Antigravity 按路径自己打开。`,
+          vi: `${name} quá lớn để gửi kèm (20 MB, tổng 30 MB): Antigravity sẽ tự mở theo đường dẫn.`,
+        });
+      }
+      return blocks;
+    } catch {
+      return []; // Gone or not to be read: agy finds that out by the path.
     }
   }
 

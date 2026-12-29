@@ -7457,6 +7457,52 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(t.told()[1]).toContain("/hooks");
   });
 
+  // --- Videos and recordings (see media.ts) -----------------------------------
+
+  test("a video the message names goes with it for the model to watch, and is not kept on record", async () => {
+    writeFileSync(join(cwd, "clip.mp4"), "moving");
+    const t = terminal();
+    await t.h.send("what is in @clip.mp4?");
+    const [first] = t.requests("session/prompt").map((p) => p.prompt as Record<string, unknown>[]);
+    const blob = Buffer.from("moving").toString("base64");
+    expect(first).toEqual([
+      { type: "text", text: expect.stringContaining("@clip.mp4, attached by the user") },
+      { type: "resource", resource: { uri: pathToFileURL(join(cwd, "clip.mp4")).href, mimeType: "video/mp4", blob } },
+      { type: "text", text: "what is in @clip.mp4?" },
+    ]);
+    expect(JSON.stringify(t.store)).not.toContain(blob);
+    await t.h.send("and now?");
+    expect(t.told()[1]).not.toContain(blob); // agy has it.
+
+    // Claude cannot watch one, nor can a file of another machine be read here.
+    const claude = terminal(undefined, { model: "claude-sonnet-5-5" });
+    await claude.h.send("what is in @clip.mp4?");
+    expect(claude.told()[0]).not.toContain(blob);
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    ctx.workspace = { folders: [], tools: [] };
+    const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent("ok")));
+    await new KernelHarness(new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS }), stream, onStream).send("what is in @clip.mp4?");
+    expect(JSON.stringify(runtime.started[0].requests)).not.toContain(blob);
+  });
+
+  test("one sent while agy works waits for a turn of its own, as it has to be got ready", async () => {
+    writeFileSync(join(cwd, "memo.m4a"), "spoken");
+    const release = deferred<void>();
+    const t = terminal(async (agent, method, params) => {
+      if (method === "session/prompt") await release.promise;
+      return defaultAgent("ok")(agent, method, params);
+    });
+    const working = t.h.send("work");
+    await waitFor(() => t.told().length === 1);
+    t.transport.write({ type: "user", uuid: "q1", priority: "now", message: { role: "user", content: "listen: @memo.m4a" } });
+    await Bun.sleep(30);
+    expect(t.told()).toHaveLength(1);
+    release.resolve();
+    await working;
+    await waitFor(() => t.told().length === 2);
+    expect((t.requests("session/prompt")[1].prompt as Record<string, unknown>[])[1]).toEqual({ type: "audio", mimeType: "audio/mp4", data: Buffer.from("spoken").toString("base64") });
+  });
+
   // --- MCP servers and Auto mode ---------------------------------------------
 
   /** A conversation with agy's own servers `names`, whose agy answers for them as told. */
