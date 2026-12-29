@@ -885,6 +885,9 @@ export class AgyRuntimeManager {
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
   private addonSync = Promise.resolve("");
+  /** Settles once agy is installing none; [addonStop] makes it stop. */
+  private addonsDone: Promise<unknown> = Promise.resolve();
+  private readonly addonStop = new AbortController();
 
   private lastCredentialFingerprint: string | null = null;
   private lastCredentialAccount: string | null = null;
@@ -1300,7 +1303,7 @@ export class AgyRuntimeManager {
    * shortcut: a copy installed here stays at its version until switched off
    * and on; install again once in a while if people ask.
    */
-  private syncAddons(): Promise<string> {
+  syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
     return (this.addonSync = this.addonSync.then(() => this.putAddons()));
   }
@@ -1312,7 +1315,10 @@ export class AgyRuntimeManager {
     try {
       await mkdir(dir, { recursive: true });
       const remove = (at: string) => rm(at, { recursive: true, force: true });
+      const installing = [...this.addonInstalls.values()].includes(null);
       for (const name of await readdir(dir)) {
+        // agy makes one in a folder `.install-…` here, then renames that.
+        if (installing && name.startsWith(".")) continue;
         if (!wanted.has(name)) await remove(this.addonAt(name));
       }
       for (const [name, source] of wanted) {
@@ -1333,9 +1339,9 @@ export class AgyRuntimeManager {
           for (const [file, text] of files) await writeFile(path.join(at, file), text, "utf8");
           continue;
         }
-        if (!existsSync(path.join(at, "plugin.json"))) {
+        if (this.addonInstalls.get(name) !== null && !existsSync(path.join(at, "plugin.json"))) {
           await remove(at);
-          void this.installAddon(name, source);
+          this.addonsDone = Promise.all([this.addonsDone, this.installAddon(name, source)]);
         }
       }
     } catch (error) {
@@ -1345,7 +1351,6 @@ export class AgyRuntimeManager {
   }
 
   private async installAddon(name: string, source: string): Promise<void> {
-    if (this.addonInstalls.get(name) === null) return;
     this.addonInstalls.set(name, null);
     this.emitStatus();
     try {
@@ -1356,6 +1361,7 @@ export class AgyRuntimeManager {
         environment,
         geminiDir: this.addonsDir,
         isWindows: this.isWindows,
+        signal: this.addonStop.signal,
       });
       // Takes it out again if it was switched off meanwhile, or is another.
       await this.syncAddons();
@@ -4043,7 +4049,13 @@ export class AgyRuntimeManager {
     this.remoteSignIn?.abort();
     const procs = [...this.live];
     this.live.clear();
-    await Promise.allSettled(procs.map((t) => t.close()));
+    // The app ends a plugin idle for a minute, and goes on showing the last
+    // status: an add-on still being installed is stopped, and told as not there.
+    this.addonStop.abort();
+    await Promise.allSettled([
+      ...procs.map((t) => t.close()),
+      this.addonSync.then(() => this.addonsDone),
+    ]);
   }
 
   // --- Status panel ----------------------------------------------------------

@@ -138,6 +138,7 @@ export type AntigravityRuntimeLike = Pick<
 > & {
   handleCliConfigChanged?: () => void;
   handleAddonsChanged?: () => Promise<void>;
+  syncAddons?: () => Promise<string>;
 };
 
 export interface CreateAntigravityKernelOptions {
@@ -249,7 +250,8 @@ export function createAntigravityKernel(
     capabilities: [...ANTIGRAVITY_CAPABILITIES],
 
     initialize(ctx: KernelHostContext): void {
-      ensureRuntime(ctx);
+      // For add-ons switched on while no plugin was running to be told.
+      void ensureRuntime(ctx).syncAddons?.();
     },
 
     async shutdown(): Promise<void> {
