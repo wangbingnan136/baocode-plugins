@@ -1976,6 +1976,9 @@ export class AgyTransport implements KernelSession {
 
   private block: OpenBlock | null = null;
   private messagesCount = 0;
+  /** Tokens written in the app's turn, as told to it; and as agy counts them for the prompt under way. */
+  private written = 0;
+  private prompted = 0;
   private readonly calls = new Map<string, TrackedCall>();
   private exitPlans = 0;
   private plans = 0;
@@ -2788,6 +2791,7 @@ export class AgyTransport implements KernelSession {
       command_uuid: uuid,
       state: "started",
     });
+    this.tellWritten(0);
   }
 
   private get hasRunningForegroundTool(): boolean {
@@ -3193,6 +3197,7 @@ export class AgyTransport implements KernelSession {
           const watches = [this.watchRetries(), this.watchSilence()];
           stopWatching = () => watches.forEach((stop) => stop());
           this.ahead = true;
+          this.prompted = 0;
           turn.prompt = this.connection.request(
             "session/prompt",
             {
@@ -3380,6 +3385,7 @@ export class AgyTransport implements KernelSession {
     if (this.connection) this.connection.transport.idle = false;
     this.emitStream({ type: "system", subtype: "session_state_changed", state: "running" });
     this.emitStream({ type: "system", subtype: "status", status: "requesting" });
+    this.tellWritten(0);
   }
 
   /**
@@ -6686,9 +6692,16 @@ export class AgyTransport implements KernelSession {
     const beforeSize = this.size;
     const compacting = this.turn?.compacting === true;
     // Of a request, not of a session taken up again.
-    if (isRecord(asRecord(usage._meta).antigravity)) {
+    const request = asRecord(usage._meta).antigravity;
+    if (isRecord(request)) {
       this.noted = undefined;
       const { turn } = this;
+      const output = toIntOrNull(asRecord(request.turnUsage).outputTokens);
+      if (output !== null && turn && !turn.quiet) {
+        // Each prompt is counted from 0, and a turn may take several.
+        this.tellWritten(this.written + output - (output < this.prompted ? 0 : this.prompted));
+        this.prompted = output;
+      }
       // The next message is the orchestrator's planner's to answer: its cache counts.
       if (!turn?.executing && !turn?.handedOver) {
         this.answered = { at: Date.now(), by: seatName(this.seat) };
@@ -6722,13 +6735,26 @@ export class AgyTransport implements KernelSession {
     const input = toIntOrNull(usage.inputTokens);
     if (input !== null) turn.inputTokens = (turn.inputTokens ?? 0) + input;
     const output = toIntOrNull(usage.outputTokens);
-    if (output !== null) turn.outputTokens = (turn.outputTokens ?? 0) + output;
+    if (output !== null) {
+      turn.outputTokens = (turn.outputTokens ?? 0) + output;
+      this.prompted = 0; // The prompt is answered.
+    }
     const cacheRead = toIntOrNull(usage.cachedReadTokens);
     if (cacheRead !== null) turn.cacheRead += cacheRead;
     const cacheWrite = toIntOrNull(usage.cachedWriteTokens);
     if (cacheWrite !== null) turn.cacheWrite += cacheWrite;
     const thought = toIntOrNull(usage.thoughtTokens);
     if (thought !== null) turn.thought += thought;
+  }
+
+  /**
+   * How much the app's turn has written by now, which its deltas do not tell:
+   * of thoughts they are a summary, of a tool call there are none. By these
+   * counts the app shows the turn's tokens and times the model; 0 as it begins.
+   */
+  private tellWritten(tokens: number): void {
+    this.written = tokens;
+    this.emitStream({ type: "system", subtype: "output_reported", output: { tokens } });
   }
 
   private builtinCommandNames(): Set<string> {
@@ -7087,17 +7113,6 @@ export class AgyTransport implements KernelSession {
     call.input = use.input;
     call.parentToolUseId = parentToolUseId;
 
-    if (parentToolUseId === null && Object.keys(use.input).length > 0) {
-      this.emitEvent({
-        type: "content_block_delta",
-        index: -1,
-        delta: {
-          type: "input_json_delta",
-          partial_json: JSON.stringify(use.input),
-          timed: false,
-        },
-      });
-    }
     const suppressedPlanArtifact =
       call.edits &&
       parentToolUseId === null &&
