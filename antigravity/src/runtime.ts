@@ -2179,16 +2179,16 @@ export class AgyRuntimeManager {
    * before the first word. As the login runs out the spare is made anew, for
    * that to be renewed ahead of the next message as well.
    */
-  private watchSpare(): void {
+  private watchSpare(readyAt = this.now().getTime()): void {
     if (this.spareTimer) clearTimeout(this.spareTimer);
     const expiry = this.isApiKeyMode ? null : tokenExpiryMs(this.home);
     const left = expiry === null ? Infinity : expiry - this.now().getTime();
-    // One that has run out already tells nothing: agy did not write the new one.
-    const renew = left > 0 && left <= this.spareForMs;
+    // Catch expiry between checks, but don't restart again for a stale token.
+    const renew = expiry !== null && expiry > readyAt && left <= this.spareForMs;
     this.spareTimer = setTimeout(
       () => {
         const inUse = this.options.inUse?.() ?? false;
-        if (inUse && !renew) return this.watchSpare();
+        if (inUse && !renew) return this.watchSpare(readyAt);
         this.dropSpare();
         if (inUse) this.warm();
       },

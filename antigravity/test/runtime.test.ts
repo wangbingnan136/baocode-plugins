@@ -2347,12 +2347,14 @@ for await (const line of console) {
 `,
     );
     let inUse = true;
+    let now = Date.now();
     const runtime = new AgyRuntimeManager(createMockHost({ dataDir, homeDir }).ctx, {
       binaryPath: fakeAgy,
       autoWarm: false,
       adoptLegacy: false,
       probeCredential: async () => null,
       spareForMs: 60,
+      now: () => new Date(now),
       inUse: () => inUse,
     });
     const spare = (): number | undefined =>
@@ -2375,9 +2377,10 @@ for await (const line of console) {
       mkdirSync(path.dirname(login), { recursive: true });
       writeFileSync(
         login,
-        JSON.stringify({ token: { expiry: new Date(Date.now() + 100).toISOString() } }),
+        JSON.stringify({ token: { expiry: new Date(now + 100).toISOString() } }),
       );
       writeFileSync(`${login}-session`, "");
+      now += 101; // The login expires between checks, e.g. while the machine sleeps.
       for (let i = 0; i < 100 && (spare() ?? kept) === kept; i++) await Bun.sleep(20);
       const renewed = spare();
       expect(renewed).toBeDefined();
