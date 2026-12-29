@@ -40,6 +40,7 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **An edit of several places shows as several**, also where leave is asked for it, not as one change from the first to the last, or the first alone.
 - **A process is ready for whoever comes back.** One idle for ten minutes is ended, and a new one asks Google for seconds before the first word goes out. The spare is kept while a conversation is open, and made anew as the login runs out; a message sent while one warms up waits for that one, not for a second.
 - **Every file of agy-fast's `apply_edits` can be undone.** It is an MCP tool, so agy tells of no edit; the app is told of each file before the call is let through, and after.
+- **What the user says always arrives.** agy (1.6.4) takes 192,000 bytes of a message, about 64,000 Chinese characters, and drops the rest off its end without a word. The history of a conversation begun on another model goes before the user's words, so a long one with a long paste cost them their question. Now the history gives way. A message too long by itself keeps its beginning and end, and agy is told of a file with the whole.
 - **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout

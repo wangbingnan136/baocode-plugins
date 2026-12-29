@@ -6158,4 +6158,28 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(retries()).toHaveLength(2);
     await transport.end();
   });
+
+  test("a long history never pushes out what the user says now; a long message is kept in a file", async () => {
+    const prompts: string[] = [];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(agentSaying([["a"], ["b"]], prompts)));
+    const said = (role: string, i: number) => ({
+      type: role, uuid: `${role}-${i}`,
+      message: { role, id: `msg_claude_${i}`, content: [{ type: "text", text: `#${i} ${"说".repeat(1_500)}` }] },
+    });
+    const { h, transport } = harnessOf(rt, {
+      initialChain: Array.from({ length: 60 }, (_, i) => [said("user", i), said("assistant", i)]).flat(),
+    });
+    await h.send(`${"日志".repeat(19_500)} THE QUESTION`);
+    expect(Buffer.byteLength(prompts[0]!)).toBeLessThan(190_000);
+    expect(prompts[0]!.endsWith("THE QUESTION")).toBe(true);
+    expect(prompts[0]).toContain("began with another model");
+
+    await h.send(`START ${"长".repeat(100_000)} END`);
+    expect(Buffer.byteLength(prompts[1]!)).toBeLessThan(190_000);
+    expect(prompts[1]).toStartWith("START");
+    expect(prompts[1]).toEndWith("END");
+    const file = /in (\S+message-1\.md)/.exec(prompts[1]!)![1]!;
+    expect(readFileSync(file, "utf8")).toBe(`START ${"长".repeat(100_000)} END`);
+    await transport.end();
+  });
 });

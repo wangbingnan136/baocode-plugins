@@ -237,6 +237,14 @@ const REMINDERS_PATTERN = /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g;
 /** Inline handoff budget in UTF-8 bytes (~40k-55k tokens). */
 export const HANDOFF_BUDGET = 160_000;
 const MAX_HANDOFF_TEXT = 16_000;
+/** What the history keeps however long the user's message is. */
+const HANDOFF_LEAST = 24_000;
+
+/**
+ * agy (1.6.4) takes 192,000 bytes of a message, over all its texts, and cuts
+ * the rest off the end without a word. The lines it adds itself count as well.
+ */
+export const PROMPT_LIMIT = 184_000;
 const MAX_HANDOFF_VALUE = 600;
 
 /** Configurable timing and threshold constants for `AgyTransport`. */
@@ -835,6 +843,79 @@ export function buildHandoffReminder(
   }
   lines.push("</system-reminder>");
   return lines.join("\n");
+}
+
+/**
+ * `handoff` in `room` bytes: it comes before what the user says now, which is
+ * at the end, where agy cuts.
+ */
+export function fitHandoff(handoff: string, room: number): string {
+  if (Buffer.byteLength(handoff) <= room) return handoff;
+  const lines = handoff.split("\n");
+  const messageOf = (line?: string): Record<string, unknown> | null => {
+    if (!line?.startsWith('{"role":"')) return null;
+    try {
+      return asRecord(JSON.parse(line));
+    } catch {
+      return null;
+    }
+  };
+  // The last run of them: a rule told above may show such a line too.
+  const to = lines.findLastIndex((line) => messageOf(line) !== null) + 1;
+  let from = to;
+  const messages: Record<string, unknown>[] = [];
+  for (let last; (last = messageOf(lines[from - 1])); from--) messages.unshift(last);
+  const render = (kept: Record<string, unknown>[]): string =>
+    [
+      ...lines.slice(0, from),
+      `(${messages.length - kept.length} of these messages left out: the user's own is long.)`,
+      ...kept.map((message) => JSON.stringify(message)),
+      ...lines.slice(to),
+    ].join("\n");
+  const left = room - Buffer.byteLength(render([])) - 8;
+  return cutUtf8(render(left > 0 ? withinBudget(messages, left) : []), room);
+}
+
+function textBytes(content: ReadonlyArray<Record<string, unknown>>): number {
+  return content.reduce(
+    (sum, { type, text }) =>
+      type === "text" && typeof text === "string" ? sum + Buffer.byteLength(text) : sum,
+    0,
+  );
+}
+
+/**
+ * `content` in `limit` bytes of text: of its longest texts the beginning and
+ * the end stay, where the user's own words are, and `keep` puts the whole in a
+ * file for agy to read (null: it could not).
+ */
+export function fitContent(
+  content: ReadonlyArray<Record<string, unknown>>,
+  limit: number,
+  keep: (text: string) => string | null,
+): ReadonlyArray<Record<string, unknown>> {
+  const out = [...content];
+  const bySize = out
+    .map((block, at) => ({ at, size: textBytes([block]) }))
+    .sort((a, b) => b.size - a.size);
+  for (const { at, size } of bySize) {
+    const over = textBytes(out) - limit;
+    if (over <= 0 || size <= 4_000) break;
+    const text = String(out[at].text);
+    const file = keep(text);
+    const room = Math.max(size - over - 800, 3_000);
+    out[at] = {
+      ...out[at],
+      text: [
+        cutUtf8(text, Math.trunc((room * 2) / 3)),
+        file === null
+          ? "[The middle of this message is left out: it is longer than you are given at once. Tell the user so.]"
+          : `[The middle of this message is left out: it is longer than you are given at once. All of it is in ${file}: read what is missing there before you answer.]`,
+        cutUtf8(text, Math.trunc(room / 3), true),
+      ].join("\n\n"),
+    };
+  }
+  return out;
 }
 
 /** Renders a lossless Markdown transcript of unseen entries, or `null` if none. */
@@ -2952,10 +3033,6 @@ export class AgyTransport implements KernelSession {
               });
             }
           }
-          if (handoff !== null) {
-            this.handedOff += agyTokens(handoff);
-          }
-
           stopWatching = this.watchRetries();
           this.ahead = true;
           turn.prompt = this.connection.request(
@@ -3401,9 +3478,17 @@ export class AgyTransport implements KernelSession {
     agySessionId: string,
     before: ReadonlyArray<Record<string, unknown>>,
   ): string | null {
-    if (!this.brainDir || !isSafeSegment(agySessionId)) return null;
     const markdown = buildHandoffTranscript(before, this.synced);
-    if (markdown === null) return null;
+    return markdown === null ? null : this.writeScratch(agySessionId, "handoff", markdown);
+  }
+
+  /** Keeps `text` as `<name>-<n>.md` among agy's own files of the session, for agy to read. */
+  private writeScratch(
+    agySessionId: string | null,
+    name: string,
+    text: string,
+  ): string | null {
+    if (!this.brainDir || !agySessionId || !isSafeSegment(agySessionId)) return null;
     try {
       mkdirSync(this.brainDir, { recursive: true });
       const scratch = resolveContainedBrainPath(
@@ -3419,15 +3504,15 @@ export class AgyTransport implements KernelSession {
       let index = 1;
       while (true) {
         try {
-          lstatSync(join(realScratch, `handoff-${index}.md`));
+          lstatSync(join(realScratch, `${name}-${index}.md`));
           index++;
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
           return null;
         }
       }
-      const filePath = join(realScratch, `handoff-${index}.md`);
-      writeFileSync(filePath, markdown, { encoding: "utf8", flag: "wx" });
+      const filePath = join(realScratch, `${name}-${index}.md`);
+      writeFileSync(filePath, text, { encoding: "utf8", flag: "wx" });
       return filePath;
     } catch {
       return null;
@@ -6150,9 +6235,18 @@ export class AgyTransport implements KernelSession {
     return null;
   }
 
-  private buildAcpPrompt(content: ReadonlyArray<Record<string, unknown>>, handoff?: string | null) {
+  private buildAcpPrompt(
+    content: ReadonlyArray<Record<string, unknown>>,
+    handoff: string | null = null,
+  ) {
     const expanded = this.expandSlashContent(content);
-    return AgyTransport.acpPrompt(expanded, handoff, expanded !== content);
+    const history = Math.min(Buffer.byteLength(handoff ?? ""), HANDOFF_LEAST);
+    const said = fitContent(expanded, PROMPT_LIMIT - history, (text) =>
+      this.writeScratch(this.agySession, "message", text),
+    );
+    const told = handoff && fitHandoff(handoff, PROMPT_LIMIT - textBytes(said));
+    if (told) this.handedOff += agyTokens(told);
+    return AgyTransport.acpPrompt(said, told, expanded !== content);
   }
 
   private expandSlashContent(
