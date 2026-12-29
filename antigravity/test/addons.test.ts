@@ -24,6 +24,9 @@ let dir: string, home: string, project: string, agy: string;
 let statuses: PluginStatusPanel[];
 let runtime: AgyRuntimeManager;
 let config: Record<string, unknown>;
+/** What the add-on's repository answers, and what it was asked for. */
+let repository: () => Response;
+let asked: string[];
 let ctx: KernelHostContext;
 
 /** The fake agy may still be appending its last line when we poll. */
@@ -84,7 +87,7 @@ beforeEach(() => {
   writeFileSync(
     agy,
     `#!${process.execPath}
-import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME, path: process.env.PATH, pid: process.pid }) + "\\n");
 if (args[0] === "plugin") {
@@ -96,7 +99,9 @@ if (args[0] === "plugin") {
   const plugins = process.env.HOME + "/.gemini/config/plugins";
   mkdirSync(plugins + "/.install-1", { recursive: true });
   while (existsSync(${JSON.stringify(agy)} + ".hold")) await Bun.sleep(10);
-  writeFileSync(plugins + "/.install-1/plugin.json", '{"name":"agy-fast","version":"9.9.9"}');
+  const version = existsSync(${JSON.stringify(agy)} + ".newer") ? "10.0.0" : "9.9.9";
+  writeFileSync(plugins + "/.install-1/plugin.json", JSON.stringify({ name: "agy-fast", version }));
+  rmSync(plugins + "/agy-fast", { recursive: true, force: true });
   renameSync(plugins + "/.install-1", plugins + "/agy-fast");
 } else if (args[0] === "acp") {
   for await (const _ of Bun.stdin.stream());
@@ -122,11 +127,18 @@ if (args[0] === "plugin") {
     log: () => {},
     reportStatusUpdated: (status: PluginStatusPanel) => statuses.push(status),
   } as unknown as KernelHostContext;
+  asked = [];
+  repository = () => Response.json({ name: "agy-fast", version: "9.9.9" });
   runtime = new AgyRuntimeManager(ctx, {
     binaryPath: agy,
     autoWarm: false,
     adoptLegacy: false,
     probeCredential: async () => null,
+    release: { latest: () => Promise.reject(new Error("offline")) } as never,
+    fetchFn: ((url: string) => {
+      asked.push(url);
+      return Promise.resolve(repository());
+    }) as never,
   });
 });
 
@@ -216,6 +228,45 @@ test("one that cannot be installed says why, and is tried again by the next conv
   await open();
   await waitFor(() => row() === "9.9.9");
   expect(installs()).toHaveLength(2);
+});
+
+test("a newer one in its repository is told of, and installed over the one here when the user asks", async () => {
+  const kernel = createAntigravityKernel({ createRuntime: () => runtime });
+  await kernel.initialize!(ctx);
+  await waitFor(() => row() === "9.9.9");
+  const update = async () =>
+    kernel.runAction!(ctx, "updateAddon:agy-fast", {}, new AbortController().signal);
+  const page = async () => {
+    const cli = (await runtime.getStatus({ refresh: true })).cards!.find(({ id }) => id === "cli")!;
+    statuses.push({ cards: [cli] } as PluginStatusPanel);
+    return cli.actions!.map(({ id }) => id).filter((id) => id.startsWith("updateAddon"));
+  };
+
+  // The same version, or a repository that does not answer: nothing to do.
+  expect(await page()).toEqual([]);
+  repository = () => new Response("", { status: 503 });
+  expect(await page()).toEqual([]);
+  expect(asked).toEqual(Array(2).fill("https://raw.githubusercontent.com/INK-Q/agy-fast/HEAD/plugin.json"));
+
+  repository = () => Response.json({ name: "agy-fast", version: "10.0.0" });
+  expect(await page()).toEqual(["updateAddon:agy-fast"]);
+  expect(row()).toBe("9.9.9, version 10.0.0 is out");
+  expect(installs()).toHaveLength(1);
+
+  // One that fails says why and leaves the old one there.
+  writeFileSync(`${agy}.offline`, "");
+  expect(await update()).toMatchObject({ ok: false, message: expect.stringContaining("no network") });
+  expect(await page()).toEqual(["updateAddon:agy-fast"]);
+
+  rmSync(`${agy}.offline`);
+  writeFileSync(`${agy}.newer`, "");
+  expect(await update()).toMatchObject({ ok: true, refreshStatus: true });
+  expect(await page()).toEqual([]);
+  expect(row()).toBe("10.0.0");
+  expect(await open()).toEqual(withAddons());
+
+  // One the app does not have on is nobody's to install.
+  expect(await kernel.runAction!(ctx, "updateAddon:other", {}, new AbortController().signal)).toMatchObject({ ok: false });
 });
 
 test("a repository of another plugin is refused, not installed over and over", async () => {

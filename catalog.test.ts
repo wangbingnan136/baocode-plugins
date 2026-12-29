@@ -165,8 +165,13 @@ test("Ponytail ships the seven portable skills and keeps the rules for older app
     "ponytail", "ponytail-audit", "ponytail-debt", "ponytail-gain",
     "ponytail-help", "ponytail-review", "ponytail-task-to-pr",
   ]);
+  // What the app takes from a release upstream has made since.
+  expect(addon.source).toBe("https://github.com/DietrichGebert/ponytail");
+  expect(addon.version).toMatch(/^\d+\.\d+\.\d+$/);
   for (const [key, text] of Object.entries(addon.commands)) {
-    const command = text as { description: string; body: string; include?: string };
+    const command = text as { description: string; body: string; include?: string; file?: string };
+    // Help is DioCode's own.
+    expect(command.file, key).toBe(key === "ponytail-help" ? undefined : `skills/${key}/SKILL.md`);
     expect(command.description.length, key).toBeGreaterThan(0);
     expect(command.body.length, key).toBeGreaterThan(800);
     if (command.include) expect(addon.commands[command.include]).toBeDefined();
@@ -174,6 +179,8 @@ test("Ponytail ships the seven portable skills and keeps the rules for older app
   expect(addon.commands.ponytail.body).toContain("**ultra**");
   expect(addon.commands["ponytail-task-to-pr"].body).toMatch(/Wait for the\s+user.s go/);
   expect(addon.commands["ponytail-task-to-pr"].body).not.toContain("SKILL.md");
+  // Upstream's own words send the agent to a folder that is not here, and may drop the confirmation.
+  expect(addon.commands["ponytail-task-to-pr"].note).toMatch(/no skills folder.*before the user has confirmed/);
   expect(existsSync(at("./ponytail/LICENSE"))).toBe(true);
 });
 

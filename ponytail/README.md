@@ -21,4 +21,6 @@ The desktop builds a short index of declarations from Git-tracked source at the 
 
 ## Updating the catalog
 
+When upstream releases a version, users can take it from Ponytail's page in the app before the catalog has it: each command's `file` there, with its `note` below. `note` is what DioCode adds, and is not in `body` in the same words. After putting a new version into the catalog, raise `version`.
+
 The `commands` bodies come from upstream's `skills/*/SKILL.md` without front matter. Help covers DioCode's settings. Review and audit follow the user's language. The PR workflow includes the review text so it works without a local skills folder. Keep the explicit confirmation step. Older desktops still read `addon.instructions`, the compact rules from upstream's `AGENTS.md`.
