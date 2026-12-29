@@ -342,7 +342,10 @@ describe("package.json manifest", () => {
       "autoWarm.description",
     );
     // As the transport takes them when they are left alone.
-    const idle = { keepWarm: false, keepWarmPings: 3, keepWarmMinTokens: 150_000, keepWarmMinQuota: 15, idleCompactTokens: 280_000 };
+    const idle = {
+      contextWindow: 780_000, keepWarm: true, keepWarmPings: 3, keepWarmSessions: 10,
+      keepWarmMinTokens: 150_000, keepWarmMinQuota: 15, idleCompactTokens: 280_000,
+    };
     for (const [key, normal] of Object.entries(idle)) {
       expect(schema[key]).toMatchObject({ type: typeof normal, default: normal });
       for (const part of ["group", "title", "description"]) {
@@ -2375,7 +2378,10 @@ for await (const line of console) console.log(JSON.stringify({ jsonrpc: "2.0", i
     try {
       await runtime.warmAndWait();
       const plain = sparePid();
-      expect(await windowOf(plain)).toBe("none");
+      expect(await windowOf(plain)).toBe("780000");
+      // One that says none (a title is to be made) takes what there is.
+      expect((await runtime.start(workDir!)).pid).toBe(plain!);
+      await runtime.warmAndWait();
       // The spare would compact elsewhere: not taken, and the next is as wanted.
       const wide = await runtime.start(workDir!, { compactAt: 786_000 });
       expect(wide.pid).not.toBe(plain);
@@ -2387,7 +2393,7 @@ for await (const line of console) console.log(JSON.stringify({ jsonrpc: "2.0", i
       // Two at once keep to their own.
       const both = await Promise.all([
         runtime.start(workDir!, { compactAt: 256_000 }),
-        runtime.start(workDir!),
+        runtime.start(workDir!, { compactAt: null }),
       ]);
       expect(await Promise.all(both.map((t) => windowOf(t.pid)))).toEqual(["256000", "none"]);
     } finally {

@@ -112,6 +112,7 @@ import {
   type AgyStatusState,
   buildAgyQuotaSnapshot,
   buildAgyStatusPanel,
+  defaultWindow,
   toModelListResult,
 } from "./status.ts";
 
@@ -869,7 +870,7 @@ export class AgyRuntimeManager {
   private spare: AgyProcessTransport | null = null;
   private spareAddons = "";
   /** Where the next conversation is compacted, most likely: as the last one was. */
-  private compactAt: number | null = null;
+  private compactAt: number | null;
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
@@ -921,6 +922,7 @@ export class AgyRuntimeManager {
   constructor(ctx: KernelHostContext, options: AgyRuntimeOptions = {}) {
     this.ctx = ctx;
     this.options = options;
+    this.compactAt = defaultWindow(ctx.config);
     this.root = this.resolveRoot();
     this.managed = new ManagedAgy(this.root, {
       platform: this.platform,
@@ -1963,8 +1965,9 @@ export class AgyRuntimeManager {
     this.evictIfNeeded();
     const available = await this.syncAddons();
     const addons = opts?.addons === false ? "" : available;
-    // agy takes it from its environment: a spare for another one is of no use.
-    const compactAt = opts?.compactAt ?? null;
+    // agy takes it from its environment: a spare for another one is of no use,
+    // but for a question by the way (a title), which says none.
+    const compactAt = opts?.compactAt === undefined ? this.compactAt : opts.compactAt;
     const asBefore = compactAt === this.compactAt;
     if (!asBefore) this.dropSpare();
     this.compactAt = compactAt;

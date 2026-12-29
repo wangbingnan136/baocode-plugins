@@ -165,12 +165,31 @@
           "vi": "https://api.example.com"
         }
       },
+      "contextWindow": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Default context size (tokens)",
+          "zh": "默认上下文大小（token）",
+          "vi": "Kích thước ngữ cảnh mặc định (token)"
+        },
+        "description": {
+          "en": "With \"Default\" picked for the context, a conversation is compacted when it holds this much. 780 is taken as 780000. 0 leaves it to Google (Gemini 512000, Claude 840000).",
+          "zh": "上下文选「默认」时，对话到这么多就自动压缩。只写 780 也算 780000。填 0 用 Google 自己的（Gemini 51.2 万，Claude 84 万）。",
+          "vi": "Khi ngữ cảnh chọn \"Mặc định\", cuộc trò chuyện được nén khi đạt mức này. 780 được hiểu là 780000. 0 là để Google quyết định (Gemini 512000, Claude 840000)."
+        },
+        "default": 780000
+      },
       "keepWarm": {
         "type": "boolean",
         "group": {
-          "en": "Cache keep-warm",
-          "zh": "缓存保温",
-          "vi": "Giữ ấm bộ nhớ đệm"
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
         },
         "title": {
           "en": "Keep idle conversations warm",
@@ -182,14 +201,14 @@
           "zh": "你停下几分钟后，Google 就会忘掉这段对话，再接着聊要按全价重读一遍。打开后，会赶在它忘掉之前（Carbon 1.5 分钟，Neon 3.4 分钟，其他约 4 分钟）替你轻碰一次，每次约花重读一遍的 5%，聊天里不显示。Antigravity 还有程序在后台跑时不碰。",
           "vi": "Vài phút sau tin nhắn cuối, Google quên cuộc trò chuyện và phải đọc lại toàn bộ với giá đầy đủ khi bạn tiếp tục. Khi bật, một yêu cầu ngắn được gửi trước lúc đó (Carbon sau 1,5 phút, Neon 3,4, còn lại 4) với khoảng 5% mức giá ấy và không hiện trong khung chat. Không gửi khi Antigravity còn chương trình chạy nền."
         },
-        "default": false
+        "default": true
       },
       "keepWarmPings": {
         "type": "number",
         "group": {
-          "en": "Cache keep-warm",
-          "zh": "缓存保温",
-          "vi": "Giữ ấm bộ nhớ đệm"
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
         },
         "title": {
           "en": "Times at most",
@@ -203,12 +222,31 @@
         },
         "default": 3
       },
+      "keepWarmSessions": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Conversations at once",
+          "zh": "最多同时保温几个对话",
+          "vi": "Số cuộc trò chuyện cùng lúc"
+        },
+        "description": {
+          "en": "Beyond that, the one you left longest ago is let go. Each keeps a process of about 160 MB.",
+          "zh": "超过时先放掉你最久没用的那个。每个会多占一个进程，约 160 MB。",
+          "vi": "Vượt quá, cuộc trò chuyện bạn rời lâu nhất được bỏ. Mỗi cuộc giữ một tiến trình khoảng 160 MB."
+        },
+        "default": 10
+      },
       "keepWarmMinTokens": {
         "type": "number",
         "group": {
-          "en": "Cache keep-warm",
-          "zh": "缓存保温",
-          "vi": "Giữ ấm bộ nhớ đệm"
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
         },
         "title": {
           "en": "From this many tokens",
@@ -225,9 +263,9 @@
       "keepWarmMinQuota": {
         "type": "number",
         "group": {
-          "en": "Cache keep-warm",
-          "zh": "缓存保温",
-          "vi": "Giữ ấm bộ nhớ đệm"
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
         },
         "title": {
           "en": "Stop below this quota (%)",
@@ -244,9 +282,9 @@
       "idleCompactTokens": {
         "type": "number",
         "group": {
-          "en": "Cache keep-warm",
-          "zh": "缓存保温",
-          "vi": "Giữ ấm bộ nhớ đệm"
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
         },
         "title": {
           "en": "Then compact from this many tokens",

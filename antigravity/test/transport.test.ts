@@ -313,7 +313,7 @@ function createHostAndSessionCtx(opts: {
   storeNotes: Array<{ op: string; entry: Record<string, unknown> }>;
   progress: Array<{ actionId: string; progress: number | null }>;
   onStream: (cb: (msg: Record<string, unknown>) => void) => () => void;
-  setAutoWarm: (enabled: boolean) => void;
+  configure: (config: Record<string, unknown>) => void;
 } {
   const sessionId = opts.sessionId ?? opts.resumeId ?? "12345678-1111-2222-3333-444444444444";
   const instanceId = opts.instanceId ?? `inst-${sessionId}`;
@@ -469,8 +469,8 @@ function createHostAndSessionCtx(opts: {
     stream,
     storeNotes,
     progress,
-    setAutoWarm(enabled) {
-      host.config.autoWarm = enabled;
+    configure(config) {
+      Object.assign(host.config, config);
       for (const cb of configListeners) cb({ config: host.config, secrets: {}, proxyEnv: {} });
     },
     onStream: (cb) => {
@@ -2692,7 +2692,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       createRuntime: () => mockRuntime,
       timings: FAST_TIMINGS,
     });
-    const { host, ctx, stream, onStream, setAutoWarm } = createHostAndSessionCtx({
+    const { host, ctx, stream, onStream, configure } = createHostAndSessionCtx({
       root,
       cwd,
       sessionId: "sess-forget",
@@ -2728,10 +2728,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(await kernelDef.exportLocalCredentials!(host)).toEqual({ token: "ok" });
     await kernelDef.warm!(host);
     expect(calls).not.toContain("warm");
-    setAutoWarm(true);
+    configure({ autoWarm: true });
     await kernelDef.warm!(host);
     expect(calls).toContain("warm");
-    setAutoWarm(false);
+    configure({ autoWarm: false });
     expect(calls.at(-1)).toBe("dropSpare");
 
     // Start a live session then call forgetSession.
@@ -6224,7 +6224,8 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
         return defaultAgent()(agent, method, params);
       });
     const rt: FakeRuntime = new FakeRuntime(agents);
-    const { h, stream, transport } = harnessOf(rt);
+    const config: Record<string, unknown> = { contextWindow: 0 };
+    const { h, stream, transport } = harnessOf(rt, { config });
     const usage = () => stream.findLast((m) => m.subtype === "context_usage")!.usage as Record<string, unknown>;
     used = 1_000;
     await h.send("one");
@@ -6251,6 +6252,19 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await h.send("four");
     expect(rt.compactAt).toEqual([null, 786_000, null]);
     expect(usage()).toMatchObject({ maxTokens: 512_000 });
+
+    // What is set for all is taken up by one with no size of its own, at once too.
+    transport.ctx.host.config.contextWindow = 780; // As one may write 780,000.
+    transport.takeUpWindow();
+    expect((await h.control("get_context_usage")).response).toMatchObject({ maxTokens: 780_000 });
+    await h.send("five");
+    expect(rt.compactAt).toEqual([null, 786_000, null, 780_000]);
+    await h.control("apply_flag_settings", { settings: { contextSize: "256K" } });
+    await h.send("six");
+    transport.ctx.host.config.contextWindow = 512_000;
+    transport.takeUpWindow();
+    await h.send("seven");
+    expect(rt.compactAt).toEqual([null, 786_000, null, 780_000, 256_000]);
     await transport.end();
 
     const picked = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
@@ -6258,6 +6272,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await other.h.send("one");
     expect(picked.compactAt).toEqual([256_000]);
     await other.transport.end();
+    const untouched = harnessOf(picked);
+    await untouched.h.send("one");
+    expect(picked.compactAt).toEqual([256_000, 780_000]);
+    await untouched.transport.end();
   });
 
   test("a word to the user while it works, unless they or a bot want none", async () => {
@@ -6342,6 +6360,22 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     mkdirSync(dirname(log), { recursive: true });
     writeFileSync(log, `${JSON.stringify({ step_index: 9, type: "CHECKPOINT", status: "DONE", content: "They made a pie." })}\n`);
   }
+
+  test("a default context size set while a conversation is open counts from its next message on", async () => {
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const kernel = createAntigravityKernel({ createRuntime: () => rt as never, timings: FAST_TIMINGS });
+    const { host, ctx, stream, onStream, configure } = createHostAndSessionCtx({ root, cwd });
+    await kernel.initialize?.(host);
+    const session = (await kernel.createSession(ctx)) as AgyTransport;
+    const h = new KernelHarness(session, stream, onStream);
+    await h.send("one");
+    configure({ contextWindow: 512_000 });
+    await h.send("two");
+    configure({ stageUpdates: false });
+    await h.send("three");
+    expect(rt.compactAt).toEqual([780_000, 512_000]);
+    await session.end();
+  });
 
   /** A conversation left idle, and what agy was asked in it: the app's own requests as "(warm)" and "/compact". */
   function leftIdle(
@@ -6457,11 +6491,14 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       await transport.end();
       return said.slice(1);
     };
-    expect(await asked({})).toEqual([]);
+    expect(await asked({})).toEqual(["(warm)", "(warm)", "(warm)", "/compact"]);
+    expect(await asked({ keepWarm: false })).toEqual([]);
     expect(await asked(WARM, { host: { approvesAll: true } })).toEqual([]);
     expect(await asked(WARM, { used: 149_000 })).toEqual([]);
     expect(await asked(WARM, { used: 160_000 })).toEqual(["(warm)", "(warm)", "(warm)"]);
-    expect(await asked({ ...WARM, keepWarmMinTokens: 100_000, keepWarmPings: 1 }, { used: 149_000 })).toEqual(["(warm)"]);
+    // 100 and 200 as one may write 100,000 and 200,000.
+    expect(await asked({ ...WARM, keepWarmMinTokens: 100, keepWarmPings: 1 }, { used: 149_000 })).toEqual(["(warm)"]);
+    expect(await asked({ ...WARM, idleCompactTokens: 200, keepWarmPings: 0 }, { used: 199_000 })).toEqual([]);
     expect(await asked({ ...WARM, idleCompactTokens: 0, keepWarmPings: 1 })).toEqual(["(warm)"]);
     expect(await asked({ ...WARM, keepWarmPings: 0 })).toEqual(["/compact"]);
     expect(await asked({ ...WARM, keepWarmPings: 99 }, { used: 160_000, timings: { warmAfterMs: 20 } })).toHaveLength(10);
@@ -6553,15 +6590,34 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   });
 
   test("what keeps a conversation warm does not count as the user's use of it", async () => {
-    const config = { ...WARM, idleCompactTokens: 0, keepWarmPings: 1 };
-    const [first, second, third] = ["a", "b", "c"].map((id) => leftIdle(config, { host: { sessionId: id } }));
+    const config = { ...WARM, idleCompactTokens: 0, keepWarmSessions: 2 };
+    const [first, second, third] = ["a", "b", "c"].map((id) =>
+      leftIdle(config, { host: { sessionId: id }, timings: { warmAfterMs: 200 } }),
+    );
     await first!.h.send("bake");
-    await Bun.sleep(5);
-    await second!.h.send("bake", {});
+    await Bun.sleep(120);
+    await second!.h.send("bake");
+    await waitFor(() => first!.said.length === 2); // Later than the user was in the second.
+    await third!.h.send("bake");
     await first!.rested();
-    await third!.h.send("bake"); // Two at most are kept beside it.
-    expect([first, second].map((c) => c!.transport.hasActiveConnection)).toEqual([false, true]);
+    expect(first!.said).toEqual(["bake", "(warm)"]);
+    expect([second, third].map((c) => c!.states().at(-1))).toEqual(["running", "running"]);
     for (const { transport } of [first!, second!, third!]) await transport.end();
+  });
+
+  test("so many are kept warm at once, and the one left longest ago is let go", async () => {
+    const config = { ...WARM, keepWarmSessions: 3, idleCompactTokens: 0, keepWarmPings: 1 };
+    const all = ["a", "b", "c", "d"].map((id) => leftIdle(config, { host: { sessionId: id }, timings: { warmAfterMs: 400 } }));
+    for (const { h } of all) {
+      await h.send("bake");
+      await Bun.sleep(5);
+    }
+    // Two processes are the most beside a conversation (FAST_TIMINGS): not of those kept warm.
+    expect(all.map(({ transport }) => transport.hasActiveConnection)).toEqual([true, true, true, true]);
+    expect(all.map(({ states }) => states().at(-1))).toEqual(["idle", "running", "running", "running"]);
+    for (const { rested } of all) await rested();
+    expect(all.map(({ said }) => said.length)).toEqual([1, 2, 2, 2]);
+    for (const { transport } of all) await transport.end();
   });
 
   test("going back is not refused for a request the user does not see", async () => {

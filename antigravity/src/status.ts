@@ -81,16 +81,27 @@ function formatEffortLabel(effort: string): string {
   return effort[0]!.toUpperCase() + effort.slice(1);
 }
 
-/** Converts Antigravity models into the Wire Protocol v2 `ModelListResult`. */
 /** Where a conversation is compacted; the first is picked while the user has not. */
 const CONTEXT_SIZES: KernelOption[] = [
-  { id: "default", label: "Default", description: "Compacted where Google has it" },
+  { id: "default", label: "Default", description: "As the plugin's settings have it: 780K unless changed" },
   { id: "256K", label: "256K", description: "Compacted early: spares the quota" },
   { id: "512K", label: "512K", description: "Half of what Gemini holds" },
   { id: "786K", label: "786K", description: "Compacted late: takes more quota" },
   { id: "900K", label: "900K", description: "Nearly all Gemini holds: takes the most quota" },
 ];
 
+/** Tokens as the user set them, who may write 780 for 780,000. */
+export function tokensSet(value: unknown, normal: number): number {
+  if (typeof value !== "number" || !(value >= 0)) return normal;
+  return value < 10_000 ? value * 1000 : value;
+}
+
+/** Where a conversation at "Default" is compacted, in tokens; null leaves it to Google. */
+export function defaultWindow(config: Record<string, unknown> | undefined): number | null {
+  return tokensSet(config?.contextWindow, 780_000) || null;
+}
+
+/** Converts Antigravity models into the Wire Protocol v2 `ModelListResult`. */
 export function toModelListResult(
   models: readonly AgyModel[],
   account?: string | null,

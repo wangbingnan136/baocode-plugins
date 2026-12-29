@@ -53,7 +53,7 @@ import { agyContextUsage, agyTokens } from "./context.ts";
 import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
 import { antigravityPoolName, type AgyQuota } from "./cli.ts";
 import { explained } from "./failures.ts";
-import { formatQuotaWindowLabel } from "./status.ts";
+import { defaultWindow, formatQuotaWindowLabel, tokensSet } from "./status.ts";
 import { maskEmail } from "./credentials.ts";
 import {
   AgyUnavailable,
@@ -1802,8 +1802,10 @@ export class AgyTransport implements KernelSession {
   private readonly cwd: string;
   private readonly persist: boolean;
   private readonly approvesAll: boolean;
-  /** Where the user wants the conversation compacted, in tokens; null leaves it to Google. */
+  /** Where the user wants this conversation compacted, in tokens; null is as set for all. */
   private autocompact: number | null;
+  /** Where agy was told to, as it started. */
+  private startedWindow: number | null | undefined;
   /** What agy noted of the context with its last request; undefined until looked up. */
   private noted: AgyContextRecord | null | undefined;
   /** When agy last told anything of the session. */
@@ -2592,9 +2594,7 @@ export class AgyTransport implements KernelSession {
           const picked = contextTokens(settings.contextSize);
           if (picked !== this.autocompact) {
             this.autocompact = picked;
-            this.noted = null;
-            // agy takes it from its environment, as it does the proxy.
-            this.recycleForProxyChange();
+            this.takeUpWindow();
           }
         }
         return ok();
@@ -3445,10 +3445,10 @@ export class AgyTransport implements KernelSession {
       };
     }
     this.emitStream(resultMsg);
+    this.idleSoon();
     this.warmed = 0;
     this.rest(error === null);
     turn.done.resolve();
-    this.idleSoon();
     this.next();
     void this.tellLowQuota().catch(() => {});
   }
@@ -3475,7 +3475,7 @@ export class AgyTransport implements KernelSession {
   private quietRequest(): string | null {
     const set = this.ctx.host.config ?? {};
     if (
-      set.keepWarm !== true ||
+      set.keepWarm === false ||
       this.approvesAll ||
       !this.open ||
       !this.hasActiveConnection ||
@@ -3486,21 +3486,22 @@ export class AgyTransport implements KernelSession {
     ) {
       return null;
     }
-    const picked = (key: string, normal: number): number => {
-      const value = set[key];
-      return typeof value === "number" && value >= 0 ? value : normal;
-    };
     const left = (this.quotaGroup?.buckets ?? []).map((b) => b.remainingFraction * 100);
-    if (Math.min(100, ...left) < picked("keepWarmMinQuota", 15)) return null;
+    if (Math.min(100, ...left) < this.picked("keepWarmMinQuota", 15)) return null;
     const used = this.used ?? 0;
     if (
-      this.warmed < Math.min(picked("keepWarmPings", 3), 10) &&
-      used >= picked("keepWarmMinTokens", 150_000)
+      this.warmed < Math.min(this.picked("keepWarmPings", 3), 10) &&
+      used >= tokensSet(set.keepWarmMinTokens, 150_000)
     ) {
       return KEEP_WARM_PROMPT;
     }
-    const most = picked("idleCompactTokens", 280_000);
+    const most = tokensSet(set.idleCompactTokens, 280_000);
     return most > 0 && used >= most ? "/compact" : null;
+  }
+
+  private picked(key: string, normal: number): number {
+    const value = this.ctx.host.config?.[key];
+    return typeof value === "number" && value >= 0 ? value : normal;
   }
 
   /**
@@ -3522,6 +3523,10 @@ export class AgyTransport implements KernelSession {
       if (text) void this.askQuietly(text);
       else this.rest(false);
     }, due - Date.now());
+    // Of too many, those the user left longest ago are let go.
+    const warmed = [...new Set(AgyTransport.running.values())].filter((t) => t.warmTimer !== null);
+    warmed.sort((a, b) => b.lastUsed.getTime() - a.lastUsed.getTime());
+    for (const t of warmed.slice(this.picked("keepWarmSessions", 10))) t.rest(false);
   }
 
   /** Asks agy between turns: nothing of it shows but a compaction, and what it took is told apart. */
@@ -3580,11 +3585,11 @@ export class AgyTransport implements KernelSession {
         reasoningTokens: turn.thought,
       }),
     });
+    this.idleSoon();
+    this.lastUsed = lastUsed; // The user's own use says whose process is ended first.
     this.warmed++;
     // Mostly not from the cache, it was gone: the next would cost in full as well.
     this.rest(!turn.cancelled && !turn.compacting && turn.cacheRead > (turn.inputTokens ?? 0));
-    this.idleSoon();
-    this.lastUsed = lastUsed; // The user's own use says whose process is ended first.
     this.next();
     void this.tellLowQuota().catch(() => {});
   }
@@ -5020,7 +5025,8 @@ export class AgyTransport implements KernelSession {
     for (const other of AgyTransport.running.values()) {
       if (seen.has(other)) continue;
       seen.add(other);
-      if (other.hasActiveConnection) others.push(other);
+      // Those kept warm have a limit of their own.
+      if (other.hasActiveConnection && other.warmTimer === null && !other.turn?.quiet) others.push(other);
     }
     if (others.length < limit) return;
     const evictable = others
@@ -5059,7 +5065,7 @@ export class AgyTransport implements KernelSession {
     // On a project of another machine agy is to use the `remote` tools alone.
     const transport = await this.runtime.start(this.cwd, {
       addons: !this.disablesBuiltinTools,
-      compactAt: this.autocompact,
+      compactAt: (this.startedWindow = this.window),
     });
     if (startAborted()) abortStart(transport);
     const connection = new AgyTransportConnection(transport, {
@@ -6438,6 +6444,18 @@ export class AgyTransport implements KernelSession {
 
   // --- Context usage & commands ----------------------------------------------
 
+  /** Where the conversation is to be compacted, in tokens; null leaves it to Google. */
+  private get window(): number | null {
+    return this.autocompact ?? defaultWindow(this.ctx.host.config);
+  }
+
+  /** With another window than it runs with, agy starts anew for the next message: it takes that from its environment. */
+  takeUpWindow(): void {
+    if (this.window === this.startedWindow) return;
+    this.noted = null;
+    this.recycleForProxyChange();
+  }
+
   /** In tokens: as agy noted with its last request, until there is one as the user picked. */
   private get compactsAt(): number | null {
     if (this.noted === undefined) {
@@ -6449,13 +6467,14 @@ export class AgyTransport implements KernelSession {
             )
           : null;
     }
-    if (this.noted || this.autocompact === null) return this.noted?.limit ?? null;
-    return Math.min(this.autocompact, this.size ?? this.autocompact);
+    const { window } = this;
+    if (this.noted || window === null) return this.noted?.limit ?? null;
+    return Math.min(window, this.size ?? window);
   }
 
   private computeContextUsage(usedOverride?: number): Record<string, unknown> {
     const effectiveUsed = usedOverride ?? this.used ?? 0;
-    const effectiveSize = this.size ?? this.autocompact ?? 0;
+    const effectiveSize = this.size ?? this.window ?? 0;
     const limit = this.compactsAt;
     const brief = this.toldBrief ?? this.currentBrief ?? { files: [], skills: [] };
     const key = `${effectiveUsed}|${effectiveSize}|${limit}|${this.handedOff}|${this.chain.length}|${this.leaf ?? ""}|${briefSignature(brief)}`;
