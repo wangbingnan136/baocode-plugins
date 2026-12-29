@@ -1,26 +1,18 @@
 // agy's own MCP servers, as its terminal's `/mcp` has them; over ACP it says
 // nothing of them. Measured with agy 1.6.5: a server's tools are written down
-// each time it is reached, one that is not leaves the last record as it was,
-// and one of a plugin is switched off in the plugin's own file alone.
+// each time it is reached, and one of a plugin is switched off in the plugin's
+// own file alone. How they stand, and signing in, it tells its own web page.
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { LocalizedText } from "@baocode/kernel-sdk";
-
-export const NOT_REACHED: LocalizedText = {
-  en: "Antigravity did not reach it: it cannot be started, or wants a sign-in first.",
-  zh: "Antigravity 没连上它：启动不了，或者要先登录。",
-};
-
 export interface AgyMcpServer {
   /** As agy names it. */
   name: string;
   scope: "user" | "project" | "plugin";
   disabled: boolean;
-  tools: string[];
-  /** When agy last reached it. */
-  reachedAt: number | null;
+  /** As agy last wrote them down; null for one it never reached. */
+  tools: string[] | null;
   /** Where it is switched off, and by which name. */
   switch: { file: string; key: string };
 }
@@ -50,9 +42,8 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
   const found = new Map<string, AgyMcpServer>();
   const add = (scope: AgyMcpServer["scope"], name: string, disabled: boolean, at: AgyMcpServer["switch"]) => {
     const record = path.join(dataDir, "mcp", name);
-    const reachedAt = statSync(record, { throwIfNoEntry: false })?.mtimeMs ?? null;
     const tools = namesIn(record).filter((tool) => tool.endsWith(".json")).map((tool) => tool.slice(0, -5)).sort();
-    found.set(name, { name, scope, disabled, tools, reachedAt, switch: at });
+    found.set(name, { name, scope, disabled, tools: existsSync(record) ? tools : null, switch: at });
   };
   for (const plugin of namesIn(path.join(configDir, "plugins")).sort()) {
     const own = path.join(configDir, "plugins", plugin, "mcp_config.json");
@@ -85,4 +76,31 @@ export async function switchAgyMcpServer({ file, key }: AgyMcpServer["switch"], 
   const tmp = `${file}.tmp.${randomUUID()}`;
   await writeFile(tmp, `${JSON.stringify({ ...json, mcpServers }, null, 2)}\n`, { mode: 0o600 });
   await rename(tmp, file);
+}
+
+/**
+ * Calls the service the agy process `pid` keeps on this machine for its own
+ * web page, whose way in it leaves in `daemon/`, for the user alone to read.
+ */
+export async function askAgy(dataDir: string, pid: number, method: string, body: object = {}): Promise<Record<string, any>> {
+  const dir = path.join(dataDir, "daemon");
+  const entry = namesIn(dir)
+    .map((name) => {
+      try {
+        return JSON.parse(readFileSync(path.join(dir, name), "utf8"));
+      } catch {
+        return null;
+      }
+    })
+    .find((found) => found?.pid === pid && found.httpPort);
+  if (!entry) throw new Error("Antigravity has no service here to ask");
+  const response = await fetch(`http://127.0.0.1:${entry.httpPort}/exa.language_server_pb.LanguageServerService/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "connect-protocol-version": "1", "x-codeium-csrf-token": entry.csrfToken },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const answer = (await response.json()) as Record<string, any>;
+  if (!response.ok) throw new Error(String(answer.message ?? response.status).replace(/ \(error ID: \w+\)$/, ""));
+  return answer;
 }

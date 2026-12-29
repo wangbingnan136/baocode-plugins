@@ -20,7 +20,7 @@ export const TERMINAL_COMMANDS: readonly TerminalCommand[] = [
   { name: "rename", hint: "<name>", description: "Rename this conversation." },
   { name: "artifact", description: "List the artifacts of this conversation." },
   { name: "hooks", asked: true, description: "List the hooks Antigravity runs here." },
-  { name: "skills", asked: true, description: "List the skills Antigravity has here." },
+  { name: "skills", asked: true, hint: "[reload]", description: "List the skills Antigravity has here." },
   {
     name: "plugin",
     alias: "plugins",

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { agyMcpServers, switchAgyMcpServer } from "../src/mcp_servers.ts";
+import { agyMcpServers, askAgy, switchAgyMcpServer } from "../src/mcp_servers.ts";
 
 let dir: string;
 const at = (...parts: string[]) => path.join(dir, ...parts);
@@ -26,9 +26,9 @@ test("lists those of its settings, its plugins and the project, with the tools a
   write(at("data", "mcp", "web", "search.json"), "{}");
   write(at("data", "mcp", "web", "instructions.md"), "");
   expect(servers()).toMatchObject([
-    { name: "pp_inner", scope: "plugin", disabled: false, tools: [], reachedAt: null },
+    { name: "pp_inner", scope: "plugin", disabled: false, tools: null },
     { name: "here", scope: "project", disabled: true },
-    { name: "web", scope: "user", disabled: false, tools: ["search"], reachedAt: expect.any(Number) },
+    { name: "web", scope: "user", disabled: false, tools: ["search"] },
   ]);
 
   // A plugin's in its own file, as agy heeds no other; a project's in agy's settings, as `agy mcp` does it.
@@ -53,4 +53,27 @@ test("a file it cannot read is left as it is", async () => {
   write(at("config", "mcp_config.json"), "{ // mine\n}");
   await expect(switchAgyMcpServer({ file: at("config", "mcp_config.json"), key: "web" }, false)).rejects.toThrow();
   expect(readFileSync(at("config", "mcp_config.json"), "utf8")).toBe("{ // mine\n}");
+});
+
+test("the agy process meant is asked, by the way in it leaves; a refusal is told in its words", async () => {
+  const heard: unknown[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      heard.push([new URL(request.url).pathname.split("/").at(-1), request.headers.get("x-codeium-csrf-token"), await request.json()]);
+      return request.url.endsWith("/No") ? Response.json({ code: "unknown", message: "not today (error ID: a6bf5d1a)" }, { status: 500 }) : Response.json({ states: [] });
+    },
+  });
+  try {
+    write(at("data", "daemon", "cli_1.json"), JSON.stringify({ pid: 41, httpPort: 1, csrfToken: "another's" }));
+    write(at("data", "daemon", "cli_2.json"), JSON.stringify({ pid: 42, httpPort: server.port, csrfToken: "mine" }));
+    write(at("data", "daemon", "half.json"), "{");
+    expect(await askAgy(at("data"), 42, "GetMcpServerStates")).toEqual({ states: [] });
+    await expect(askAgy(at("data"), 42, "No", { serverName: "web" })).rejects.toThrow(/^not today$/);
+    await expect(askAgy(at("data"), 43, "GetMcpServerStates")).rejects.toThrow("no service");
+    expect(heard).toEqual([["GetMcpServerStates", "mine", {}], ["No", "mine", { serverName: "web" }]]);
+  } finally {
+    await server.stop(true);
+  }
 });

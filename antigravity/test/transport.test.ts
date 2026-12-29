@@ -228,7 +228,7 @@ class FakeAcpTransport implements AgyAcpTransport {
 }
 
 const ownServer = (name: string, more: Partial<AgyMcpServer> = {}): AgyMcpServer => ({
-  name, scope: "plugin", disabled: false, tools: [], reachedAt: null, switch: { file: "mcp_config.json", key: name }, ...more,
+  name, scope: "plugin", disabled: false, tools: null, switch: { file: "mcp_config.json", key: name }, ...more,
 });
 
 class FakeRuntime implements AgyTransportRuntime {
@@ -248,6 +248,8 @@ class FakeRuntime implements AgyTransportRuntime {
   }
 
   readonly withAddons: (boolean | undefined)[] = [];
+  localNotes?: string[];
+  askAgy?: AgyTransportRuntime["askAgy"];
   ownServers: AgyMcpServer[] = [];
   mcpServers(): AgyMcpServer[] {
     return this.ownServers;
@@ -7376,6 +7378,16 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(t.requests("session/prompt").map((p) => p.sessionId)).toEqual(["agy-1", "agy-2", "agy-2"]);
   });
 
+  test("/skills reload has agy read them anew", async () => {
+    const t = terminal();
+    await t.h.send("hi");
+    await t.h.send("/skills");
+    expect(t.runtime.started[0].ended).toBe(false);
+    await t.h.send("/skills reload");
+    expect(t.runtime.started[0].ended).toBe(true);
+    expect(t.asked).toEqual([["/skills", cwd], ["/skills", cwd]]);
+  });
+
   test("/config changes a setting of agy's, for its next start", async () => {
     const t = terminal();
     const set: [string, unknown][] = [];
@@ -7447,39 +7459,114 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
   // --- MCP servers and Auto mode ---------------------------------------------
 
-  test("agy's own MCP servers are listed, switched and started anew; the app's own are heard of again", async () => {
-    const mine = { name: "docs", type: "http" as const, url: "http://127.0.0.1:1/docs" };
-    const t = terminal(undefined, { mcpServers: [mine] });
-    const began = Date.now();
-    t.runtime.ownServers = [
-      ownServer("pp_good", { tools: ["ping"], reachedAt: began + 1000 }),
-      ownServer("pp_old", { tools: ["pong"], reachedAt: began - 60_000 }),
-    ];
-    const status = async () => {
-      const { mcpServers } = (await t.h.control("mcp_status")).response as { mcpServers: { name: string; status: string; error?: string }[] };
-      return Object.fromEntries(mcpServers.map((s) => [s.name, s.status]));
+  /** A conversation with agy's own servers `names`, whose agy answers for them as told. */
+  const mcp = (names: string[], opts: Parameters<typeof terminal>[1] = {}) => {
+    const t = terminal(undefined, opts);
+    t.runtime.ownServers = names.map((name) => ownServer(name));
+    const states: Record<string, Record<string, unknown>> = {};
+    const rpc: [string, object][] = [];
+    const makeAgent = (t.runtime as unknown as { makeAgent: () => FakeAcpTransport }).makeAgent;
+    (t.runtime as unknown as { makeAgent: () => FakeAcpTransport }).makeAgent = () => Object.assign(makeAgent(), { pid: 77 });
+    t.runtime.askAgy = async (pid, method, body) => {
+      expect(pid).toBe(77);
+      if (method === "GetMcpServerStates") return { states: Object.entries(states).map(([serverName, state]) => ({ spec: { serverName }, ...state })) };
+      rpc.push([method, body]);
+      if (method === "StartMcpOAuthSignIn") return { authUrl: "https://example.com/authorize", mode: "PLUGIN_AUTH_SIGN_IN_MODE_PASTE" };
+      if (JSON.stringify(body).includes("wrong")) throw new Error("no such code");
+      return {};
     };
-    expect(await status()).toEqual({ pp_good: "connected", pp_old: "connected" }); // As last heard.
+    const status = async () => {
+      const { mcpServers } = (await t.h.control("mcp_status")).response as { mcpServers: { name: string; status: string; error?: string; tools: { name: string }[] }[] };
+      return Object.fromEntries(mcpServers.map((s) => [s.name, [s.status, s.error, ...s.tools.map((tool) => tool.name)].filter(Boolean).join(" ")]));
+    };
+    return { ...t, states, rpc, status };
+  };
+
+  test("agy's own MCP servers are listed as it has them, switched and started anew; the app's own are heard of again", async () => {
+    const mine = { name: "docs", type: "http" as const, url: "http://127.0.0.1:1/docs" };
+    const t = mcp(["pp_good", "pp_bad", "pp_late"], { mcpServers: [mine] });
+    t.runtime.ownServers[0].tools = ["ping"];
+    expect(await t.status()).toEqual({ pp_good: "connected ping", pp_bad: "pending", pp_late: "pending" }); // No agy yet: as last heard.
     await t.h.send("hi");
-    const first = t.runtime.started[0] as FakeAcpTransport & { startedAt?: number };
-    first.startedAt = began;
-    expect(await status()).toEqual({ pp_good: "connected", pp_old: "pending" });
-    first.startedAt = began - 31_000;
-    expect(await status()).toEqual({ pp_good: "connected", pp_old: "failed" });
+    Object.assign(t.states, { pp_good: { status: "MCP_SERVER_STATUS_READY" }, pp_bad: { status: "MCP_SERVER_STATUS_ERROR", error: "no such program" }, docs: {} });
+    expect(await t.status()).toEqual({ pp_good: "connected ping", pp_bad: "failed no such program", pp_late: "pending" });
+    expect((await t.h.control("mcp_reconnect", { serverName: "pp_bad" })).subtype).toBe("success");
+    expect(t.rpc).toEqual([["RefreshMcpServers", { serverName: "pp_bad" }]]);
+    expect(t.runtime.started[0].ended).toBe(false);
 
     expect((await t.h.control("mcp_toggle", { serverName: "pp_good", enabled: false })).subtype).toBe("success");
-    expect(first.ended).toBe(true); // agy reads it as it starts.
-    expect(await status()).toEqual({ pp_good: "disabled", pp_old: "connected" });
-    await t.h.send("go on");
-    expect((await t.h.control("mcp_reconnect", { serverName: "pp_old" })).subtype).toBe("success");
-    expect(t.runtime.started.map((a) => a.ended)).toEqual([true, true]);
+    expect(t.runtime.started[0].ended).toBe(true); // agy reads it as it starts.
+    expect(await t.status()).toMatchObject({ pp_good: "disabled" });
+    expect((await t.h.control("mcp_reconnect", { serverName: "pp_bad" })).subtype).toBe("success"); // It starts anew anyway.
+    expect(t.rpc).toHaveLength(1);
     expect((await t.h.control("mcp_toggle", { serverName: "docs", enabled: false })).subtype).toBe("error");
 
     await t.h.send("still there?");
     await t.h.control("mcp_servers_changed", { mcpServers: [] });
     await t.h.send("and now?");
     const given = [...t.requests("session/new"), ...t.requests("session/resume")].map((r) => (r.mcpServers as { name: string }[]).map((s) => s.name));
-    expect(given).toEqual([["docs"], ["docs"], ["docs"], []]);
+    expect(given).toEqual([["docs"], ["docs"], []]);
+  });
+
+  test("of a project's own server agy says nothing: it is known by its tools, and by none after a turn", async () => {
+    const t = mcp(["here", "broken"]);
+    for (const server of t.runtime.ownServers) server.scope = "project";
+    expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
+    await t.h.send("hi");
+    t.runtime.ownServers[0].tools = ["ping"];
+    expect(await t.status()).toEqual({ here: "connected ping", broken: "failed Antigravity did not reach it." });
+    expect((await t.h.control("mcp_reconnect", { serverName: "broken" })).subtype).toBe("success");
+    expect(t.runtime.started[0].ended).toBe(true);
+  });
+
+  test("signing in brings an idle conversation's agy back, and keeps it until the code is there", async () => {
+    const t = mcp(["linear_linear"]);
+    await t.h.send("hi");
+    await t.h.control("mcp_servers_changed", { mcpServers: [] });
+    expect(t.runtime.started[0].ended).toBe(true);
+    let paste = (_: Record<string, unknown>) => {};
+    const pasted = new Promise<Record<string, unknown>>((resolve) => (paste = resolve));
+    const kernel = (t.transport as unknown as { kernel: { request: (subtype: string) => Promise<Record<string, unknown>> } }).kernel;
+    kernel.request = () => pasted;
+    expect((await t.h.control("mcp_authenticate", { serverName: "linear_linear" })).subtype).toBe("success");
+    expect(t.runtime.started).toHaveLength(2);
+    await t.h.control("mcp_servers_changed", { mcpServers: [] });
+    expect(t.runtime.started[1].ended).toBe(false);
+    paste({ action: "accept", content: { code: "c0de" } });
+    await waitFor(() => t.runtime.started[1].ended);
+    expect(t.rpc.map(([method]) => method)).toEqual(["StartMcpOAuthSignIn", "CompleteMcpOAuth", "RefreshMcpServers"]);
+  });
+
+  test("the user signs in to one of agy's own by a page, whose code they are asked for", async () => {
+    const t = mcp(["linear_linear"]);
+    await t.h.send("hi");
+    t.states.linear_linear = { status: "MCP_SERVER_STATUS_ERROR", error: "Unauthorized", authUrl: "https://example.com/authorize" };
+    expect(await t.status()).toEqual({ linear_linear: "needs-auth" });
+    const answers = [{ action: "cancel" }, { action: "accept", content: { code: "wrong" } }, { action: "accept", content: { code: " c0de\n" } }];
+    t.h.onControlRequest = (req) => (req.subtype === "elicitation" ? answers.shift() : undefined);
+    for (let n = 1; n <= 3; n++) {
+      expect((await t.h.control("mcp_authenticate", { serverName: "linear_linear" })).response).toEqual({ authUrl: "https://example.com/authorize" });
+      await waitFor(() => answers.length === 3 - n);
+      await Bun.sleep(5);
+    }
+    expect(t.h.asked.find((r) => r.subtype === "elicitation")).toMatchObject({ mcp_server_name: "linear_linear", mode: "form", requested_schema: { required: ["code"] } });
+    const start = ["StartMcpOAuthSignIn", { serverName: "linear_linear" }];
+    const complete = (authorizationCode: string) => ["CompleteMcpOAuth", { serverName: "linear_linear", authorizationCode }];
+    expect(t.rpc as unknown[]).toEqual([start, start, complete("wrong"), start, complete("c0de"), ["RefreshMcpServers", { serverName: "linear_linear" }]]);
+    expect(t.stream.filter((m) => m.subtype === "informational").map((m) => m.content)).toEqual(["Not signed in to linear_linear: no such code"]);
+  });
+
+  test("agy is told where its folder is here, but not of a project of another machine", async () => {
+    const prompts: string[] = [];
+    for (const tools of [undefined, []]) {
+      const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+      ctx.workspace = { folders: [], tools };
+      const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent("ok")));
+      runtime.localNotes = ["Your folder is /here."];
+      await new KernelHarness(new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS }), stream, onStream).send("hi");
+      prompts.push(JSON.stringify(runtime.started[0].requests.find((r) => r.method === "session/new")));
+    }
+    expect(prompts.map((p) => p.includes("Your folder is /here."))).toEqual([true, false]);
   });
 
   test("Auto mode is agy's own: it reviews commands, and files of the project need no asking", async () => {

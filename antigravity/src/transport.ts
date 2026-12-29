@@ -54,7 +54,7 @@ import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
 import { antigravityPoolName, type AgyModel, type AgyQuota } from "./cli.ts";
 import { explained } from "./failures.ts";
 import { type Goal, goalAsked, goalOf, goalOver, isGoalStatus, withoutGoal, withoutGoalMark } from "./goal.ts";
-import { type AgyMcpServer, NOT_REACHED } from "./mcp_servers.ts";
+import type { AgyMcpServer } from "./mcp_servers.ts";
 import {
   handOver,
   type Handing,
@@ -1174,7 +1174,6 @@ export interface AgyAcpTransport {
   readonly exited: Promise<AcpExitInfo | number>;
   readonly ended?: boolean;
   readonly pid?: number;
-  readonly startedAt?: number;
   idle?: boolean;
   touch?(): void;
   onMessage(cb: (message: Record<string, unknown>) => void): () => void;
@@ -1403,9 +1402,13 @@ export interface AgyTransportRuntime {
   readonly isApiKeyMode?: boolean;
   readonly brainDir?: string | null;
   readonly addonInstructions?: readonly string[];
-  /** agy's own MCP servers for a project of this machine. */
+  /** What agy is told of a project of this machine. */
+  readonly localNotes?: readonly string[];
+  /** agy's own MCP servers for one. */
   mcpServers?(cwd: string): AgyMcpServer[];
   switchMcpServer?(server: AgyMcpServer, enabled: boolean): Promise<void>;
+  /** Asks the agy process `pid` what ACP has no word for. */
+  askAgy?(pid: number, method: string, body: object): Promise<Record<string, any>>;
   quota?(): Promise<AgyQuota>;
   /** What agy's terminal answers to a command. */
   terminalCommand?(command: string, cwd: string): Promise<string>;
@@ -1920,6 +1923,7 @@ export class AgyTransport implements KernelSession {
   private hostMcpServers: McpHttpServerConfig[];
   /** agy's own MCP servers as it was started with them, for the names of their tools. */
   private ownMcpNames: string[] = [];
+  private signingIn = 0;
   private readonly disablesBuiltinTools: boolean;
   private readonly localEndpoints: LocalMcpEndpoint[] = [];
   private hooks: Record<string, unknown> = {};
@@ -2758,21 +2762,25 @@ export class AgyTransport implements KernelSession {
       case "rewind_files":
         return ok({ canRewind: false });
       case "mcp_status":
-        return ok({ mcpServers: this.mcpStatus() });
+        return ok({ mcpServers: await this.mcpStatus() });
       case "mcp_toggle":
-      case "mcp_reconnect": {
+      case "mcp_reconnect":
+      case "mcp_authenticate": {
         // The user's, which reach agy through the app, are the app's to switch.
         const server = this.ownMcpServers.find(({ name }) => name === request.serverName);
         if (!server) return err(`No MCP server named ${request.serverName}`);
-        if (request.subtype === "mcp_toggle") {
-          try {
-            await this.runtime.switchMcpServer!(server, request.enabled === true);
-          } catch (error) {
-            return err(`${server.switch.file}: ${String(error)}`);
+        try {
+          if (request.subtype === "mcp_authenticate") return ok(await this.signInToMcp(server.name));
+          if (request.subtype === "mcp_toggle") await this.runtime.switchMcpServer!(server, request.enabled === true);
+          else if (this.connection && server.scope !== "project") {
+            await this.askAgy("RefreshMcpServers", { serverName: server.name });
+            return ok();
           }
+          this.recycleForProxyChange(); // agy hears of it as it starts.
+          return ok();
+        } catch (error) {
+          return err(error instanceof Error ? error.message : String(error));
         }
-        this.recycleForProxyChange(); // agy hears of it as it starts.
-        return ok();
       }
       case "mcp_servers_changed": // By the app: one switched off or on, or signed in to.
         if (Array.isArray(request.mcpServers)) {
@@ -3544,8 +3552,9 @@ export class AgyTransport implements KernelSession {
             this.recycleForProxyChange();
             return showReport(name, `${key}\t${given}`, this.ctx.host.locale) + say(later);
           }
-          const said = await this.runtime.terminalCommand(command, this.cwd);
-          const changed = name === "plugin" && !/^\/plugin list\b/.test(command);
+          const reload = command === "/skills reload"; // agy knows the word in its terminal alone.
+          const said = await this.runtime.terminalCommand(reload ? "/skills" : command, this.cwd);
+          const changed = reload || (name === "plugin" && !/^\/plugin list\b/.test(command));
           if (changed) this.recycleForProxyChange(); // With it for the next message here, too.
           return showReport(name, said, this.ctx.host.locale) + (changed ? say(later) : "");
         } catch (error) {
@@ -5537,6 +5546,7 @@ export class AgyTransport implements KernelSession {
       this.hasActiveConnection &&
       this.turn === null &&
       this.starting === null &&
+      this.signingIn === 0 &&
       ![...this.calls.values()].some((c) => c.acp.running) &&
       !this.swarm?.hasActiveWorkers
     );
@@ -5734,6 +5744,7 @@ export class AgyTransport implements KernelSession {
     ];
     if (this.instructions) parts.push(this.instructions);
     parts.push(...(this.runtime.addonInstructions ?? []));
+    if (!this.disablesBuiltinTools) parts.push(...(this.runtime.localNotes ?? []));
     // A bot passes on all it is told: there the reply alone counts.
     if (this.ctx.host.config?.stageUpdates !== false && !this.approvesAll) {
       parts.push(STAGE_UPDATES);
@@ -5875,24 +5886,86 @@ export class AgyTransport implements KernelSession {
     return this.disablesBuiltinTools ? [] : (this.runtime.mcpServers?.(this.cwd) ?? []);
   }
 
-  private mcpStatus(): Record<string, unknown>[] {
-    const since = this.connection?.transport.startedAt ?? 0;
-    return this.ownMcpServers.map(({ name, scope, disabled, tools, reachedAt }) => {
+  private async askAgy(method: string, body: object = {}): Promise<Record<string, any>> {
+    const pid = this.connection?.transport.pid;
+    if (pid === undefined || !this.runtime.askAgy) throw new Error("Antigravity is not running");
+    return this.runtime.askAgy(pid, method, body);
+  }
+
+  private async mcpStatus(): Promise<Record<string, unknown>[]> {
+    const servers = this.ownMcpServers;
+    if (servers.length === 0) return [];
+    const states: Record<string, any>[] | null = await this.askAgy("GetMcpServerStates").then(
+      (answer) => answer.states ?? [],
+      () => null,
+    );
+    return servers.map(({ name, scope, disabled, tools }) => {
+      const state = states?.find((s) => s.spec?.serverName === name);
+      const failed = /_(ERROR|DISABLED_BY_ADMIN)$/.test(state?.status);
+      // Of a project's agy says nothing, and with no agy there is no one to ask: as last heard.
+      const known = state ? state.status === "MCP_SERVER_STATUS_READY" : tools !== null;
       const status = disabled
         ? "disabled"
-        : reachedAt !== null && reachedAt >= since
+        : known
           ? "connected"
-          : since > 0 && Date.now() - since > 30_000
-            ? "failed"
-            : "pending";
+          : failed && state!.authUrl
+            ? "needs-auth"
+            : failed || (scope === "project" && states !== null && this.synced !== null)
+              ? "failed"
+              : "pending";
       return {
         name,
         scope,
         status,
-        tools: status === "connected" ? tools.map((tool) => ({ name: tool })) : [],
-        ...(status === "failed" && { error: resolveLocalized(NOT_REACHED, this.ctx.host.locale) }),
+        tools: status === "connected" ? (tools ?? []).map((tool) => ({ name: tool })) : [],
+        ...(status === "failed" && {
+          error:
+            state?.error ||
+            resolveLocalized({ en: "Antigravity did not reach it.", zh: "Antigravity 没连上它。", vi: "Antigravity không kết nối được." }, this.ctx.host.locale),
+        }),
       };
     });
+  }
+
+  /** Where the user is to sign in to one of agy's own; what the page ends on they are asked for. */
+  private async signInToMcp(serverName: string): Promise<Record<string, unknown>> {
+    await this.ensureSession(); // It may have ended, left idle.
+    const { authUrl, mode } = await this.askAgy("StartMcpOAuthSignIn", { serverName });
+    if (authUrl && mode !== "PLUGIN_AUTH_SIGN_IN_MODE_REDIRECT") void this.takeSignInCode(serverName);
+    return authUrl ? { authUrl } : {};
+  }
+
+  private async takeSignInCode(serverName: string): Promise<void> {
+    const say = (text: LocalizedText): string => resolveLocalized(text, this.ctx.host.locale);
+    this.signingIn++; // The code is of use to this process alone.
+    try {
+      const { action, content } = await this.kernel.request(
+        "elicitation",
+        {
+          mcp_server_name: serverName,
+          title: say({ en: `Sign in to ${serverName}`, zh: `登录 ${serverName}`, vi: `Đăng nhập ${serverName}` }),
+          message: say({
+            en: "Sign in on the page that has opened. It ends on a code: copy it and paste it here.",
+            zh: "在打开的网页里登录，最后会给你一段验证码，复制后贴到这里。",
+            vi: "Đăng nhập trên trang vừa mở. Trang sẽ cho một mã: sao chép rồi dán vào đây.",
+          }),
+          mode: "form",
+          requested_schema: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+        },
+        15 * 60_000,
+      );
+      const authorizationCode = String(asRecord(content).code ?? "").trim();
+      if (action !== "accept" || !authorizationCode) return;
+      await this.askAgy("CompleteMcpOAuth", { serverName, authorizationCode });
+      await this.askAgy("RefreshMcpServers", { serverName }); // Else its tools come a message late.
+    } catch (error) {
+      if (this.closed) return;
+      const why = error instanceof Error ? error.message : String(error);
+      this.tellUser({ en: `Not signed in to ${serverName}: ${why}`, zh: `没能登录 ${serverName}：${why}`, vi: `Chưa đăng nhập được ${serverName}: ${why}` });
+    } finally {
+      this.signingIn--;
+      this.idleSoon();
+    }
   }
 
   private resolveMcpServers(): Record<string, unknown>[] {
@@ -6301,6 +6374,7 @@ export class AgyTransport implements KernelSession {
   private isSessionIdle(): boolean {
     return (
       this.turn === null &&
+      this.signingIn === 0 &&
       ![...this.calls.values()].some((c) => c.acp.running) &&
       !this.swarm?.hasActiveWorkers
     );

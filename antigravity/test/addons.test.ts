@@ -410,3 +410,13 @@ test("agy asks before it writes a file, whatever else its settings say, and one 
   expect(readFileSync(file, "utf8")).toBe("{ // mine\n}");
   await expect(runtime.setSetting("useG1Credits", false)).rejects.toThrow();
 });
+
+test("agy hears where its folder is, and what to do for a card only once a plugin signs in by one", async () => {
+  await open();
+  const folder = path.join(runtime.root, "addons");
+  expect(runtime.localNotes).toEqual([expect.stringContaining(`\`${folder}\``)]);
+  writePlugin(path.join(folder, "config", "plugins", "github"), "1.0.0");
+  expect(runtime.localNotes).toHaveLength(1);
+  writeFileSync(path.join(folder, "config", "plugins", "github", "auth.json"), "{}");
+  expect(runtime.localNotes).toEqual([expect.any(String), expect.stringContaining("<plugin-card>")]);
+});

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -80,7 +80,7 @@ import {
   usesFileTokenStorage,
   tokenExpiryMs,
 } from "./credentials.ts";
-import { type AgyMcpServer, agyMcpServers, switchAgyMcpServer } from "./mcp_servers.ts";
+import { type AgyMcpServer, agyMcpServers, askAgy, switchAgyMcpServer } from "./mcp_servers.ts";
 import {
   AGY_HELLO,
   AGY_VERSION_PATTERN,
@@ -199,7 +199,6 @@ export class AgyProcessTransport {
   private resolveExited!: (exit: AcpExit) => void;
 
   readonly exited: Promise<AcpExit>;
-  readonly startedAt = Date.now();
   lastUsed: number = Date.now();
   idle = false;
 
@@ -1300,6 +1299,19 @@ export class AgyRuntimeManager {
     );
   }
 
+  /** What agy's own guides have wrong here, for a project of this machine. */
+  get localNotes(): string[] {
+    const plugins = path.dirname(this.addonAt("x"));
+    const signsIn = existsSync(plugins) && readdirSync(plugins).some((name) => existsSync(path.join(plugins, name, "auth.json")));
+    return [
+      // `/learn` wrote its rules into the user's own Antigravity, and had none of them here.
+      `Your guides call your own folder \`~/.gemini\`. In this app it is \`${this.addonsDir}\`: global rules, skills, hooks and \`mcp_config.json\` go into its \`config/\`, \`GEMINI.md\` beside that; your \`antigravity-cli/\` is \`${path.join(this.home, "antigravity-cli")}\`. The \`~/.gemini\` of this machine is another program's: leave it alone unless the user asks for it by name.`,
+      ...(signsIn
+        ? ["This app cannot show a `<plugin-card>`. Where a tool has you show one for a sign-in, give the user its sign-in link instead, as a Markdown link."]
+        : []),
+    ];
+  }
+
   /** `environment` with the add-ons' programs first on its `PATH`. */
   private withAddonPaths(environment: Record<string, string>): Record<string, string> {
     const folders = [...this.wantedAddons.values()].flatMap((addon) =>
@@ -1335,6 +1347,11 @@ export class AgyRuntimeManager {
   /** agy's own MCP servers for the project `cwd`, those of its plugins among them. */
   mcpServers(cwd: string): AgyMcpServer[] {
     return agyMcpServers(path.join(this.addonsDir, "config"), path.join(this.home, "antigravity-cli"), cwd);
+  }
+
+  /** Asks the agy process `pid` what it tells its own web page alone. */
+  askAgy(pid: number, method: string, body: object): Promise<Record<string, any>> {
+    return askAgy(path.join(this.home, "antigravity-cli"), pid, method, body);
   }
 
   /** Switches one of them off or on, as agy is started next. */
