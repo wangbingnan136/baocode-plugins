@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fixture, until } from "./harness.ts";
 import plugin from "../src/index.ts";
@@ -234,36 +234,26 @@ args = [${JSON.stringify(tool)}]
   45_000,
 );
 
-const asks = {
-  type: "function_call", name: "request_user_input_async", namespace: "functions",
-  arguments: JSON.stringify({ questions: [{ title: "Which colour?", options: ["Red", "Blue"] }] }),
-};
-const met = { type: "function_call", name: "update_goal", namespace: "goals", arguments: '{"status":"complete"}' };
+type Body = { model: string; text?: unknown; input: { type: string; name?: string; content?: { text?: string }[] }[] };
 const say = (text: string) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] });
+const call = (namespace: string, name: string, input: object) =>
+  ({ type: "function_call", name, namespace, arguments: JSON.stringify(input) });
 
-test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and hears the answer", async () => {
+/** A chat on the real Codex with a home of its own. Its model is played here: `answer` has it reply. */
+async function played(answer: (body: Body) => object | Promise<object>) {
   const { dir, create, emit, events, host } = fixture();
   const home = join(dir, "home");
   const cwd = join(dir, "project");
   mkdirSync(home);
   mkdirSync(cwd);
-  const heard: string[] = [];
-  const answered = () => events.some((e) => e.type === "interactionResolved");
+  let asked = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       if (req.method !== "POST") return new Response(null, { status: 404 });
-      const { input } = (await req.json()) as { input: { name?: string; content?: { text?: string }[] }[] };
-      const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
-      const did = (tool: string) => input.some((item) => item.name === tool);
-      const id = heard.push(text);
-      let answer: object = say("Half of it"); // Of the user's own turn. The next is Codex's.
-      if (did("update_goal")) answer = say("All of it");
-      else if (text.includes("Which colour?\nRed")) answer = met;
-      else if (did("request_user_input_async")) await until(answered, 9000); // At work as the answer comes.
-      else if (text.includes('source="goal"')) answer = asks;
-      const item = { id: `item_${id}`, call_id: `call_${id}`, status: "completed", ...answer };
+      const id = ++asked;
+      const item = { id: `item_${id}`, call_id: `call_${id}`, status: "completed", ...(await answer((await req.json()) as Body)) };
       const usage = { input_tokens: 9, output_tokens: 1, total_tokens: 10 };
       const said = [
         { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
@@ -275,14 +265,12 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
       });
     },
   });
-  try {
-    host.config = { binaryPath: binary };
-    host.env = { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home, NO_PROXY: "127.0.0.1", RUST_LOG: "error" };
-    const goal: unknown[] = [];
-    host.storeNote = (_id: string, note: Record<string, unknown>) => void goal.push(note.attachment);
-    writeFileSync(
-      join(home, "config.toml"),
-      `model_provider = "local_fixture"
+  host.locale = "en";
+  host.config = { binaryPath: binary };
+  host.env = { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home, NO_PROXY: "127.0.0.1", RUST_LOG: "error" };
+  writeFileSync(
+    join(home, "config.toml"),
+    `model_provider = "local_fixture"
 model = "gpt-6.3-astra"
 [model_providers.local_fixture]
 name = "Fixture"
@@ -291,21 +279,100 @@ wire_api = "responses"
 [analytics]
 enabled = false
 `,
-    );
-    const session = await create({ cwd, settings: { model: "gpt-6.3-astra" } });
+  );
+  const cards = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request] : []));
+  const texts = () => events.flatMap((e) => (e.type === "itemCompleted" && e.item?.t === "text" ? [e.item.text] : []));
+  const notices = () => events.flatMap((e) => (e.type === "itemUpserted" && e.item.t === "notice" ? [e.item.text] : []));
+  const session = await create({ cwd, settings: { model: "gpt-6.3-astra" } });
+  return { dir, home, host, emit, events, session, cards, texts, notices, stop: () => server.stop(true) };
+}
+
+test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and hears the answer", async () => {
+  const asks = call("functions", "request_user_input_async", { questions: [{ title: "Which colour?", options: ["Red", "Blue"] }] });
+  const { host, emit, events, session, cards, texts, stop } = await played(async ({ input }) => {
+    const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
+    const did = (tool: string) => input.some((item) => item.name === tool);
+    if (did("update_goal")) return say("All of it");
+    if (text.includes("Which colour?\nRed")) return call("goals", "update_goal", { status: "complete" });
+    if (did("request_user_input_async")) // At work as the answer comes.
+      await until(() => events.some((e) => e.type === "interactionResolved"), 9000);
+    else if (text.includes('source="goal"')) return asks;
+    return say("Half of it"); // Of the user's own turn. The next is Codex's.
+  });
+  try {
+    const goal: unknown[] = [];
+    host.storeNote = (_id: string, note: Record<string, unknown>) => void goal.push(note.attachment);
     const turn = session.send({ id: "goal", text: "/goal Do all of it" }, emit);
-    const card = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request.id] : []))[0];
-    await until(() => card() !== undefined, 9000);
-    await session.answer!(card()!, { type: "question", picks: [["Red"]] });
+    await until(() => cards().length > 0, 9000);
+    await session.answer!(cards()[0]!.id, { type: "question", picks: [["Red"]] });
     await turn;
     expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([{ turnId: "goal", interrupted: false }]);
     expect(goal).toMatchObject([
       { condition: "Do all of it", met: false, sentinel: true },
       { condition: "Do all of it", met: true },
     ]);
-    const texts = events.flatMap((e) => (e.type === "itemCompleted" && e.item?.t === "text" ? [e.item.text] : []));
-    expect([texts[0], texts.at(-1)]).toEqual(["Half of it", "All of it"]);
+    expect([texts()[0], texts().at(-1)]).toEqual(["Half of it", "All of it"]);
   } finally {
-    await server.stop(true);
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native approvals: a yes that lasts, and Codex's own review with the last word the user's", async () => {
+  const verdicts = ["deny", "allow"];
+  const ran = (input: Body["input"]) => input.at(-1)!.type === "custom_tool_call_output";
+  const { dir, home, emit, session, cards, notices, stop } = await played(({ input, text }) => {
+    if (JSON.stringify(text ?? "").includes("codex_output_schema")) {
+      const outcome = verdicts.shift();
+      return say(JSON.stringify({ risk_level: "low", user_authorization: "low", outcome, rationale: `I ${outcome}.` }));
+    }
+    if (ran(input)) return say("Done");
+    const wanted = JSON.stringify(input).match(/make \w+/g)!.at(-1)!.slice(5);
+    const args = { cmd: `touch ${join(dir, wanted)}`, sandbox_permissions: "require_escalated", justification: "Outside", ...(wanted === "one" ? { prefix_rule: ["touch"] } : {}) };
+    return { type: "custom_tool_call", name: "exec", input: `text(await tools.exec_command(${JSON.stringify(args)}))` };
+  });
+  const made = (name: string) => existsSync(join(dir, name));
+  try {
+    // Reviewed by Codex: turned down, told, and let through by the user.
+    await session.select!("permission", "auto");
+    await session.send({ id: "t1", text: "make first" }, emit);
+    expect([made("first"), notices().at(-1)]).toEqual([
+      false, `The automatic review did not allow \`touch ${join(dir, "first")}\`. I deny.\n\nSend \`/approve 1\` to allow it.`,
+    ]);
+    await session.send({ id: "t2", text: "/approve" }, emit);
+    expect([made("first"), notices().length, cards().length]).toEqual([true, 1, 0]);
+
+    // Back to asking: the thread does not stay with Codex's reviewer.
+    await session.select!("permission", "default");
+    const turn = session.send({ id: "t3", text: "make one" }, emit);
+    await until(() => cards().length > 0, 9000);
+    expect(cards()[0]).toMatchObject({ type: "approval", alwaysAllowLabel: "Always allow: touch …" });
+    await session.answer!(cards()[0]!.id, { type: "approval", decision: "allowAlways" });
+    await turn;
+    await session.send({ id: "t4", text: "make two" }, emit);
+    expect([made("one"), made("two"), cards().length]).toEqual([true, true, 1]);
+    expect(await Bun.file(join(home, "rules/default.rules")).text()).toContain('prefix_rule(pattern=["touch"], decision="allow")');
+  } finally {
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native subagents: one is stopped, and the conversation goes on", async () => {
+  const { emit, events, session, texts, stop } = await played(({ input }) => {
+    const did = (tool: string) => input.some((item) => item.name === tool);
+    if (did("wait_agent")) return say("Went on");
+    if (did("spawn_agent")) return call("collaboration", "wait_agent", { timeout_ms: 10_000 });
+    if (JSON.stringify(input).includes("Have it helped")) return call("collaboration", "spawn_agent", { task_name: "helper", message: "Wait", fork_turns: "none" });
+    return { type: "custom_tool_call", name: "exec", input: 'text(await tools.exec_command({ cmd: "sleep 30", yield_time_ms: 25000 }))' };
+  });
+  try {
+    const tasks = () => events.flatMap((e) => (e.type === "tasks" ? [e.tasks] : [])).at(-1) ?? [];
+    const turn = session.send({ id: "t1", text: "Have it helped" }, emit);
+    await until(() => !!tasks()[0]?.stoppable, 9000);
+    await session.stopTask!(tasks()[0]!.id);
+    await until(() => tasks()[0]?.status === "failed", 3000);
+    await turn;
+    expect([texts().at(-1), events.findLast((e) => e.type === "turnEnded")]).toMatchObject(["Went on", { interrupted: false }]);
+  } finally {
+    await stop();
   }
 }, 45_000);

@@ -59,7 +59,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           defaultReasoningEffort:"high",
           supportedReasoningEfforts:[{reasoningEffort:"low"},{reasoningEffort:"high"}],
           ...(process.env.WITH_FAST_TIERS ? {
-            serviceTiers:[{id:"priority",name:"Fast",description:"2x speed, increased usage"}],
+            serviceTiers:[{id:"priority",name:"Fast",description:"2x speed, increased usage"},{id:"ultrafast",name:"Ultrafast"}],
             additionalSpeedTiers:["fast"],
           } : {}),
         },
@@ -235,17 +235,23 @@ describe("Codex integrated session", () => {
     await send("accept-edits");
     await session.select!("permission", "bypassPermissions");
     await send("bypass");
+    await session.select!("permission", "auto");
+    await send("reviewed-by-codex");
+    await session.select!("permission", "bypassPermissions");
     await session.select!("mode", "ask");
     await send("ask-stays-read-only");
+    // Codex keeps the reviewer to the thread: every turn says whose it is.
     const turns = requests("turn/start").map((m) => ({
       sandbox: m.params.sandboxPolicy.type,
+      reviewer: m.params.approvalsReviewer,
       approval: m.params.approvalPolicy,
     }));
     expect(turns).toEqual([
-      { sandbox: "workspaceWrite", approval: "on-request" },
-      { sandbox: "workspaceWrite", approval: "on-request" },
+      { sandbox: "workspaceWrite", reviewer: "user", approval: "on-request" },
+      { sandbox: "workspaceWrite", reviewer: "user", approval: "on-request" },
       {
         sandbox: "dangerFullAccess",
+        reviewer: "user",
         approval: {
           granular: {
             sandbox_approval: false,
@@ -256,7 +262,8 @@ describe("Codex integrated session", () => {
           },
         },
       },
-      { sandbox: "readOnly", approval: "never" },
+      { sandbox: "workspaceWrite", reviewer: "auto_review", approval: "on-request" },
+      { sandbox: "readOnly", reviewer: "user", approval: "never" },
     ]);
   });
 
@@ -325,6 +332,31 @@ describe("Codex integrated session", () => {
           e.type === "itemUpserted" && e.id === "extra" && e.item.t === "user" && !e.item.queued,
       ),
     ).toBe(true);
+  });
+
+  test("takes a message into the turn under way, or says that it has to wait", async () => {
+    const { session, send, requests } = await make();
+    const steer = (text: string) => session.steer!({ id: `with:${text}`, text });
+    const sent = () => requests("turn/steer").map(({ params }) => [params.expectedTurnId, params.clientUserMessageId, params.input[0].text]);
+    expect(await steer("too early")).toBe(false);
+    const turn = send("wait");
+    await until(() => requests("turn/start").length === 1);
+    await Bun.sleep(15);
+    // Commands are the CLI's, not the model's to read. A path is no command.
+    for (const command of ["/compact", "/goal pause", "!ls"]) expect(await steer(command)).toBe(false);
+    expect(sent()).toEqual([]);
+    expect(await steer("/etc/hosts too")).toBe(true);
+    await turn;
+    expect(sent()).toEqual([["wait", "with:/etc/hosts too", "/etc/hosts too"]]);
+    expect(await steer("too late")).toBe(false);
+    expect(requests("turn/start")).toHaveLength(1);
+
+    // Right after the first message, with Codex still to be started.
+    const fresh = await make();
+    const begun = fresh.send("wait");
+    expect(await fresh.session.steer!({ id: "more", text: "and more" })).toBe(true);
+    await begun;
+    expect(fresh.requests("turn/steer")[0].params).toMatchObject({ expectedTurnId: "wait", clientUserMessageId: "more" });
   });
 
   test("cancel while preparing never dispatches the canceled input", async () => {
@@ -491,7 +523,7 @@ describe("Codex integrated session", () => {
     expect(next[0]!.model!.selected).toBe("test");
     expect(next[0]!.effort!.optionsByModel?.test?.map((o) => o.id)).toEqual(["low", "high"]);
     expect(next[0]!.effort!.selected).toBe("high");
-    expect(next[0]!.fast!.optionsByModel?.test?.map((o) => o.id)).toEqual(["fast"]);
+    expect(next[0]!.fast!.optionsByModel?.test?.map((o) => o.id)).toEqual(["fast", "ultrafast"]);
     expect(next[0]!.fast!.optionsByModel?.simple).toEqual([]);
 
     // Different accountId does not inherit the default account's cached catalog
@@ -651,7 +683,7 @@ describe("Codex integrated session", () => {
     expect(requests("thread/start")[0].params.serviceTier).toBeUndefined();
     expect(requests("turn/start")[0].params.serviceTier).toBeUndefined();
     const afterList = states.find((s) => s.fast?.optionsByModel);
-    expect(afterList?.fast?.optionsByModel?.test?.map((o) => o.id)).toEqual(["fast"]);
+    expect(afterList?.fast?.optionsByModel?.test?.map((o) => o.id)).toEqual(["fast", "ultrafast"]);
     expect(afterList?.fast?.optionsByModel?.simple).toEqual([]);
 
     // Enabling fast sends the server-declared wire tier ("priority").
@@ -666,21 +698,32 @@ describe("Codex integrated session", () => {
     await send("third");
     expect(requests("turn/start")[2].params.serviceTier).toBeNull();
 
+    // Another tier goes by its own name.
+    await session.select!("fast", "ultrafast", "test");
+    expect(states.at(-1)?.fast?.selected).toBe("ultrafast");
+    await send("ultrafast");
+    expect(requests("turn/start")[3].params.serviceTier).toBe("ultrafast");
+
     // Switching from fast-enabled model to a model without fast resets to standard.
     await session.select!("fast", "fast", "test");
     await session.select!("model", "simple");
     expect(states.at(-1)?.fast?.selected).toBe("standard");
     await send("fourth");
-    expect(requests("turn/start")[3].params.serviceTier).toBeNull();
+    expect(requests("turn/start")[4].params.serviceTier).toBeNull();
 
     // Resuming a thread whose server reports priority tier reflects fast in UI state.
-    const resumed = await make(
-      { resume: { id: "saved-fast", title: "Saved", updatedAt: 1, cwd: "/tmp" } },
-      false,
-      { WITH_FAST_TIERS: "1", RESUME_SERVICE_TIER: "priority" },
-    );
-    await resumed.session.prepare!(resumed.emit);
-    expect(resumed.states.filter((s) => s.fast).at(-1)?.fast?.selected).toBe("fast");
+    // One that is no speed to pick (flex, from config.toml) stays as it is.
+    for (const [tier, selected, sent] of [["priority", "fast", "priority"], ["ultrafast", "ultrafast", "ultrafast"], ["flex", "standard", undefined]]) {
+      const resumed = await make(
+        { resume: { id: "saved-fast", title: "Saved", updatedAt: 1, cwd: "/tmp" } },
+        false,
+        { WITH_FAST_TIERS: "1", RESUME_SERVICE_TIER: tier! },
+      );
+      await resumed.session.prepare!(resumed.emit);
+      expect(resumed.states.filter((s) => s.fast).at(-1)?.fast?.selected).toBe(selected);
+      await resumed.send("on");
+      expect(resumed.requests("turn/start")[0].params.serviceTier).toBe(sent);
+    }
   });
 
   test("retries without serviceTier when older Codex CLI rejects the field", async () => {

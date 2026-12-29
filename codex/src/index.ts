@@ -17,6 +17,7 @@ import {
   type KernelSessionContext,
   type KernelTurn,
   type KernelTask,
+  type LocalizedText,
   type ModelSettingState,
   type ProjectRecord,
   type Question,
@@ -53,17 +54,27 @@ import {
   getModelRetryDelaysMs,
   getModels,
   listModels,
+  normalizeSpeed,
   readLastModels,
   saveLastModels,
 } from "./models.ts";
 import { resolveCodexHomeForAccount } from "./accounts.ts";
 import { addonArgs, addonEnv, addonsForThread, threadAddons } from "./addons.ts";
+import {
+  answerCommand,
+  COMMAND_NAMES,
+  elsewhere,
+  parseCommand,
+  reviewTarget,
+  sessionCommands,
+} from "./commands.ts";
 import { compatibility, mismatch } from "./compat.ts";
-import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
+import { listedHomes, separateArgs, sharedHookKey, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
 import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
 import { goalNote, keptGoal, parseGoalCommand, type CodexGoal } from "./goal.ts";
+import { approvalOf, deniedNotice } from "./reviews.ts";
 import {
   buildSessionCommands,
   commandsSignature,
@@ -100,17 +111,6 @@ const UNSUPPORTED_APPROVAL_POLICY_PATTERN =
   /unknown variant|unknown field|unrecognized field|invalid type|expected a string|invalid param|approvalPolicy|approval_policy|granular|AskForApproval/i;
 const UNSUPPORTED_REMOTE_APPROVAL_MODE_PATTERN =
   /default_tools_approval_mode|unknown configuration field[^\n]*mcp_servers|unknown field[^\n]*mcp_servers/i;
-
-function normalizeFastSelection(value: string | undefined): "fast" | "standard" {
-  const lower = value?.trim().toLowerCase();
-  return lower === "fast" || lower === "priority" ? "fast" : "standard";
-}
-
-function isFastServiceTier(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const lower = value.trim().toLowerCase();
-  return lower === "fast" || lower === "priority";
-}
 
 function parseContextTokens(value: unknown): number | undefined {
   if (typeof value === "number") {
@@ -401,6 +401,7 @@ export const CODEX_CAPABILITIES = [
   "model",
   "mode",
   "permission",
+  "autoApprove",
   "effort",
   "contextSize",
   "fast",
@@ -451,6 +452,7 @@ const MODES: KernelOption[] = [
 const PERMISSIONS: KernelOption[] = [
   { id: "default", label: "Ask on request" },
   { id: "acceptEdits", label: "Allow workspace edits" },
+  { id: "auto", label: "Approve for me", description: "Codex reviews what it would ask" },
   { id: "dontAsk", label: "Reject requests for extra access" },
   { id: "bypassPermissions", label: "Full access without prompts", caution: true },
 ];
@@ -462,24 +464,6 @@ interface QueuedTurn {
   reject: (err: unknown) => void;
 }
 
-const COMMANDS: KernelCommand[] = [
-  {
-    name: "goal",
-    description: "Set a goal Codex keeps working toward until it is met",
-    argumentHint: "<objective | pause | resume | clear>",
-  },
-  {
-    name: "skill",
-    description: "List or invoke an available skill",
-    argumentHint: "[name] [args]",
-  },
-  { name: "review", description: "Review uncommitted changes" },
-  { name: "compact", description: "Summarize the conversation" },
-  { name: "init", description: "Write an AGENTS.md for this project" },
-  { name: "diff", description: "Ask Codex to summarize the current Git diff" },
-  { name: "new", description: "Start a new chat" },
-];
-const BUILTIN_COMMAND_NAMES = new Set(COMMANDS.map((c) => c.name.toLowerCase()));
 
 function toSandboxPolicy(
   mode: SandboxMode,
@@ -648,9 +632,9 @@ class CodexSession implements KernelSession {
   private effortOptionsByModel: Record<string, KernelOption[]> = {};
   private selectedContext: string;
   private contextByModel: Record<string, string> = {};
-  private selectedFast: "fast" | "standard" = "standard";
+  private selectedFast = "standard";
   private explicitFast = false;
-  private fastByModel: Record<string, "fast" | "standard"> = {};
+  private fastByModel: Record<string, string> = {};
   private fastOptionsByModel: Record<string, KernelOption[]> = {};
   private fastWireTierByModel: Record<string, string> = {};
   private hasServerFastMetadata = false;
@@ -689,6 +673,8 @@ class CodexSession implements KernelSession {
   private goalSynced = false;
   /** It is one another agent was at: Codex hears of it with the next message. */
   private goalToSet = false;
+  /** What the automatic review turned down in this conversation. */
+  private denied: Record<string, unknown>[] = [];
   /** Turns Codex has begun, its own toward a goal among them. */
   private turnsBegun = 0;
   /** In a turn, and Codex in none: before its next one toward a goal, or the user's answer. */
@@ -764,13 +750,13 @@ class CodexSession implements KernelSession {
     const rawFast = nonEmptyCodexString(ctx.settings.fast) ?? nonEmptyCodexString(ctx.fast);
     if (rawFast !== undefined) {
       this.explicitFast = true;
-      this.selectedFast = normalizeFastSelection(rawFast);
+      this.selectedFast = normalizeSpeed(rawFast);
       this.fastByModel[this.selectedModel] = this.selectedFast;
     }
-    if (cachedCatalog && !this.modelSupportsFast(this.selectedModel)) {
-      this.selectedFast = "standard";
-      if (this.fastByModel[this.selectedModel] === "fast") {
-        this.fastByModel[this.selectedModel] = "standard";
+    if (cachedCatalog) {
+      this.selectedFast = this.speedOn(this.selectedModel, this.selectedFast);
+      if (this.fastByModel[this.selectedModel]) {
+        this.fastByModel[this.selectedModel] = this.selectedFast;
       }
     }
     this.contextWindow = this.resolveContextWindow() ?? DEFAULT_CONTEXT_WINDOW;
@@ -830,7 +816,8 @@ class CodexSession implements KernelSession {
   }
 
   private buildCommands(): KernelCommand[] {
-    return buildSessionCommands(COMMANDS, this.getSkillCatalog(), this.resolveBrief());
+    const own = sessionCommands(this.ctx.host.locale);
+    return buildSessionCommands(own, this.getSkillCatalog(), this.resolveBrief());
   }
 
   private emitCommandsIfChanged(emit: SessionEmitter): void {
@@ -895,17 +882,19 @@ class CodexSession implements KernelSession {
     return state;
   }
 
-  private modelSupportsFast(model: string): boolean {
-    if (!this.hasServerFastMetadata) return !this.hasServerModels;
-    return (this.fastOptionsByModel[model]?.length ?? 0) > 0;
+  /** `speed` where `model` has it, else the standard one. */
+  private speedOn(model: string, speed = "standard"): string {
+    // With no list from Codex yet, as it was picked.
+    if (!this.hasServerFastMetadata && !this.hasServerModels) return speed;
+    return this.fastOptionsByModel[model]?.some(({ id }) => id === speed) ? speed : "standard";
   }
 
   private resolveServiceTierForRequest(): string | null | undefined {
     if (this.serverRejectsServiceTier) return undefined;
     const model = this.selectedModel;
-    const mode = this.fastByModel[model] ?? this.selectedFast;
-    if (mode === "fast" && this.modelSupportsFast(model)) {
-      return this.fastWireTierByModel[model] ?? "fast";
+    const speed = this.speedOn(model, this.fastByModel[model] ?? this.selectedFast);
+    if (speed !== "standard") {
+      return speed === "fast" ? (this.fastWireTierByModel[model] ?? "fast") : speed;
     }
     if (this.explicitFast || this.appliedServiceTier != null) {
       return null;
@@ -1040,6 +1029,34 @@ class CodexSession implements KernelSession {
     entry.emit.queueReordered(this.queue.map((e) => e.turn.id));
   }
 
+  /** Has the turn under way take up a message; false where that has to wait for its end. */
+  async steer(turn: KernelTurn): Promise<boolean> {
+    const typed = turn.text.trimStart();
+    if (SLASH_COMMAND_PATTERN.test(typed) || (this.runsShell && /^!(?!!)/.test(typed))) return false;
+    // Just begun, it is on its way to Codex yet. While a question is open nothing more comes.
+    const { activeTurnId } = this;
+    for (let waited = 0; waited < 10_000; waited += 50) {
+      if (this.serverTurnId || !activeTurnId || this.activeTurnId !== activeTurnId || this.asked.size) break;
+      await Bun.sleep(50);
+    }
+    const { client, threadId, serverTurnId } = this;
+    if (!client || !threadId || !serverTurnId || this.manualCompact) return false;
+    try {
+      await client.request("turn/steer", {
+        threadId,
+        expectedTurnId: serverTurnId,
+        clientUserMessageId: turn.id,
+        input: this.buildTurnInput(turn).input,
+      });
+    } catch (error) {
+      // Over by now, or one that takes nothing in (a review).
+      if (error instanceof CodexRpcError) return false;
+      throw error;
+    }
+    this.extraTurnItems.set(turn.id, serverTurnId);
+    return true;
+  }
+
   async sendQueuedNow(turnId: string): Promise<void> {
     const index = this.queue.findIndex((e) => e.turn.id === turnId);
     if (index < 0) return;
@@ -1148,7 +1165,7 @@ class CodexSession implements KernelSession {
 
     if (allowSkillResolve) {
       const catalog = this.getSkillCatalog();
-      const slash = resolveSlashSkillInvocation(rawText, catalog, BUILTIN_COMMAND_NAMES);
+      const slash = resolveSlashSkillInvocation(rawText, catalog, COMMAND_NAMES);
       if (slash?.kind === "invoke") {
         if (slash.target.kind === "codex") {
           const { skill } = slash.target;
@@ -1297,7 +1314,9 @@ class CodexSession implements KernelSession {
 
     try {
       const command = turn.text.trim();
-      if (command === "/new") {
+      const typed = parseCommand(command);
+      if (typed?.name === "new") {
+        if (typed.args) emit.sessionRenamed(typed.args);
         this.goalChanged(null);
         this.resetThread();
         this.mismatchTold = undefined;
@@ -1322,7 +1341,7 @@ class CodexSession implements KernelSession {
         const parsedSkill = resolveSlashSkillInvocation(
           command,
           this.getSkillCatalog(),
-          BUILTIN_COMMAND_NAMES,
+          COMMAND_NAMES,
         );
         if (parsedSkill?.kind === "listSkills") {
           emit.notice(`${turn.id}:skills`, "command", formatSkillsListNotice(this.getSkillCatalog()));
@@ -1342,7 +1361,7 @@ class CodexSession implements KernelSession {
           const retryParsed = resolveSlashSkillInvocation(
             command,
             this.getSkillCatalog(),
-            BUILTIN_COMMAND_NAMES,
+            COMMAND_NAMES,
           );
           if (!retryParsed || retryParsed.kind === "unknownSkill") {
             emit.notice(
@@ -1386,9 +1405,29 @@ class CodexSession implements KernelSession {
         return;
       }
 
-      const review =
-        !this.pendingBrief &&
-        /^\/review(?:\s+([\s\S]+))?$/.exec(command);
+      const shell = /^!(?!!)\s*(\S[\s\S]*)$/.exec(command)?.[1];
+      if (shell && this.runsShell) {
+        const over = this.nextSubTurn();
+        await client.request("thread/shellCommand", { threadId, command: shell });
+        this.threadHasRollout = true;
+        const interrupted = await this.turnsOver(turn.id, over);
+        if (this.activeTurnId === turn.id) this.endTurn(turn.id, interrupted);
+        return;
+      }
+      // Codex tells the model of it; the turn below has it try again.
+      const denied =
+        typed?.name === "approve" && this.denied[(Number(typed.args) || this.denied.length) - 1];
+      if (denied) await client.request("thread/approveGuardianDeniedAction", approvalOf(denied));
+      const answer = typed && !denied && (await this.answerTyped(client, threadId, typed));
+      if (this.activeTurnId !== turn.id) return;
+      if (answer) {
+        emit.notice(`${turn.id}:command`, "command", answer);
+        this.sendInterrupt(); // As in `manageGoal`.
+        this.endTurn(turn.id, false);
+        return;
+      }
+
+      const review = !this.pendingBrief && typed?.name === "review";
       if (command === "/compact" || review) {
         if (review && (this.policy().sandbox === "read-only" || this.selectedMode !== "agent")) {
           throw new Error("Switch to Agent mode to run a native review.");
@@ -1400,9 +1439,7 @@ class CodexSession implements KernelSession {
           ? await client.request<{ turn?: { id?: string } }>("review/start", {
               threadId,
               delivery: "inline",
-              target: review[1]
-                ? { type: "custom", instructions: review[1] }
-                : { type: "uncommittedChanges" },
+              target: reviewTarget(typed!.args),
             })
           : await client.request<{ turn?: { id?: string } }>("thread/compact/start", { threadId });
         this.acceptTurnId(turn.id, result.turn?.id);
@@ -1427,7 +1464,8 @@ class CodexSession implements KernelSession {
         files: [], skills: [], instructions: pending.text,
       });
 
-      let said = goalCmd ? (resumesGoal ? "Go on with the goal." : objective) : undefined;
+      let said = goalCmd ? (resumesGoal ? "Go on with the goal." : objective)
+        : denied ? "I approve what the automatic review did not allow. Do it now." : undefined;
       for (let part = 0; ; part++) {
         const built = this.buildTurnInput(turn, {
           reminder: part === 0 ? fallbackReminder : null,
@@ -1497,6 +1535,8 @@ class CodexSession implements KernelSession {
     const settings: Record<string, unknown> = {
       model: requestedModel,
       approvalPolicy,
+      // Codex keeps the last one to a thread, and with some accounts takes auto_review by itself.
+      approvalsReviewer: this.selectedPermission === "auto" ? "auto_review" : "user",
       sandboxPolicy: toSandboxPolicy(this.readOnlyTurn ? "read-only" : sandbox, writableRoots),
     };
     if (this.ctx.cwd) settings.cwd = this.ctx.cwd;
@@ -1516,6 +1556,67 @@ class CodexSession implements KernelSession {
       };
     }
     return settings;
+  }
+
+  /**
+   * Whether `!command` runs: Codex runs it outside the sandbox, so only where the
+   * user alone writes (not in a bot's chat) and the project is on this machine.
+   */
+  private get runsShell(): boolean {
+    return (
+      !this.disablesBuiltinTools &&
+      this.ctx.approvesAll !== true &&
+      this.ctx.workspace?.ownPrompt !== true &&
+      this.resolveBrief()?.ownPrompt !== true
+    );
+  }
+
+  /** What the CLI answers by itself; nothing for a message, a skill or another command. */
+  private async answerTyped(
+    client: CodexClient,
+    threadId: string,
+    { name, args }: { name: string; args: string },
+  ): Promise<string | undefined> {
+    const { locale } = this.ctx.host;
+    if (!COMMAND_NAMES.has(name)) {
+      const known = resolveSlashSkillInvocation(`/${name}`, this.getSkillCatalog(), COMMAND_NAMES);
+      return known ? undefined : elsewhere(name, locale);
+    }
+    const said = await answerCommand(name, args, {
+      request: (method, params) => client.request(method, params, 60_000),
+      threadId,
+      cwd: this.ctx.cwd,
+      locale,
+      status: () => this.statusLines(client, threadId),
+      hookKey: (key) => sharedHookKey(this.ctx.host, key),
+    });
+    if (name === "rename" && args) this.currentEmit.sessionRenamed(args);
+    return said;
+  }
+
+  private statusLines(client: CodexClient, threadId: string): [LocalizedText, string][] {
+    const count = (n: number) => n.toLocaleString("en-US");
+    const effort = this.effortByModel[this.selectedModel] ?? this.selectedEffort;
+    const fast = this.fastByModel[this.selectedModel] ?? this.selectedFast;
+    const { sandbox } = this.policy();
+    const total = this.lastTotalUsage;
+    return [
+      ["Codex", client.version ?? "?"],
+      [
+        { en: "Model", zh: "模型" },
+        [`\`${this.selectedModel}\``, effort, fast === "standard" ? "" : fast].filter(Boolean).join(" · "),
+      ],
+      [{ en: "Mode", zh: "模式" }, `${this.selectedMode} · ${this.selectedPermission} · ${sandbox}`],
+      [{ en: "Folder", zh: "目录" }, `\`${this.ctx.cwd ?? "?"}\``],
+      [{ en: "Context", zh: "上下文" }, `${count(this.contextUsed)} / ${count(this.contextWindow)}`],
+      ...(total
+        ? [[{ en: "Tokens", zh: "已用 token" }, `${count(total.input)} → ${count(total.output)}`] as [LocalizedText, string]]
+        : []),
+      ...(this.goal
+        ? [[{ en: "Goal", zh: "目标" }, `${this.goal.objective} (${this.goal.status})`] as [LocalizedText, string]]
+        : []),
+      [{ en: "Conversation", zh: "对话" }, `\`${threadId}\``],
+    ];
   }
 
   private nextSubTurn(): Promise<boolean> {
@@ -1660,7 +1761,7 @@ class CodexSession implements KernelSession {
         const quoted = said.map((pair) => pair.map((s) => `"${s.replace(/[\\"]/g, "\\$&")}"`).join("="));
         row("succeeded", `User has answered your questions: ${quoted.join(", ")}.`);
         const text = said.map((pair) => pair.join("\n")).join("\n\n");
-        void this.steer(text).then((heard) => resolve(heard ? "" : text));
+        void this.hear(text).then((heard) => resolve(heard ? "" : text));
       });
     });
     this.asked.add(told);
@@ -1668,7 +1769,7 @@ class CodexSession implements KernelSession {
   }
 
   /** Says `text` in Codex's running turn; whether there was one. */
-  private async steer(text: string): Promise<boolean> {
+  private async hear(text: string): Promise<boolean> {
     const { client, threadId, serverTurnId } = this;
     if (!client || !threadId || !serverTurnId) return false;
     const input = [{ type: "text", text, text_elements: [] }];
@@ -1844,7 +1945,9 @@ class CodexSession implements KernelSession {
   }
 
   async stopTask(taskId: string): Promise<void> {
-    await this.terminals?.stop(taskId);
+    const agent = this.activity.turnOf(taskId);
+    if (agent) await this.client?.request("turn/interrupt", agent);
+    else await this.terminals?.stop(taskId);
   }
 
   private dropTerminals(): void {
@@ -2023,9 +2126,7 @@ class CodexSession implements KernelSession {
         this.selectedContext = patchContext;
         this.contextWindow = this.resolveContextWindow() ?? DEFAULT_CONTEXT_WINDOW;
       }
-      const nextFast: "fast" | "standard" = this.modelSupportsFast(id)
-        ? (this.fastByModel[id] ?? "standard")
-        : "standard";
+      const nextFast = this.speedOn(id, this.fastByModel[id]);
       const fastChanged = nextFast !== this.selectedFast;
       this.selectedFast = nextFast;
       this.currentEmit.state({
@@ -2078,12 +2179,8 @@ class CodexSession implements KernelSession {
       return;
     }
     if (kind === "fast") {
-      const normalized = normalizeFastSelection(id);
       const targetModel = model ?? this.selectedModel;
-      const effective: "fast" | "standard" =
-        normalized === "fast" && targetModel && !this.modelSupportsFast(targetModel)
-          ? "standard"
-          : normalized;
+      const effective = this.speedOn(targetModel, normalizeSpeed(id));
       this.explicitFast = true;
       if (!model || model === this.selectedModel) {
         this.selectedFast = effective;
@@ -2178,6 +2275,7 @@ class CodexSession implements KernelSession {
     this.addonContext = undefined;
     this.goal = null;
     this.goalToSet = false;
+    this.denied = [];
   }
 
   async release(): Promise<void> {
@@ -2459,7 +2557,8 @@ class CodexSession implements KernelSession {
           !this.diffTurn &&
           this.selectedMode === "agent" &&
           this.selectedPermission === "bypassPermissions",
-        (key) => codexServerName(mcpConfig.serverKeys, key),
+        mcpConfig.serverKeys,
+        this.ctx.host.locale,
       );
       this.mcpStatus = new CodexMcpStatus(
         this.ctx,
@@ -2597,9 +2696,7 @@ class CodexSession implements KernelSession {
         this.effortByModel[this.selectedModel] = requested;
       }
       for (const { id } of nextModels) {
-        if (!this.modelSupportsFast(id) && this.fastByModel[id] === "fast") {
-          this.fastByModel[id] = "standard";
-        }
+        if (this.fastByModel[id]) this.fastByModel[id] = this.speedOn(id, this.fastByModel[id]);
         const choices = effortsByModel[id];
         if (choices && !choices.length) {
           delete this.effortByModel[id];
@@ -2612,11 +2709,10 @@ class CodexSession implements KernelSession {
         }
       }
       this.selectedEffort = this.effortByModel[this.selectedModel] ?? this.selectedEffort;
-      if (!this.modelSupportsFast(this.selectedModel)) {
-        this.selectedFast = "standard";
-      } else if (this.fastByModel[this.selectedModel]) {
-        this.selectedFast = this.fastByModel[this.selectedModel]!;
-      }
+      this.selectedFast = this.speedOn(
+        this.selectedModel,
+        this.fastByModel[this.selectedModel] ?? this.selectedFast,
+      );
       emit.state({
         model: { options: this.models, selected: this.selectedModel },
         effort: this.buildEffortState(),
@@ -2719,15 +2815,12 @@ class CodexSession implements KernelSession {
     emit: SessionEmitter,
     { syncSelection = false }: { syncSelection?: boolean } = {},
   ): void {
-    this.appliedServiceTier = isFastServiceTier(tier) ? tier : null;
-    if (
-      syncSelection &&
-      !this.explicitFast &&
-      isFastServiceTier(tier) &&
-      this.modelSupportsFast(this.selectedModel)
-    ) {
-      this.selectedFast = "fast";
-      this.fastByModel[this.selectedModel] = "fast";
+    const speed = typeof tier === "string" ? normalizeSpeed(tier) : "standard";
+    const offered = this.speedOn(this.selectedModel, speed);
+    // One that is no speed to pick here (flex, from config.toml) is left alone.
+    this.appliedServiceTier = speed === "fast" || offered !== "standard" ? String(tier) : null;
+    if (syncSelection && !this.explicitFast && offered !== "standard") {
+      this.selectedFast = this.fastByModel[this.selectedModel] = offered;
       emit.state({ fast: this.buildFastState() });
     }
   }
@@ -3234,6 +3327,13 @@ class CodexSession implements KernelSession {
       return;
     }
     if (!this.activeTurnId && method !== "thread/name/updated") return;
+    if (method === "item/autoApprovalReview/completed") {
+      if (asCodexRecord(params.review)?.status !== "denied") return;
+      const number = this.denied.push(params);
+      const said = deniedNotice(params, number, this.ctx.host.locale);
+      this.currentEmit.notice(`denied:${params.reviewId}`, "warning", said);
+      return;
+    }
     if (this.activity.notification(method, params) || external) return;
     switch (method) {
       case "turn/started": {
@@ -3558,6 +3658,10 @@ class CodexSession implements KernelSession {
           return;
         }
         const text = typeof item.text === "string" ? item.text : undefined;
+        if (text && text === this.activity.review) {
+          this.currentEmit.itemRemoved(id);
+          return;
+        }
         this.currentEmit.assistantDone(id, text, { at: Date.now() });
         return;
       }
@@ -3793,7 +3897,10 @@ class CodexSession implements KernelSession {
       this.currentEmit.itemCompleted(id);
     }
     for (const item of [...this.commands.values()]) {
-      this.handleItemCompleted({ ...item, status: "failed" });
+      // Left running as the turn ends, it goes on among the background terminals.
+      const goesOn = !interrupted && typeof item.processId === "string";
+      const end = goesOn ? { status: "completed", exitCode: 0 } : { status: "failed" };
+      this.handleItemCompleted({ ...item, ...end });
     }
     for (const item of [...this.mcpToolCalls.values()]) {
       this.handleItemCompleted({ ...item, status: "failed" });
