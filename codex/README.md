@@ -46,8 +46,13 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   Use `/diff` and `/init` for guided prompts. `/new` switches to a fresh thread.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
+- Set Codex's own goal with `/goal <objective>`; `/goal`, `/goal pause`, `/goal resume`
+  and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
+  is complete or blocked, or a usage limit is reached; in the chat that is one turn.
 - Show approvals, structured questions, MCP elicitation, plan steps, Codex
-  subagents, and background terminal tasks. Stop only terminals reported by the
+  subagents, and background terminal tasks. Questions Codex asks while it works on
+  (`request_user_input_async`) are cards too: it hears the answer at once, or as its
+  next message once it is done. Stop only terminals reported by the
   current thread. The UI depends on the host adapter in the matching BaoCode build.
 - Discover MCP tools, refresh, reconnect and initiate authentication. Reconnect
   reloads MCP registrations in the current app-server. Toggle a Codex-configured
@@ -71,6 +76,7 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 
 - **No accounts.** BaoCode copies the login and `config.toml` into the plugin's folder as the first session starts, and runs Codex there: without the user's threads and later settings, and with two copies of one login, which can sign each other out. Here `~/.codex` (or `CODEX_HOME`) stays the one in use. `src/accounts.ts` is kept as upstream has it, and not offered.
 - **The user's own `remote` MCP server is not the app's.** Where `config.toml` has one, upstream gives the app's an alias (`remote_baocode`). Here the app also shows the user's as `codex:remote`, so that it is never approved as its own, and the agent is told the alias.
+- **Goals are Codex's own** (`src/goal.ts`). BaoCode's plugin plays them itself, as Claude Code does, with a request of its own to check each stop, which Codex 0.180 refuses. What the app keeps of a goal beside the conversation and what Codex keeps are made one as the conversation opens: one set while another agent had it is handed to Codex with the next message, one met or cleared meanwhile is cleared there. Codex takes an active goal up again as soon as a conversation is opened; here it waits for your next message, as nothing would show it.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
 - **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
 - **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills and plugins are links to the user's:

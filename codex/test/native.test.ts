@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fixture } from "./harness.ts";
+import { fixture, until } from "./harness.ts";
 import plugin from "../src/index.ts";
 
 // Opt in with BAOCODE_CODEX_TEST_BINARY=/absolute/path/to/codex. Real CLI,
@@ -233,3 +233,79 @@ args = [${JSON.stringify(tool)}]
   },
   45_000,
 );
+
+const asks = {
+  type: "function_call", name: "request_user_input_async", namespace: "functions",
+  arguments: JSON.stringify({ questions: [{ title: "Which colour?", options: ["Red", "Blue"] }] }),
+};
+const met = { type: "function_call", name: "update_goal", namespace: "goals", arguments: '{"status":"complete"}' };
+const say = (text: string) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] });
+
+test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and hears the answer", async () => {
+  const { dir, create, emit, events, host } = fixture();
+  const home = join(dir, "home");
+  const cwd = join(dir, "project");
+  mkdirSync(home);
+  mkdirSync(cwd);
+  const heard: string[] = [];
+  const answered = () => events.some((e) => e.type === "interactionResolved");
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (req.method !== "POST") return new Response(null, { status: 404 });
+      const { input } = (await req.json()) as { input: { name?: string; content?: { text?: string }[] }[] };
+      const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
+      const did = (tool: string) => input.some((item) => item.name === tool);
+      const id = heard.push(text);
+      let answer: object = say("Half of it"); // Of the user's own turn. The next is Codex's.
+      if (did("update_goal")) answer = say("All of it");
+      else if (text.includes("Which colour?\nRed")) answer = met;
+      else if (did("request_user_input_async")) await until(answered, 9000); // At work as the answer comes.
+      else if (text.includes('source="goal"')) answer = asks;
+      const item = { id: `item_${id}`, call_id: `call_${id}`, status: "completed", ...answer };
+      const usage = { input_tokens: 9, output_tokens: 1, total_tokens: 10 };
+      const said = [
+        { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
+        { type: "response.output_item.done", output_index: 0, item },
+        { type: "response.completed", response: { id: `resp_${id}`, status: "completed", output: [item], usage } },
+      ];
+      return new Response(said.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  try {
+    host.config = { binaryPath: binary };
+    host.env = { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home, NO_PROXY: "127.0.0.1", RUST_LOG: "error" };
+    const goal: unknown[] = [];
+    host.storeNote = (_id: string, note: Record<string, unknown>) => void goal.push(note.attachment);
+    writeFileSync(
+      join(home, "config.toml"),
+      `model_provider = "local_fixture"
+model = "gpt-6.3-astra"
+[model_providers.local_fixture]
+name = "Fixture"
+base_url = "http://127.0.0.1:${server.port}/v1"
+wire_api = "responses"
+[analytics]
+enabled = false
+`,
+    );
+    const session = await create({ cwd, settings: { model: "gpt-6.3-astra" } });
+    const turn = session.send({ id: "goal", text: "/goal Do all of it" }, emit);
+    const card = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request.id] : []))[0];
+    await until(() => card() !== undefined, 9000);
+    await session.answer!(card()!, { type: "question", picks: [["Red"]] });
+    await turn;
+    expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([{ turnId: "goal", interrupted: false }]);
+    expect(goal).toMatchObject([
+      { condition: "Do all of it", met: false, sentinel: true },
+      { condition: "Do all of it", met: true },
+    ]);
+    const texts = events.flatMap((e) => (e.type === "itemCompleted" && e.item?.t === "text" ? [e.item.text] : []));
+    expect([texts[0], texts.at(-1)]).toEqual(["Half of it", "All of it"]);
+  } finally {
+    await server.stop(true);
+  }
+}, 45_000);

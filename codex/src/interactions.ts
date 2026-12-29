@@ -14,8 +14,9 @@ type Params = Record<string, unknown>;
 type Prompt = Omit<ApprovalRequest, "id"> | Omit<QuestionRequest, "id">;
 type Reply = (answer?: InteractionAnswer) => Params;
 interface Pending {
-  rpcId: RpcId;
-  reply: Reply;
+  /** None for questions the model does not wait on. */
+  rpcId?: RpcId;
+  settle(answer?: InteractionAnswer): void;
   url?: string;
   opening?: boolean;
 }
@@ -70,6 +71,20 @@ function filePreview(params: Params, changes: unknown): ApprovalPreview | undefi
     params.fileChanges && show(params.fileChanges),
   ].filter(Boolean).join("\n");
   return details ? { type: "text", text: details } : undefined;
+}
+
+/** What `request_user_input_async` asks: Codex sends it as a message of the model's. None for any other. */
+export function asyncQuestions(item: Params): Question[] {
+  if (item.delivery !== "async" || !Array.isArray(item.questions)) return [];
+  return item.questions.flatMap((entry) => {
+    const prompt = text(record(entry)?.title);
+    if (!prompt) return [];
+    const options = Array.isArray(entry.options) ? entry.options.filter(text) : [];
+    return [{
+      prompt, options: options.map((label: string) => ({ label })),
+      allowOther: true, otherLabel: TYPE_HERE,
+    }];
+  });
 }
 
 function approved(answer?: InteractionAnswer): boolean {
@@ -205,13 +220,28 @@ export class CodexInteractions {
     if (Array.isArray(changes)) this.patches.set(itemId, changes);
   }
 
+  /** Asks what the model goes on without; `done` gets an answer to each, nothing once they are skipped. */
+  ask(questions: Question[], done: (answers?: string[]) => void): void {
+    const id = `question:${++nextInteraction}`;
+    this.pending.set(id, {
+      settle(answer) {
+        const said = questions.map((_, i) =>
+          picksFor(answer, i).filter((pick) => pick !== TYPE_HERE && text(pick)).join(", "));
+        done(said.some(Boolean) ? said : undefined);
+      },
+    });
+    this.emit().interactionRequested({ id, type: "question", title: "Codex", questions });
+  }
+
   request(rpcId: RpcId, method: string, params: Params): void {
     for (const pending of this.pending.values()) {
       if (pending.rpcId === rpcId) return;
     }
     const ask = (prompt: Prompt, reply: Reply, url?: string) => {
       const id = `${prompt.type}:${++nextInteraction}`;
-      this.pending.set(id, { rpcId, reply, url });
+      this.pending.set(id, {
+        rpcId, url, settle: (answer) => this.client.respond(rpcId, reply(answer)),
+      });
       this.emit().interactionRequested({ ...prompt, id });
     };
     const unsupported = () => this.client.respondError(
@@ -401,7 +431,7 @@ export class CodexInteractions {
     }
     // Cancellation or a server-side resolution can race the URL callback.
     if (!this.pending.delete(requestId)) return;
-    this.client.respond(pending.rpcId, pending.reply(answer));
+    pending.settle(answer);
     this.emit().interactionResolved(requestId);
   }
 
@@ -414,8 +444,11 @@ export class CodexInteractions {
     }
   }
 
-  clear(): void {
+  /** Gives up on what is open, but with `keepAsked` for the questions the model does not wait on. */
+  clear(keepAsked = false): void {
     this.patches.clear();
-    for (const id of [...this.pending.keys()]) void this.answer(id);
+    for (const [id, { rpcId }] of [...this.pending]) {
+      if (!keepAsked || rpcId !== undefined) void this.answer(id);
+    }
   }
 }

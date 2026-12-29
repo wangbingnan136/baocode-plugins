@@ -19,6 +19,7 @@ import {
   type KernelTask,
   type ModelSettingState,
   type ProjectRecord,
+  type Question,
   type SessionEmitter,
   type SessionRecord,
   type ToolStatus,
@@ -41,7 +42,7 @@ import { renderHistoryTurn, type ThreadResult, type HistoryTurn, type Row } from
 import { restoreSwarm, readSwarmTranscript } from "./swarm.ts";
 import { CodexActivity } from "./activity.ts";
 import { auxiliaryPrompt } from "./auxiliary.ts";
-import { CodexInteractions } from "./interactions.ts";
+import { asyncQuestions, CodexInteractions } from "./interactions.ts";
 import { CodexTerminals } from "./terminals.ts";
 import { CodexMcpStatus } from "./mcp_status.ts";
 import {
@@ -62,25 +63,7 @@ import { listedHomes, separateArgs, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
 import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
-import {
-  GOAL_CHECK_SYSTEM,
-  GOAL_CHECK_TIMEOUT_MS,
-  MAX_GOAL_CHECKS,
-  buildGoalCheckPrompt,
-  buildGoalContinuationPrompt,
-  buildGoalInitialPrompt,
-  buildGoalInstruction,
-  extractActiveGoalFromChain,
-  extractTranscriptFromChain,
-  formatGoalTranscript,
-  parseGoalCommand,
-  parseGoalVerdict,
-  toGoalStatusStoreEntry,
-  trimTranscriptEntries,
-  type ActiveGoalState,
-  type GoalStatusRecord,
-  type GoalVerdict,
-} from "./goal.ts";
+import { goalNote, keptGoal, parseGoalCommand, type CodexGoal } from "./goal.ts";
 import {
   buildSessionCommands,
   commandsSignature,
@@ -111,8 +94,6 @@ const UNSUPPORTED_SERVICE_TIER_PATTERN =
   /unknown field|unrecognized field|invalid param|serviceTier|service_tier/i;
 const UNSUPPORTED_SKILL_INPUT_PATTERN =
   /unknown variant|unknown field|invalid.*skill|unsupported.*skill|UserInput/i;
-const UNSUPPORTED_ISOLATION_PATTERN =
-  /unknown field|unrecognized field|invalid param|isolatedDynamicTools|dynamicTools|environments/i;
 const APPROVAL_POLICY_FIELD_PATTERN =
   /approvalPolicy|approval_policy|granular|sandbox_approval|skill_approval|request_permissions|mcp_elicitations|AskForApproval/i;
 const UNSUPPORTED_APPROVAL_POLICY_PATTERN =
@@ -484,8 +465,8 @@ interface QueuedTurn {
 const COMMANDS: KernelCommand[] = [
   {
     name: "goal",
-    description: "Set a goal the agent keeps working toward until it is met",
-    argumentHint: "<condition | clear>",
+    description: "Set a goal Codex keeps working toward until it is met",
+    argumentHint: "<objective | pause | resume | clear>",
   },
   {
     name: "skill",
@@ -703,19 +684,17 @@ class CodexSession implements KernelSession {
   private skillsRefreshPromise: Promise<void> | null = null;
   private serverRejectsSkillInput = false;
 
-  private activeGoal: ActiveGoalState | null = null;
-  private goalRestored = false;
-  private goalRestorePromise: Promise<void> | null = null;
-  private goalCheckAbort: AbortController | null = null;
-  private goalTranscript: string[] = [];
-  private goalCheckTokens = 0;
-  private readonly auxThreads = new Map<
-    string,
-    {
-      onNotification: (method: string, params: Record<string, unknown>) => void;
-      onAbort: (error: Error) => void;
-    }
-  >();
+  /** The goal of this conversation, as Codex last told. */
+  private goal: CodexGoal | null = null;
+  private goalSynced = false;
+  /** It is one another agent was at: Codex hears of it with the next message. */
+  private goalToSet = false;
+  /** Turns Codex has begun, its own toward a goal among them. */
+  private turnsBegun = 0;
+  /** In a turn, and Codex in none: before its next one toward a goal, or the user's answer. */
+  private between = false;
+  /** What there is still to tell the model for each question it did not wait on. */
+  private readonly asked = new Set<Promise<string>>();
 
   private readonly textLength = new Map<string, number>();
   private readonly reasoning = new Map<string, string>();
@@ -824,9 +803,6 @@ class CodexSession implements KernelSession {
           })
           .catch(() => {});
       });
-    }
-    if (ctx.resume?.id || ctx.sessionId) {
-      void this.restoreGoalIfNeeded();
     }
   }
 
@@ -1114,64 +1090,6 @@ class CodexSession implements KernelSession {
     }
   }
 
-  private totalSessionTokens(): number {
-    const threadTokens = this.lastTotalUsage
-      ? this.lastTotalUsage.input + this.lastTotalUsage.output
-      : 0;
-    return threadTokens + this.goalCheckTokens;
-  }
-
-  private appendGoalTranscript(role: string, text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    this.goalTranscript.push(`${role}:\n${trimmed.slice(0, 4000)}`);
-    if (this.goalTranscript.length > 200) {
-      this.goalTranscript = trimTranscriptEntries(this.goalTranscript);
-    }
-  }
-
-  private recordGoalStatus(record: GoalStatusRecord): void {
-    try {
-      this.ctx.host.storeNote?.(this.ctx.instanceId, toGoalStatusStoreEntry(record), "append");
-    } catch (err) {
-      this.ctx.host.log?.("warn", "Failed to persist Codex goal_status record", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  private restoreGoalIfNeeded(): Promise<void> {
-    if (this.goalRestored) return Promise.resolve();
-    if (this.goalRestorePromise) return this.goalRestorePromise;
-    const reader = this.ctx.host.readStoreChain;
-    if (typeof reader !== "function") {
-      this.goalRestored = true;
-      return Promise.resolve();
-    }
-    const promise = (async () => {
-      try {
-        const snapshot = await reader.call(this.ctx.host, this.ctx.instanceId);
-        const chain = Array.isArray(snapshot?.chain) ? snapshot.chain : [];
-        if (chain.length > 0) {
-          if (!this.activeGoal) {
-            this.activeGoal = extractActiveGoalFromChain(chain, this.totalSessionTokens());
-          }
-          if (this.goalTranscript.length === 0) {
-            this.goalTranscript = extractTranscriptFromChain(chain);
-          }
-        }
-      } catch {
-        // Ignore store-chain errors when unavailable (e.g. unit tests or ephemeral sessions).
-      } finally {
-        this.goalRestored = true;
-      }
-    })().finally(() => {
-      if (this.goalRestorePromise === promise) this.goalRestorePromise = null;
-    });
-    this.goalRestorePromise = promise;
-    return promise;
-  }
-
   private buildTurnInput(
     turn: KernelTurn,
     opts?: {
@@ -1380,14 +1298,7 @@ class CodexSession implements KernelSession {
     try {
       const command = turn.text.trim();
       if (command === "/new") {
-        if (this.activeGoal) {
-          this.recordGoalStatus({
-            condition: this.activeGoal.condition,
-            met: true,
-            sentinel: true,
-          });
-          this.activeGoal = null;
-        }
+        this.goalChanged(null);
         this.resetThread();
         this.mismatchTold = undefined;
         emit.state({ sessionId: null });
@@ -1400,56 +1311,8 @@ class CodexSession implements KernelSession {
         return;
       }
 
-      await this.restoreGoalIfNeeded();
-      if (this.activeTurnId !== turn.id) return;
-
       const goalCmd = parseGoalCommand(command);
-      let initialPromptOverride: string | undefined;
-      let allowSkillResolve = true;
-      if (goalCmd) {
-        allowSkillResolve = false;
-        if (goalCmd.action === "status") {
-          emit.notice(
-            `${turn.id}:goal`,
-            "command",
-            this.activeGoal ? `Goal active: ${this.activeGoal.condition}` : "No goal set",
-          );
-          this.endTurn(turn.id, false);
-          return;
-        }
-        if (goalCmd.action === "clear") {
-          if (!this.activeGoal) {
-            emit.notice(`${turn.id}:goal`, "command", "No goal set");
-          } else {
-            const prev = this.activeGoal.condition;
-            this.recordGoalStatus({ condition: prev, met: true, sentinel: true });
-            this.activeGoal = null;
-            emit.notice(`${turn.id}:goal`, "command", `Goal cleared: ${prev}`);
-          }
-          this.endTurn(turn.id, false);
-          return;
-        }
-        if (this.activeGoal) {
-          this.recordGoalStatus({
-            condition: this.activeGoal.condition,
-            met: true,
-            sentinel: true,
-          });
-        }
-        this.activeGoal = {
-          condition: goalCmd.condition,
-          setAt: Date.now(),
-          checks: 0,
-          tokensAtStart: this.totalSessionTokens(),
-        };
-        this.recordGoalStatus({
-          condition: goalCmd.condition,
-          met: false,
-          sentinel: true,
-        });
-        emit.notice(`${turn.id}:goal`, "command", `Goal set: ${goalCmd.condition}`);
-        initialPromptOverride = buildGoalInitialPrompt(goalCmd.condition);
-      }
+      const allowSkillResolve = !goalCmd;
 
       if (allowSkillResolve && /^\/(?:skills?)(?:\s|$)/i.test(command)) {
         if (this.skillsRefreshPromise) {
@@ -1513,6 +1376,16 @@ class CodexSession implements KernelSession {
       this.turnPrevTotalKey = null;
       emit.output({ tokens: 0 });
 
+      const objective =
+        goalCmd?.action === "set" ? goalCmd.objective
+        : this.goalToSet ? this.goal?.objective : undefined;
+      const resumesGoal = goalCmd?.action === "resume" && this.goal !== null;
+      if (goalCmd && goalCmd.action !== "set" && !resumesGoal) {
+        await this.manageGoal(client, threadId, goalCmd.action);
+        this.endTurn(turn.id, false);
+        return;
+      }
+
       const review =
         !this.pendingBrief &&
         /^\/review(?:\s+([\s\S]+))?$/.exec(command);
@@ -1522,9 +1395,7 @@ class CodexSession implements KernelSession {
         }
         this.manualCompact = !review;
         if (this.manualCompact) emit.activity("compacting");
-        const subTurnDone = new Promise<boolean>((resolve) => {
-          this.subTurnResolver = resolve;
-        });
+        const subTurnDone = this.nextSubTurn();
         const result = review
           ? await client.request<{ turn?: { id?: string } }>("review/start", {
               threadId,
@@ -1556,93 +1427,24 @@ class CodexSession implements KernelSession {
         files: [], skills: [], instructions: pending.text,
       });
 
-      let continuationReason: string | null = null;
-      let iteration = 0;
-      const skipGoalCheck = command === "/diff";
+      let said = goalCmd ? (resumesGoal ? "Go on with the goal." : objective) : undefined;
+      for (let part = 0; ; part++) {
+        const built = this.buildTurnInput(turn, {
+          reminder: part === 0 ? fallbackReminder : null,
+          overrideText: said,
+          includeAttachments: part === 0,
+          allowSkillResolve: part === 0 && allowSkillResolve,
+        });
 
-      while (true) {
-        if (this.activeTurnId !== turn.id) return;
-        const goal = this.activeGoal;
-        const goalReminder = goal ? buildGoalInstruction(goal.condition) : null;
-        const combinedReminder =
-          iteration === 0
-            ? [fallbackReminder, goalReminder].filter(Boolean).join("\n\n") || null
-            : goalReminder;
-
-        const built =
-          iteration === 0
-            ? this.buildTurnInput(turn, {
-                reminder: combinedReminder,
-                overrideText: initialPromptOverride,
-                includeAttachments: true,
-                allowSkillResolve,
-              })
-            : this.buildTurnInput(turn, {
-                reminder: combinedReminder,
-                overrideText: buildGoalContinuationPrompt(
-                  goal!.condition,
-                  continuationReason || "The goal is not met yet.",
-                ),
-                includeAttachments: false,
-                allowSkillResolve: false,
-              });
-
-        this.appendGoalTranscript(
-          "User",
-          iteration === 0
-            ? (initialPromptOverride ?? turn.text)
-            : buildGoalContinuationPrompt(
-                goal!.condition,
-                continuationReason || "The goal is not met yet.",
-              ),
-        );
-
-        const { sandbox, approvalPolicy } = this.policy(this.diffTurn);
-        const effort =
-          this.effortOptionsByModel[this.selectedModel]?.length === 0
-            ? undefined
-            : (this.effortByModel[this.selectedModel] ?? this.selectedEffort);
-        this.readOnlyTurn ||= sandbox === "read-only";
-        const requestedModel = this.requestModel();
-        const writableRoots = [
-          ...(this.resolveBrief()?.directories ?? []),
-          ...(this.ctx.workspace?.folders ?? []),
-          ...(this.ctx.workspace?.reaches ?? []),
-        ].filter((d, i, arr) => d.length > 0 && arr.indexOf(d) === i);
         const params: Record<string, unknown> = {
           threadId,
           input: built.input,
           ...(this.addonContext && { additionalContext: this.addonContext }),
-          model: requestedModel,
-          approvalPolicy,
-          sandboxPolicy: toSandboxPolicy(
-            this.readOnlyTurn ? "read-only" : sandbox,
-            writableRoots,
-          ),
-          clientUserMessageId: iteration === 0 ? turn.id : `${turn.id}:goal:${iteration}`,
+          clientUserMessageId: part === 0 ? turn.id : `${turn.id}:${part}`,
+          ...this.turnSettings(),
         };
-        if (this.ctx.cwd) params.cwd = this.ctx.cwd;
-        if (effort && (requestedModel || this.ctx.settings.effort || this.ctx.effort))
-          params.effort = effort;
-        const desiredServiceTier = this.resolveServiceTierForRequest();
-        if (desiredServiceTier !== undefined) {
-          params.serviceTier = desiredServiceTier;
-        }
-        const plan = this.selectedMode === "plan";
-        if ((plan || this.needsDefaultModeSync) && requestedModel) {
-          params.collaborationMode = {
-            mode: plan ? "plan" : "default",
-            settings: {
-              model: requestedModel,
-              reasoning_effort: effort ?? null,
-              developer_instructions: null,
-            },
-          };
-        }
 
-        const subTurnDone = new Promise<boolean>((resolve) => {
-          this.subTurnResolver = resolve;
-        });
+        const subTurnDone = this.nextSubTurn();
         const started = await this.startCodexSubTurn(client, params, built.fallbackInput);
         if (pending && this.pendingBrief === pending) {
           pending.remember?.();
@@ -1653,101 +1455,234 @@ class CodexSession implements KernelSession {
             typeof params.serviceTier === "string" ? params.serviceTier : null;
         }
         this.threadHasRollout = true;
-        if (params.collaborationMode) this.needsDefaultModeSync = plan;
+        if (params.collaborationMode) this.needsDefaultModeSync = this.selectedMode === "plan";
         this.acceptTurnId(turn.id, started.turn?.id);
-        const subInterrupted = await subTurnDone;
+        if (part === 0 && (objective || resumesGoal)) await this.setGoal(client, threadId, objective);
+        const interrupted = await this.turnsOver(turn.id, subTurnDone);
         if (this.activeTurnId !== turn.id) return;
-
-        if (
-          subInterrupted ||
-          skipGoalCheck ||
-          this.pendingPlan ||
-          !this.activeGoal ||
-          this.disposed ||
-          this.client !== client
-        ) {
-          this.endTurn(turn.id, subInterrupted);
+        // What the model asked and went on without: the answers are its next message.
+        said = interrupted ? undefined : await this.answers();
+        if (this.activeTurnId !== turn.id) return;
+        if (!said || this.disposed || this.client !== client) {
+          this.endTurn(turn.id, interrupted);
           return;
         }
-
-        const currentGoal = this.activeGoal;
-        const checkAbort = new AbortController();
-        this.goalCheckAbort = checkAbort;
-        emit.activity("waiting");
-        let verdict: GoalVerdict;
-        try {
-          verdict = await this.verifyGoal(client, currentGoal.condition, checkAbort.signal);
-        } catch (err) {
-          emit.activity(null);
-          if (checkAbort.signal.aborted || this.activeTurnId !== turn.id) {
-            if (this.activeTurnId === turn.id) this.endTurn(turn.id, true);
-            return;
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          emit.notice(`${turn.id}:goal-check-error`, "warning", `Goal check failed: ${message}`);
-          this.endTurn(turn.id, false);
-          return;
-        } finally {
-          if (this.goalCheckAbort === checkAbort) this.goalCheckAbort = null;
-        }
-        emit.activity(null);
-        if (this.activeTurnId !== turn.id || this.activeGoal !== currentGoal) {
-          if (this.activeTurnId === turn.id) this.endTurn(turn.id, true);
-          return;
-        }
-
-        currentGoal.checks += 1;
-        if (verdict.ok) {
-          this.recordGoalStatus({
-            condition: currentGoal.condition,
-            met: true,
-            reason: verdict.reason,
-            iterations: currentGoal.checks,
-            durationMs: Math.max(0, Date.now() - currentGoal.setAt),
-            tokens: Math.max(0, this.totalSessionTokens() - currentGoal.tokensAtStart),
-          });
-          this.activeGoal = null;
-          this.endTurn(turn.id, false);
-          return;
-        }
-
-        if (currentGoal.checks >= MAX_GOAL_CHECKS) {
-          this.recordGoalStatus({
-            condition: currentGoal.condition,
-            met: false,
-            failed: true,
-            reason: verdict.reason,
-            iterations: currentGoal.checks,
-            durationMs: Math.max(0, Date.now() - currentGoal.setAt),
-            tokens: Math.max(0, this.totalSessionTokens() - currentGoal.tokensAtStart),
-          });
-          this.activeGoal = null;
-          this.endTurn(turn.id, false);
-          return;
-        }
-
-        this.recordGoalStatus({
-          condition: currentGoal.condition,
-          met: false,
-          reason: verdict.reason,
-        });
-        emit.notice(
-          `${turn.id}:goal:${currentGoal.checks}`,
-          "command",
-          `Goal active: ${currentGoal.condition}`,
-        );
-        continuationReason = verdict.reason;
-        iteration += 1;
       }
     } catch (err) {
       if (this.activeTurnId !== turn.id) return;
       const message = err instanceof Error ? err.message : String(err);
       emit.notice(`${turn.id}:error`, "error", message);
       if (this.activeTurnId === turn.id) {
+        this.sendInterrupt(); // One of Codex's own may be under way.
         this.endTurn(turn.id, true);
       }
       return;
     }
+  }
+
+  /** What the user has picked, for the next turn and those after it. */
+  private turnSettings(): Record<string, unknown> {
+    const { sandbox, approvalPolicy } = this.policy(this.diffTurn);
+    const effort =
+      this.effortOptionsByModel[this.selectedModel]?.length === 0
+        ? undefined
+        : (this.effortByModel[this.selectedModel] ?? this.selectedEffort);
+    this.readOnlyTurn ||= sandbox === "read-only";
+    const requestedModel = this.requestModel();
+    const writableRoots = [
+      ...(this.resolveBrief()?.directories ?? []),
+      ...(this.ctx.workspace?.folders ?? []),
+      ...(this.ctx.workspace?.reaches ?? []),
+    ].filter((d, i, arr) => d.length > 0 && arr.indexOf(d) === i);
+    const settings: Record<string, unknown> = {
+      model: requestedModel,
+      approvalPolicy,
+      sandboxPolicy: toSandboxPolicy(this.readOnlyTurn ? "read-only" : sandbox, writableRoots),
+    };
+    if (this.ctx.cwd) settings.cwd = this.ctx.cwd;
+    if (effort && (requestedModel || this.ctx.settings.effort || this.ctx.effort))
+      settings.effort = effort;
+    const desiredServiceTier = this.resolveServiceTierForRequest();
+    if (desiredServiceTier !== undefined) settings.serviceTier = desiredServiceTier;
+    const plan = this.selectedMode === "plan";
+    if ((plan || this.needsDefaultModeSync) && requestedModel) {
+      settings.collaborationMode = {
+        mode: plan ? "plan" : "default",
+        settings: {
+          model: requestedModel,
+          reasoning_effort: effort ?? null,
+          developer_instructions: null,
+        },
+      };
+    }
+    return settings;
+  }
+
+  private nextSubTurn(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.subTurnResolver = resolve;
+    });
+  }
+
+  /**
+   * Waits out Codex's turn and those it goes on with by itself toward a goal:
+   * one turn here. Whether the last was cut short.
+   */
+  private async turnsOver(turnId: string, over: Promise<boolean>): Promise<boolean> {
+    for (;;) {
+      const interrupted = await over;
+      // In plan mode it does not go on by itself, and `/diff` leaves it only reading.
+      const goesOn = () =>
+        this.activeTurnId === turnId &&
+        this.goal?.status === "active" &&
+        this.selectedMode !== "plan" &&
+        !this.diffTurn;
+      if (interrupted || !goesOn()) return interrupted;
+      over = this.nextSubTurn();
+      const begun = this.turnsBegun;
+      this.between = true;
+      // Its next one begins within milliseconds, or not at all.
+      for (let waited = 0; waited < 2_000 && goesOn() && this.turnsBegun === begun; waited += 20) {
+        await Bun.sleep(20);
+      }
+      this.between = false;
+      if (this.turnsBegun === begun) return false;
+    }
+  }
+
+  // --- Goal ------------------------------------------------------------------
+
+  /** `/goal` alone, `clear` and `pause`: nothing in it for the model. */
+  private async manageGoal(client: CodexClient, threadId: string, action: string): Promise<void> {
+    const params = { threadId, origin: "user" };
+    if (this.goal && action === "clear") {
+      if (!this.goalToSet) await client.request("thread/goal/clear", params);
+      this.goalToSet = false;
+      this.goalChanged(null);
+    } else if (this.goal && action === "pause") {
+      const status = "paused";
+      const objective = this.goalToSet ? this.goal.objective : undefined;
+      await client.request("thread/goal/set", { ...params, objective, status });
+      this.goalToSet = false;
+      this.goalChanged({ ...this.goal, status });
+    } else {
+      this.currentEmit.notice(
+        `goal:${Date.now()}`,
+        "command",
+        this.goal ? `Goal ${this.goal.status}: ${this.goal.objective}` : "No goal set",
+      );
+    }
+    // With the conversation Codex took the goal up again too, and nothing shows it.
+    this.sendInterrupt();
+  }
+
+  /** Codex goes on toward `objective` from here, or toward the goal it has. */
+  private async setGoal(client: CodexClient, threadId: string, objective?: string): Promise<void> {
+    const params = { threadId, origin: "user" };
+    try {
+      // One that is met would hand the next its count of tokens and time.
+      if (objective && this.goal?.status === "complete") {
+        await client.request("thread/goal/clear", params);
+      }
+      const set = { objective, status: "active" };
+      const { goal } = await client.request<{ goal: CodexGoal }>("thread/goal/set", { ...params, ...set });
+      this.goalChanged(goal);
+    } catch (err) {
+      if (this.disposed || client.isClosed) throw err;
+      if (this.goalToSet) this.goal = null;
+      const message = err instanceof Error ? err.message : String(err);
+      this.currentEmit.notice(`goal:${Date.now()}`, "error", `Codex did not take the goal: ${message}`);
+    }
+    this.goalToSet = false;
+  }
+
+  /** Keeps how the goal stands beside the conversation, where the app's goal panel reads it. */
+  private goalChanged(goal: CodexGoal | null): void {
+    const before = this.goal;
+    this.goal = goal;
+    if (before?.status === goal?.status && before?.objective === goal?.objective) return;
+    if (!goal && before!.status === "complete") return; // Made way for the next.
+    const { objective } = goal ?? before!;
+    const note = goalNote(objective, goal, this.ctx.host.locale);
+    this.ctx.host.storeNote?.(this.ctx.instanceId, note, "append");
+    // The app reads the record as it hears one of the first two, shown in the panel alone.
+    const word = !goal ? "cleared" : { active: "set", paused: "paused" }[goal.status as string];
+    if (word) this.currentEmit.notice(`goal:${Date.now()}`, "command", `Goal ${word}: ${objective}`);
+  }
+
+  /** Another agent may have had the conversation since: its record and Codex's goal are made one. */
+  private async syncGoal(client: CodexClient, threadId: string, resumed: boolean): Promise<void> {
+    const store = await this.ctx.host.readStoreChain?.(this.ctx.instanceId).catch(() => null);
+    const kept = keptGoal(Array.isArray(store?.chain) ? store.chain : []);
+    const own =
+      (resumed
+        ? await client
+            .request<{ goal?: CodexGoal | null }>("thread/goal/get", { threadId }, 3_000)
+            .catch(() => null)
+        : null
+      )?.goal ?? null;
+    const live = own?.status === "active" || own?.status === "paused";
+    const same = kept?.objective === own?.objective;
+    this.goalToSet = Boolean(kept && !kept.over && !own);
+    this.goal = this.goalToSet ? { objective: kept!.objective, status: "active" } : own;
+    if (live && same && kept!.over) {
+      await client.request("thread/goal/clear", { threadId, origin: "user" }).catch(() => {});
+      this.goal = null;
+    } else if (own && (live ? !same : same && !kept!.over)) {
+      this.goal = null;
+      this.goalChanged(own);
+    }
+    this.goalSynced = true;
+  }
+
+  // --- Questions the model does not wait on -----------------------------------
+
+  /** Answered while the model works on, it hears at once; later, as its next message. */
+  private askUser(id: string, questions: Question[]): void {
+    const row = (status: ToolStatus, output?: string) =>
+      this.currentEmit.tool(id, {
+        kind: "question",
+        tool: "AskUserQuestion",
+        target: questions.map((q) => q.prompt).join(" · "),
+        input: { questions: questions.map((q) => ({ question: q.prompt, options: q.options })) },
+        status,
+        output,
+      });
+    row("running");
+    const told = new Promise<string>((resolve) => {
+      this.interactions!.ask(questions, (answers) => {
+        if (!answers) {
+          row("denied", "The user skipped the questions.");
+          return resolve("");
+        }
+        const said = questions.flatMap((q, i) => (answers[i] ? [[q.prompt, answers[i]]] : []));
+        // As Claude Code words it: the app reads the answers from this.
+        const quoted = said.map((pair) => pair.map((s) => `"${s.replace(/[\\"]/g, "\\$&")}"`).join("="));
+        row("succeeded", `User has answered your questions: ${quoted.join(", ")}.`);
+        const text = said.map((pair) => pair.join("\n")).join("\n\n");
+        void this.steer(text).then((heard) => resolve(heard ? "" : text));
+      });
+    });
+    this.asked.add(told);
+    void told.then(() => this.asked.delete(told));
+  }
+
+  /** Says `text` in Codex's running turn; whether there was one. */
+  private async steer(text: string): Promise<boolean> {
+    const { client, threadId, serverTurnId } = this;
+    if (!client || !threadId || !serverTurnId) return false;
+    const input = [{ type: "text", text, text_elements: [] }];
+    return client
+      .request("turn/steer", { threadId, expectedTurnId: serverTurnId, input })
+      .then(() => true, () => false);
+  }
+
+  /** The answers to the questions still open once the model is done: none it was told, none skipped. */
+  private async answers(): Promise<string> {
+    this.between = true;
+    const said = await Promise.all(this.asked);
+    this.between = false;
+    return said.filter(Boolean).join("\n\n");
   }
 
   private acceptTurnId(id: string, serverId?: string): void {
@@ -1773,12 +1708,10 @@ class CodexSession implements KernelSession {
   async cancel(): Promise<void> {
     const turnId = this.activeTurnId;
     if (!turnId) return;
-    const wasGoalChecking = this.goalCheckAbort !== null;
-    this.goalCheckAbort?.abort(new DOMException("Codex goal check cancelled", "AbortError"));
     const client = this.client;
     const serverTurnId = this.serverTurnId;
     if (!serverTurnId) {
-      if (!wasGoalChecking) {
+      if (!this.between) {
         this.cancelledTurns.add(turnId);
         if (this.cancelledTurns.size > 32) {
           const oldest = this.cancelledTurns.values().next().value!;
@@ -2071,6 +2004,15 @@ class CodexSession implements KernelSession {
   }
 
   async select(kind: string, id: string, model?: string): Promise<void> {
+    this.pick(kind, id, model);
+    // Codex goes on toward a goal with no message to bring the change: its next turn has it.
+    if (this.activeTurnId && this.threadId && this.goal?.status === "active") {
+      const settings = { threadId: this.threadId, ...this.turnSettings() };
+      void this.client?.request("thread/settings/update", settings).catch(() => {});
+    }
+  }
+
+  private pick(kind: string, id: string, model?: string): void {
     if (kind === "model") {
       this.explicitModel = true;
       this.selectedModel = id;
@@ -2234,8 +2176,8 @@ class CodexSession implements KernelSession {
     this.currentEmit.state({ canFork: false, hasEarlierHistory: false });
     this.pendingBrief = undefined;
     this.addonContext = undefined;
-    this.goalTranscript = [];
-    this.goalCheckTokens = 0;
+    this.goal = null;
+    this.goalToSet = false;
   }
 
   async release(): Promise<void> {
@@ -2291,217 +2233,6 @@ class CodexSession implements KernelSession {
     await target.close();
   }
 
-  private abortAuxThreads(reason: Error): void {
-    for (const entry of [...this.auxThreads.values()]) {
-      entry.onAbort(reason);
-    }
-    this.auxThreads.clear();
-  }
-
-  private declineAuxRequest(client: CodexClient, id: string | number, method: string): void {
-    switch (method) {
-      case "item/commandExecution/requestApproval":
-      case "item/fileChange/requestApproval":
-      case "item/mcpToolCall/requestApproval":
-        client.respond(id, { decision: "decline" });
-        return;
-      case "item/permissions/requestApproval":
-        client.respond(id, { permissions: {}, scope: "turn" });
-        return;
-      case "mcpServer/elicitation/request":
-      case "mcpServer/elicitation":
-        client.respond(id, { action: "decline", content: null, _meta: null });
-        return;
-      case "item/tool/requestUserInput":
-        client.respond(id, { answers: {} });
-        return;
-      case "item/tool/call":
-        client.respond(id, { success: false, contentItems: [] });
-        return;
-      default:
-        client.respondError(id, -32601, "Unsupported auxiliary request");
-    }
-  }
-
-  private async verifyGoal(
-    client: CodexClient,
-    condition: string,
-    signal: AbortSignal,
-  ): Promise<GoalVerdict> {
-    const cancelled = new DOMException("Codex goal check cancelled", "AbortError");
-    if (signal.aborted) throw cancelled;
-    const conversation = formatGoalTranscript(this.goalTranscript);
-    const checkPrompt = buildGoalCheckPrompt(condition, conversation || "(no messages yet)");
-
-    const baseParams: Record<string, unknown> = {
-      model: this.requestModel(),
-      approvalPolicy: "never",
-      sandbox: "read-only",
-      ephemeral: true,
-      isolatedDynamicTools: true,
-      environments: [],
-      dynamicTools: [],
-      baseInstructions:
-        "Answer the user directly using only the supplied text. Do not use tools.",
-      developerInstructions: GOAL_CHECK_SYSTEM,
-    };
-    if (this.ctx.cwd) baseParams.cwd = this.ctx.cwd;
-
-    let embeddedSystemPrompt = false;
-    let started: { thread?: { id?: string } } = {};
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        started =
-          (await client.request<{ thread?: { id?: string } }>("thread/start", baseParams, 15_000)) ??
-          {};
-        break;
-      } catch (err) {
-        if (signal.aborted || this.disposed || client.isClosed || this.client !== client) {
-          throw signal.aborted ? cancelled : err;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        if (
-          baseParams.isolatedDynamicTools !== undefined &&
-          (UNSUPPORTED_ISOLATION_PATTERN.test(message) ||
-            (err instanceof CodexRpcError && err.code === -32602))
-        ) {
-          delete baseParams.isolatedDynamicTools;
-          delete baseParams.environments;
-          delete baseParams.dynamicTools;
-          continue;
-        }
-        if (
-          (baseParams.baseInstructions !== undefined ||
-            baseParams.developerInstructions !== undefined) &&
-          UNSUPPORTED_INSTRUCTIONS_PATTERN.test(message)
-        ) {
-          delete baseParams.baseInstructions;
-          delete baseParams.developerInstructions;
-          embeddedSystemPrompt = true;
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    const checkThreadId = started.thread?.id;
-    if (!checkThreadId) {
-      throw new Error("Codex did not start an ephemeral goal-check thread.");
-    }
-
-    let checkTurnId: string | undefined;
-    let finalText = "";
-    const messages = new Map<string, string>();
-    let settled = false;
-    let finish!: (error?: Error) => void;
-    const done = new Promise<Error | undefined>((resolve) => {
-      finish = (error?: Error) => {
-        if (settled) return;
-        settled = true;
-        resolve(error);
-      };
-    });
-
-    const capture = (item: Record<string, unknown>) => {
-      if (item.type !== "agentMessage" || typeof item.id !== "string") return;
-      if (item.phase === "commentary") {
-        messages.delete(item.id);
-        return;
-      }
-      if (typeof item.text === "string" && item.text) {
-        messages.set(item.id, item.text);
-        if (item.phase === "final_answer") finalText = item.text;
-      }
-    };
-
-    this.auxThreads.set(checkThreadId, {
-      onNotification: (method, event) => {
-        const turn = asCodexRecord(event.turn);
-        const id = nonEmptyCodexString(event.turnId) ?? nonEmptyCodexString(turn?.id);
-        if (checkTurnId && id && id !== checkTurnId) return;
-        if (method === "turn/started" && id) checkTurnId = id;
-        if (
-          method === "item/agentMessage/delta" &&
-          typeof event.itemId === "string" &&
-          typeof event.delta === "string" &&
-          event.delta
-        ) {
-          messages.set(event.itemId, (messages.get(event.itemId) ?? "") + event.delta);
-        } else if (method === "item/completed" && asCodexRecord(event.item)) {
-          capture(asCodexRecord(event.item)!);
-        } else if (method === "thread/tokenUsage/updated") {
-          const tokenUsage = asCodexRecord(event.tokenUsage);
-          const counts = asCodexRecord(tokenUsage?.total) ?? asCodexRecord(tokenUsage?.last);
-          const total = typeof counts?.totalTokens === "number" ? counts.totalTokens : 0;
-          if (total > 0) this.goalCheckTokens += total;
-        } else if (method === "error" && event.willRetry !== true) {
-          const errObj = asCodexRecord(event.error);
-          finish(new Error(String(errObj?.message ?? "Codex goal check failed")));
-        } else if (method === "turn/completed" && turn) {
-          if (turn.status !== "completed") {
-            const errObj = asCodexRecord(turn.error);
-            finish(new Error(String(errObj?.message ?? `Codex goal check ${turn.status}`)));
-            return;
-          }
-          if (Array.isArray(turn.items)) {
-            for (const item of turn.items) {
-              const rec = asCodexRecord(item);
-              if (rec) capture(rec);
-            }
-          }
-          finish();
-        }
-      },
-      onAbort: (error) => finish(error),
-    });
-
-    const onAbort = () => {
-      if (checkTurnId) {
-        void client
-          .request("turn/interrupt", { threadId: checkThreadId, turnId: checkTurnId })
-          .catch(() => {});
-      }
-      finish(cancelled);
-    };
-    const timer = setTimeout(() => {
-      if (checkTurnId) {
-        void client
-          .request("turn/interrupt", { threadId: checkThreadId, turnId: checkTurnId })
-          .catch(() => {});
-      }
-      finish(new Error("Codex goal check timed out"));
-    }, GOAL_CHECK_TIMEOUT_MS);
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      const promptText = embeddedSystemPrompt
-        ? `${GOAL_CHECK_SYSTEM}\n\n${checkPrompt}`
-        : checkPrompt;
-      const turnParams: Record<string, unknown> = {
-        threadId: checkThreadId,
-        input: [{ type: "text", text: promptText, text_elements: [] }],
-        model: this.requestModel(),
-        approvalPolicy: "never",
-        sandboxPolicy: { type: "readOnly", networkAccess: false },
-      };
-      if (this.ctx.cwd) turnParams.cwd = this.ctx.cwd;
-      const result = await client.request<{ turn?: { id?: string } }>("turn/start", turnParams, 15_000);
-      checkTurnId = result?.turn?.id ?? checkTurnId;
-      const error = await done;
-      if (error) throw error;
-      const answer = (finalText || [...messages.values()].join("\n")).trim();
-      if (!answer) throw new Error("Codex goal check returned no answer.");
-      return parseGoalVerdict(answer);
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      this.auxThreads.delete(checkThreadId);
-      if (!client.isClosed) {
-        void client.request("thread/unsubscribe", { threadId: checkThreadId }, 3_000).catch(() => {});
-      }
-    }
-  }
-
   private clearPendingCancelResolvers(): void {
     for (const settle of [...this.pendingCancelResolvers.values()]) {
       settle();
@@ -2518,8 +2249,6 @@ class CodexSession implements KernelSession {
     this.threadPromise = null;
     this.skillsRefreshPromise = null;
     this.serverRejectsSkillInput = false;
-    this.goalCheckAbort?.abort(new DOMException("Codex session stopped", "AbortError"));
-    this.abortAuxThreads(new Error("Codex session stopped"));
     for (const { turn } of [...this.queue]) this.cancelQueued(turn.id);
     this.dropTerminals();
     this.mcpStatus?.dispose();
@@ -2621,13 +2350,6 @@ class CodexSession implements KernelSession {
             onRequest: (id, method, params) => {
               if (this.client !== attemptClient) {
                 attemptClient.respondError(id, -32601, "No active Codex turn");
-                return;
-              }
-              const reqThreadId =
-                nonEmptyCodexString(params.threadId) ??
-                nonEmptyCodexString(params.thread_id);
-              if (reqThreadId && this.auxThreads.has(reqThreadId)) {
-                this.declineAuxRequest(attemptClient, id, method);
                 return;
               }
               const reqTurnId =
@@ -3039,6 +2761,7 @@ class CodexSession implements KernelSession {
       [`diocode.addon.${i}`, { kind: "application", value }])) : undefined;
     const legacy = native ? [] : rules;
     const resumeId = this.resumeId;
+    this.goalSynced = false;
     if (resumeId) {
       const params: Record<string, unknown> = {
         threadId: resumeId,
@@ -3168,6 +2891,7 @@ class CodexSession implements KernelSession {
           { syncSelection: true },
         );
         this.threadId = res.thread?.id ?? resumeId;
+        await this.syncGoal(client, this.threadId, true);
         // Codex can retain Plan across processes. Older servers may omit the
         // mode on resume, so explicitly sync it on the next turn either way.
         this.needsDefaultModeSync = true;
@@ -3336,6 +3060,7 @@ class CodexSession implements KernelSession {
       emit,
     );
     this.threadId = id;
+    await this.syncGoal(client, id, false);
     this.needsDefaultModeSync = false;
     this.historyMode = started.thread?.historyMode;
     this.loadedHistory = true;
@@ -3384,7 +3109,6 @@ class CodexSession implements KernelSession {
     this.mcpStatus = undefined;
     this.interactions?.clear();
     this.interactions = undefined;
-    this.abortAuxThreads(new Error("Codex app-server restarted after timeout"));
     this.client = null;
     try {
       await target.close();
@@ -3441,7 +3165,6 @@ class CodexSession implements KernelSession {
       this.skillsRefreshPromise = null;
       this.client = null;
       this.lastTotalUsage = null;
-      this.abortAuxThreads(new Error(`Codex app-server exited (code ${code ?? "null"})`));
       void this.closeMcpConfig();
     }
 
@@ -3485,11 +3208,14 @@ class CodexSession implements KernelSession {
       nonEmptyCodexString(asCodexRecord(params.thread)?.id) ??
       nonEmptyCodexString(itemRec?.threadId) ??
       nonEmptyCodexString(itemRec?.thread_id);
-    if (eventThreadId && this.auxThreads.has(eventThreadId)) {
-      this.auxThreads.get(eventThreadId)!.onNotification(method, params);
+    // The thread being taken up again counts: Codex may go on toward its goal at once.
+    const ours = !eventThreadId || eventThreadId === (this.threadId ?? this.resumeId);
+    if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+      if (ours && this.goalSynced) this.goalChanged((params.goal as CodexGoal | undefined) ?? null);
       return;
     }
-    const external = Boolean(eventThreadId && eventThreadId !== this.threadId);
+    const starts = method === "turn/started" && ours;
+    const external = !starts && Boolean(eventThreadId && eventThreadId !== this.threadId);
     const serverId =
       nonEmptyCodexString(params.turnId) ??
       nonEmptyCodexString(params.turn_id) ??
@@ -3500,11 +3226,19 @@ class CodexSession implements KernelSession {
       (this.finishedIds.has(serverId) || (this.serverTurnId && this.serverTurnId !== serverId))
     )
       return;
+    if (starts && !this.activeTurnId && serverId) {
+      // Of Codex's own toward a goal, with nothing in the chat to show it or stop it by.
+      void this.client
+        ?.request("turn/interrupt", { threadId: eventThreadId, turnId: serverId })
+        .catch(() => {});
+      return;
+    }
     if (!this.activeTurnId && method !== "thread/name/updated") return;
     if (this.activity.notification(method, params) || external) return;
     switch (method) {
       case "turn/started": {
         const turn = params.turn as { id?: string } | undefined;
+        this.turnsBegun++;
         if (turn?.id && this.activeTurnId) this.acceptTurnId(this.activeTurnId, turn.id);
         return;
       }
@@ -3745,6 +3479,7 @@ class CodexSession implements KernelSession {
         this.currentEmit.thinkingStart(id);
         return;
       case "agentMessage":
+        if (asyncQuestions(item).length) return;
         this.textLength.set(id, 0);
         this.currentEmit.assistantStart(id);
         return;
@@ -3817,8 +3552,12 @@ class CodexSession implements KernelSession {
           this.currentEmit.itemRemoved(id);
           return;
         }
+        const questions = asyncQuestions(item);
+        if (questions.length && this.interactions) {
+          this.askUser(id, questions);
+          return;
+        }
         const text = typeof item.text === "string" ? item.text : undefined;
-        if (text) this.appendGoalTranscript("Assistant", text);
         this.currentEmit.assistantDone(id, text, { at: Date.now() });
         return;
       }
@@ -3832,16 +3571,6 @@ class CodexSession implements KernelSession {
         };
         this.terminals?.observe(merged);
         this.emitCommandItem(id, merged);
-        const cmdText = typeof merged.command === "string" ? merged.command : "";
-        const cmdOut = typeof merged.aggregatedOutput === "string" ? merged.aggregatedOutput : "";
-        if (cmdText) {
-          const exitCode = typeof merged.exitCode === "number" ? ` (exit ${merged.exitCode})` : "";
-          const snippet = cmdOut.trim().slice(-1500);
-          this.appendGoalTranscript(
-            "Command",
-            snippet ? `${cmdText}${exitCode}\n${snippet}` : `${cmdText}${exitCode}`,
-          );
-        }
         this.commandStartedAt.delete(id);
         this.commands.delete(id);
         this.commandOutput.delete(id);
@@ -3873,26 +3602,12 @@ class CodexSession implements KernelSession {
             typeof change.diff === "string" ? change.diff : "",
             change.kind?.type,
           );
-          this.appendGoalTranscript(
-            "FileChange",
-            `${change.kind?.type ?? "modify"} ${change.path}`,
-          );
         }
         return;
       }
       case "mcpToolCall": {
         const merged = { ...(this.mcpToolCalls.get(id) ?? {}), ...item };
         this.emitMcpToolCallItem(id, merged, true);
-        const server = this.mcpServerName(merged.server) ?? "mcp";
-        const tool = nonEmptyCodexString(merged.tool) ?? "tool";
-        const statusRaw = nonEmptyCodexString(merged.status) ?? "completed";
-        const { output } = extractCodexMcpContent(merged.result);
-        this.appendGoalTranscript(
-          "Tool",
-          output
-            ? `mcp__${server}__${tool} (${statusRaw}): ${output.slice(-1000)}`
-            : `mcp__${server}__${tool} (${statusRaw})`,
-        );
         this.mcpToolCalls.delete(id);
         return;
       }
@@ -4105,7 +3820,6 @@ class CodexSession implements KernelSession {
         }
       }
     }
-    this.interactions?.clear();
   }
 
   private recordFinishedServerTurn(): void {
@@ -4121,6 +3835,7 @@ class CodexSession implements KernelSession {
   private completeSubTurn(interrupted: boolean): void {
     this.recordFinishedServerTurn();
     this.flushSubTurnItems(interrupted);
+    this.interactions?.clear(!interrupted);
     const resolve = this.subTurnResolver;
     this.subTurnResolver = null;
     resolve?.(interrupted);
@@ -4132,6 +3847,7 @@ class CodexSession implements KernelSession {
     this.activeTurnId = null;
     this.diffTurn = false;
     this.flushSubTurnItems(interrupted);
+    this.interactions?.clear();
 
     const usage = this.consumeTurnUsage();
     const finishedAt = Date.now();

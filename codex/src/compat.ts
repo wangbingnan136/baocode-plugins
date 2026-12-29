@@ -20,6 +20,7 @@ export const NEEDS: [LocalizedText, ...string[]][] = [
   [{ en: "plans", zh: "计划" }, "turn/plan/updated", "item/plan/delta"],
   ["/compact", "thread/compact/start"],
   ["/review", "review/start"],
+  ["/goal", "thread/goal/set", "thread/goal/clear", "thread/goal/updated"],
   [{ en: "the model list", zh: "模型列表" }, "model/list"],
   [{ en: "skills", zh: "技能" }, "skills/list", "skills/extraRoots/set"],
   [{ en: "MCP servers", zh: "MCP 服务器" }, "mcpServerStatus/list", "config/mcpServer/reload", "mcpServer/oauth/login"],
