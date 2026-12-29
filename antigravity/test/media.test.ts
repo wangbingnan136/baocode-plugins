@@ -97,7 +97,9 @@ test("what is over agy's limits, for one or for the message, is left to its path
 test.skipIf(process.platform !== "darwin")("a Mac shrinks both by what it has", async () => {
   writeFileSync(at("it's mine.mp4"), Buffer.from(VIDEO, "base64"));
   copyFileSync(at("it's mine.mp4"), at("sound.m4a"));
-  for (const step of [0, 1]) expect(await shrink(at("it's mine.mp4"), at(`${step}.mp4`), "video/mp4", step)).toBe(true);
+  // Often, as it once failed four times in ten.
+  const often = Array.from({ length: 8 }, (_, n) => shrink(at("it's mine.mp4"), at(`${n}.mp4`), "video/mp4", n % 2));
+  expect(await Promise.all(often)).toEqual(often.map(() => true));
   expect(await shrink(at("sound.m4a"), at("out.m4a"), "audio/mp4", 0)).toBe(true);
   expect(await shrink(at("sound.m4a"), at("again.m4a"), "audio/mp4", 1)).toBe(false);
   file("broken.mov");

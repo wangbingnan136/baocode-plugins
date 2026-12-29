@@ -52,7 +52,8 @@ function run([from, to, side, rate]) {
   session.setOutputURL($.NSURL.fileURLWithPath(to));
   session.setOutputFileType('public.mpeg-4');
   session.setVideoComposition(frames);
-  session.exportAsynchronouslyWithCompletionHandler($());
+  // Not called as a method: the handler made of it runs on another thread, which broke the script four times in ten.
+  session.performSelectorWithObject('exportAsynchronouslyWithCompletionHandler:', $());
   while ([0, 1, 2].includes(Number(session.status))) delay(0.05);
   if (Number(session.status) !== 3) throw new Error('not exported');
 }`;
