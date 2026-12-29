@@ -87,7 +87,7 @@ beforeEach(() => {
   writeFileSync(
     agy,
     `#!${process.execPath}
-import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(agy)} + ".log", JSON.stringify({ args, home: process.env.HOME, path: process.env.PATH, pid: process.pid }) + "\\n");
 if (args[0] === "plugin") {
@@ -103,6 +103,13 @@ if (args[0] === "plugin") {
   writeFileSync(plugins + "/.install-1/plugin.json", JSON.stringify({ name: "agy-fast", version }));
   rmSync(plugins + "/agy-fast", { recursive: true, force: true });
   renameSync(plugins + "/.install-1", plugins + "/agy-fast");
+} else if (args[1] === "-p") {
+  if (args[2] === "/plugin install nothing") {
+    console.error("error: /plugin failed: no such plugin");
+    process.exit(2);
+  }
+  const at = (name) => realpathSync(process.env.HOME + "/.gemini/" + name);
+  console.log([args[0], args[2], process.cwd(), at("config"), at("antigravity-cli")].join("\\t"));
 } else if (args[0] === "acp") {
   for await (const _ of Bun.stdin.stream());
 }
@@ -162,14 +169,14 @@ test("agy installs one of a repository beside its home, for this machine's proje
   writePlugin(own(), "0.4.1");
 
   // Not there yet: the conversation does not wait for it.
-  expect(await open()).toEqual(plain());
+  expect(await open()).toEqual(withAddons());
   await waitFor(() => row() === "9.9.9");
   expect(installs().map(({ args }) => args)).toEqual([["plugin", "install", SOURCE]]);
   expect(installs()[0]!.home).not.toBe(home);
 
   writePlugin(installed(), "9.9.9");
   expect(await open()).toEqual(withAddons());
-  expect(runtime.addonServers).toEqual(["agy-fast_fast"]);
+  expect(runtime.mcpServers(project).map(({ name }) => name)).toEqual(["agy-fast_fast"]);
   // A project of another machine: agy-fast would work on this one's files.
   expect(await open({ addons: false })).toEqual(plain());
   expect(installs()).toHaveLength(1);
@@ -177,7 +184,7 @@ test("agy installs one of a repository beside its home, for this machine's proje
   config = {};
   await runtime.handleAddonsChanged();
   expect(existsSync(installed())).toBe(false);
-  expect(await open()).toEqual(plain());
+  expect(await open()).toEqual(withAddons());
   expect(row()).toBeUndefined();
 
   // The user's own is as it was.
@@ -221,7 +228,7 @@ test("one still being installed when the app ends the plugin is stopped, and not
 
 test("one that cannot be installed says why, and is tried again by the next conversation", async () => {
   writeFileSync(`${agy}.offline`, "");
-  expect(await open()).toEqual(plain());
+  expect(await open()).toEqual(withAddons());
   await waitFor(() => row()?.includes("no network") ?? false);
 
   rmSync(`${agy}.offline`);
@@ -276,7 +283,6 @@ test("a repository of another plugin is refused, not installed over and over", a
   await Bun.sleep(300);
   expect(installs()).toHaveLength(1);
   expect(readdirSync(path.dirname(installed()))).toEqual([]);
-  expect(await open()).toEqual(plain());
 });
 
 test("one of the app's own, with a program and hooks, is written out as an agy plugin, for this machine's projects", async () => {
@@ -312,14 +318,14 @@ test("one of the app's own, with a program and hooks, is written out as an agy p
 
   // Its program is not on this machine: every command would fail in its hook.
   config = { addons: { rtk: { ...rtk, path: path.join(dir, "elsewhere") } } };
-  expect(await open()).toEqual(plain());
+  await open();
   expect(existsSync(at)).toBe(false);
 });
 
 test("one that is words alone is told in every conversation, with no plugin for it", async () => {
   config = { addons: { ponytail: { instructions: "Be lazy." } } };
   expect(runtime.addonInstructions).toEqual(["Be lazy."]);
-  expect(await open()).toEqual(plain());
+  await open();
   config = {};
   expect(runtime.addonInstructions).toEqual([]);
 });
@@ -334,8 +340,73 @@ test("what is no plugin of a GitHub repository is not taken for one", async () =
       d: { source: SOURCE },
     },
   };
-  expect(await open()).toEqual(plain());
+  await open();
   config = { addons: "agy-fast" };
-  expect(await open()).toEqual(plain());
+  await open();
   expect(installs()).toEqual([]);
+});
+
+test("what the user gave agy in this app stays, whatever add-ons come and go", async () => {
+  // Made before there was one folder for it, and beside add-ons of an older version.
+  const before = path.join(runtime.home, "config");
+  mkdirSync(path.join(before, "skills", "pear"), { recursive: true });
+  writeFileSync(path.join(before, "skills", "pear", "SKILL.md"), "Pears.");
+  writeFileSync(path.join(before, "hooks.json"), '{"mine":{}}');
+  const at = path.join(runtime.root, "addons", "config");
+  writePlugin(path.join(at, "plugins", "agy-fast"), "1.0.0");
+  writePlugin(path.join(at, "plugins", "gone"), "1.0.0");
+  writeFileSync(path.join(at, "hooks.json"), '{"newer":{}}');
+
+  await open();
+  expect(readFileSync(path.join(at, "skills", "pear", "SKILL.md"), "utf8")).toBe("Pears.");
+  expect(readFileSync(path.join(at, "hooks.json"), "utf8")).toBe('{"newer":{}}');
+  expect(readdirSync(path.join(at, "plugins"))).toEqual(["agy-fast"]);
+
+  // `/plugin install`, and a skill the user took out again.
+  writePlugin(path.join(at, "plugins", "firebase"), "1.0.3");
+  rmSync(path.join(at, "skills"), { recursive: true });
+  config = {};
+  expect(await open()).toEqual(withAddons());
+  expect(readdirSync(path.join(at, "plugins"))).toEqual(["firebase"]);
+  expect(existsSync(path.join(at, "skills"))).toBe(false);
+});
+
+test("agy answers its terminal's commands with what its conversations have, in the project", async () => {
+  const ask = (command: string) => runtime.terminalCommand(command, project);
+  const links = () => readdirSync(tmpdir()).filter((name) => name.startsWith("baocode-agy-command-"));
+  const before = links();
+  expect((await ask("/hooks")).trim().split("\t")).toEqual([
+    "--no-server",
+    "/hooks",
+    project,
+    path.join(runtime.root, "addons", "config"),
+    path.join(runtime.home, "antigravity-cli"),
+  ]);
+  await expect(ask("/plugin install nothing")).rejects.toThrow("/plugin failed: no such plugin");
+  // Only the links to them are gone.
+  expect(existsSync(path.join(runtime.root, "addons", "config"))).toBe(true);
+  expect(existsSync(path.join(runtime.home, "antigravity-cli"))).toBe(true);
+  expect(links()).toEqual(before);
+  // A project of another machine has no folder here.
+  expect((await runtime.terminalCommand("/hooks", "/home/me/app")).split("\t")[2]).toBe(runtime.home);
+});
+
+test("agy asks before it writes a file, whatever else its settings say, and one is changed beside the others", async () => {
+  const file = path.join(runtime.home, "antigravity-cli", "settings.json");
+  const settings = () => JSON.parse(readFileSync(file, "utf8"));
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, ""); // As agy may leave it.
+  await open();
+  expect(settings()).toEqual({ permissions: { ask: ["write_file(*)"] } });
+  writeFileSync(file, JSON.stringify({ colorScheme: "dark", permissions: { ask: ["command(rm)"], deny: ["command(sudo)"] } }));
+  await open();
+  await open();
+  const permissions = { ask: ["command(rm)", "write_file(*)"], deny: ["command(sudo)"] };
+  expect(settings()).toEqual({ colorScheme: "dark", permissions });
+  await runtime.setSetting("useG1Credits", true);
+  expect(settings()).toEqual({ colorScheme: "dark", permissions, useG1Credits: true });
+  writeFileSync(file, "{ // mine\n}");
+  await open();
+  expect(readFileSync(file, "utf8")).toBe("{ // mine\n}");
+  await expect(runtime.setSetting("useG1Credits", false)).rejects.toThrow();
 });

@@ -535,7 +535,8 @@ if (args.includes("--version")) {
   process.exit(0);
 }
 const gIdx = args.indexOf("--gemini-dir");
-const geminiDir = gIdx >= 0 ? args[gIdx + 1] : "";
+const aIdx = args.indexOf("--app-data-dir"); // The sign-in is there, when it is given.
+const geminiDir = aIdx >= 0 ? path.dirname(path.join(args[gIdx + 1], args[aIdx + 1])) : gIdx >= 0 ? args[gIdx + 1] : "";
 let buf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {

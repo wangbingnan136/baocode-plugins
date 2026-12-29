@@ -441,6 +441,12 @@ export interface BgCommandTask {
   agyTaskId: string | null;
   outputFile: string | null;
   readonly isDaemon: boolean;
+  readonly startedAt: number;
+  /** The user pressed Stop on it. */
+  stopped?: boolean;
+  /** A workflow's log as last told, and when each of its agents was first and last seen at work. */
+  log?: string;
+  readonly times?: Map<string, { from: number; to: number }>;
 }
 
 export interface SubagentTaskState {

@@ -119,6 +119,7 @@
       "model",
       "mode",
       "permission",
+      "autoApprove",
       "effort",
       "contextSize",
       "commands",

@@ -287,7 +287,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.12");
+    expect(pkg.version).toBe("0.1.13");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -315,6 +315,7 @@ describe("package.json manifest", () => {
       "model",
       "mode",
       "permission",
+      "autoApprove",
       "effort",
       "contextSize",
       "commands",

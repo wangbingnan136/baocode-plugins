@@ -40,6 +40,7 @@ export const ANTIGRAVITY_CAPABILITIES: readonly KernelCapability[] = [
   "model",
   "mode",
   "permission",
+  "autoApprove",
   "effort",
   "contextSize",
   "commands",

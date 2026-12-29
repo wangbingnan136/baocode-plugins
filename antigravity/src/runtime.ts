@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -49,6 +50,7 @@ import {
   AgyQuotaCache,
   AgySignInBrowserShim,
   installAgyPlugin,
+  runAgyCommand,
   isAgyQuotaEmpty,
   isAgyWebSocketOnboardingRegression,
   killProcessBestEffort,
@@ -78,6 +80,7 @@ import {
   usesFileTokenStorage,
   tokenExpiryMs,
 } from "./credentials.ts";
+import { type AgyMcpServer, agyMcpServers, switchAgyMcpServer } from "./mcp_servers.ts";
 import {
   AGY_HELLO,
   AGY_VERSION_PATTERN,
@@ -196,6 +199,7 @@ export class AgyProcessTransport {
   private resolveExited!: (exit: AcpExit) => void;
 
   readonly exited: Promise<AcpExit>;
+  readonly startedAt = Date.now();
   lastUsed: number = Date.now();
   idle = false;
 
@@ -1174,6 +1178,41 @@ export class AgyRuntimeManager {
     return `apikey:${digest}`;
   }
 
+  /** Changes agy's own settings, which it reads as it starts. */
+  private async editSettings(change: (settings: Record<string, any>) => Record<string, any>): Promise<void> {
+    const file = path.join(this.home, "antigravity-cli", "settings.json");
+    const settings = existsSync(file) ? JSON.parse((await readFile(file, "utf8")) || "{}") : {};
+    const next = change(settings);
+    if (next === settings) return;
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp.${randomUUID()}`;
+    await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, file);
+  }
+
+  /** As the editor `/config` opens in agy's terminal; from the next start on. */
+  async setSetting(key: string, value: unknown): Promise<void> {
+    await this.editSettings((settings) => ({ ...settings, [key]: value }));
+    this.dropSpare();
+  }
+
+  /**
+   * Has agy ask before each file it writes, in Auto mode too, where it would
+   * not: the app keeps the file first, for the user to undo it, and the plugin
+   * answers as the mode says.
+   */
+  private async askBeforeEdits(): Promise<void> {
+    const rule = "write_file(*)";
+    try {
+      await this.editSettings((settings) => {
+        const ask = settings.permissions?.ask ?? [];
+        return ask.includes(rule) ? settings : { ...settings, permissions: { ...settings.permissions, ask: [...ask, rule] } };
+      });
+    } catch (error) {
+      this.ctx.log("warn", `agy's settings not read: ${String(error)}`); // Not ours to mend.
+    }
+  }
+
   /**
    * Synchronizes `<geminiDir>/antigravity-cli/settings.json` so `agy acp` and
    * `agy models` select `gemini-api` mode when `authMode === "apiKey"` and
@@ -1293,20 +1332,25 @@ export class AgyRuntimeManager {
     });
   }
 
-  /** The MCP servers the add-ons bring, by the names agy gives them. */
-  get addonServers(): string[] {
-    return this.addonFiles("mcp_config.json").flatMap(([name, json]) =>
-      Object.keys(json?.mcpServers ?? {}).map((server) => `${name}_${server}`),
-    );
+  /** agy's own MCP servers for the project `cwd`, those of its plugins among them. */
+  mcpServers(cwd: string): AgyMcpServer[] {
+    return agyMcpServers(path.join(this.addonsDir, "config"), path.join(this.home, "antigravity-cli"), cwd);
+  }
+
+  /** Switches one of them off or on, as agy is started next. */
+  async switchMcpServer(server: AgyMcpServer, enabled: boolean): Promise<void> {
+    await switchAgyMcpServer(server.switch, enabled);
+    this.dropSpare();
   }
 
   /**
    * Puts the wanted add-ons into [addonsDir], and what is not wanted any more
    * out of it. A repository's is installed there by agy, in the background;
-   * the app's own is written out as agy has them. The plugins in `~/.gemini`
-   * are those of the user's Antigravity, which is kept apart from this one:
-   * not looked at. Returns the names ready to load, for matching a spare.
-   * A copy installed here stays at its version until [updateAddon].
+   * the app's own is written out as agy has them. What else is there the user
+   * made in this app (`/plugin install`, `/learn`), and stays. The plugins in
+   * `~/.gemini` are those of the user's Antigravity, which is kept apart from
+   * this one: not looked at. Returns the names ready to load, for matching a
+   * spare. A copy installed here stays at its version until [updateAddon].
    */
   syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
@@ -1316,16 +1360,29 @@ export class AgyRuntimeManager {
   private async putAddons(): Promise<string> {
     const wanted = this.wantedAddons;
     const dir = path.dirname(this.addonAt("x"));
-    if (wanted.size === 0 && !existsSync(dir)) return "";
     try {
       await mkdir(dir, { recursive: true });
       const remove = (at: string) => rm(at, { recursive: true, force: true });
-      const installing = [...this.addonInstalls.values()].includes(null);
-      for (const name of await readdir(dir)) {
-        // agy makes one in a folder `.install-…` here, then renames that.
-        if (installing && name.startsWith(".")) continue;
-        if (!wanted.has(name)) await remove(this.addonAt(name));
+      const record = path.join(this.addonsDir, "addons.json");
+      const names = [...wanted.keys()].sort();
+      let kept: string[];
+      try {
+        kept = JSON.parse(await readFile(record, "utf8"));
+      } catch {
+        // Up to 0.1.12 all in it was the app's, and what agy was given
+        // without add-ons was apart, in `home/`: brought together, once.
+        kept = await readdir(dir);
+        await cp(path.join(this.home, "config"), path.dirname(dir), {
+          recursive: true,
+          force: false,
+        }).catch(() => {});
       }
+      for (const name of kept) if (!wanted.has(name)) await remove(this.addonAt(name));
+      if (![...this.addonInstalls.values()].includes(null)) {
+        // agy makes one in a folder `.install-…`, left behind if it was stopped.
+        for (const name of await readdir(dir)) if (name.startsWith(".install-")) await remove(this.addonAt(name));
+      }
+      if (JSON.stringify(kept) !== JSON.stringify(names)) await writeFile(record, JSON.stringify(names), "utf8");
       for (const [name, source] of wanted) {
         const at = this.addonAt(name);
         if (typeof source === "object") {
@@ -1355,11 +1412,35 @@ export class AgyRuntimeManager {
     return this.addonFiles("plugin.json").map(([name]) => name).sort().join(",");
   }
 
+  /**
+   * What agy's terminal answers to `command` (`/hooks`) in `cwd`, with what
+   * its conversations there have (see terminal_commands.ts).
+   */
+  async terminalCommand(command: string, cwd: string): Promise<string> {
+    // agy would wait a minute for it.
+    if (this._signedIn === false) throw new AgyUnavailable("Sign in to Antigravity in Plugins → Antigravity.");
+    await this.syncAddons();
+    const environment = await this.runEnvironment();
+    const said = await runAgyCommand({
+      executable: await this.resolveExecutable(environment),
+      command,
+      cwd: existsSync(cwd) ? cwd : this.home, // One of another machine is not here.
+      environment,
+      configDir: path.join(this.addonsDir, "config"),
+      dataDir: path.join(this.home, "antigravity-cli"),
+      isWindows: this.isWindows,
+    });
+    if (command.startsWith("/plugin")) this.dropSpare();
+    return said;
+  }
+
   private async installAddon(name: string, source: string): Promise<void> {
     this.addonInstalls.set(name, null);
     this.emitStatus();
     try {
       const environment = await this.runEnvironment();
+      const dir = path.dirname(this.addonAt("x"));
+      const before = await readdir(dir);
       await installAgyPlugin({
         executable: await this.resolveExecutable(environment),
         source,
@@ -1368,6 +1449,9 @@ export class AgyRuntimeManager {
         isWindows: this.isWindows,
         signal: this.addonStop.signal,
       });
+      for (const other of await readdir(dir)) {
+        if (other !== name && !before.includes(other)) await rm(this.addonAt(other), { recursive: true, force: true });
+      }
       // Takes it out again if it was switched off meanwhile, or is another.
       await this.syncAddons();
       if (this.wantedAddons.has(name) && !existsSync(path.join(this.addonAt(name), "plugin.json"))) {
@@ -1478,8 +1562,9 @@ export class AgyRuntimeManager {
   }
 
   /**
-   * With `addons`, agy takes its plugins from [addonsDir] and all else (login,
-   * conversations) from `geminiDir` still, by a path agy wants relative.
+   * With `addons`, agy takes what it is customized by (plugins, skills, hooks)
+   * from [addonsDir] and all else (login, conversations) from `geminiDir`
+   * still, by a path agy wants relative.
    */
   acpArgumentsFor(geminiDir: string, addons = false): string[] {
     const args = ["acp", "--disable-telemetry", "--gemini-dir"];
@@ -2006,7 +2091,7 @@ export class AgyRuntimeManager {
     }
     this.evictIfNeeded();
     const available = await this.syncAddons();
-    const addons = opts?.addons === false ? "" : available;
+    const addons = opts?.addons !== false;
     // agy takes it from its environment: a spare for another one is of no use,
     // but for a question by the way (a title), which says none.
     const compactAt = opts?.compactAt === undefined ? this.compactAt : opts.compactAt;
@@ -2014,19 +2099,19 @@ export class AgyRuntimeManager {
     if (!asBefore) this.dropSpare();
     this.compactAt = compactAt;
     // One still warming up is ahead of any started now: Google is asked already.
-    if (asBefore && addons === available && this.warmInFlight) {
+    if (asBefore && addons && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
     }
     // Local tools can appear or disappear without a settings change.
     if (this.spare && this.spareAddons !== available) this.dropSpare();
-    const spare = addons === this.spareAddons ? this.takeSpare() : null;
+    const spare = addons ? this.takeSpare() : null;
     if (spare) {
       spare.idle = false;
       spare.touch();
       if (this.autoWarm) this.warm();
       return spare;
     }
-    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons, compactAt });
+    const transport = await this.launch(cwd, { env, sync: false, addons, compactAt });
     if (this.autoWarm) this.warm();
     return transport;
   }
@@ -2135,6 +2220,7 @@ export class AgyRuntimeManager {
       const geminiDir = opts?.geminiDir ?? this.home;
       await mkdir(geminiDir, { recursive: true });
       await this.syncProviderSettings(geminiDir);
+      if (geminiDir === this.home) await this.askBeforeEdits();
       const given = { ...(opts?.processEnvironment ?? resolvedEnv) };
       if (opts?.compactAt) given.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(opts.compactAt);
       const processEnv = opts?.addons ? this.withAddonPaths(given) : given;
@@ -2266,7 +2352,7 @@ export class AgyRuntimeManager {
         if (generation !== this.spareGeneration) return;
         const transport = await this.launch(this.home, {
           sync: false,
-          addons: !!addons,
+          addons: true,
           compactAt: this.compactAt,
         });
         const connection = this.queryConnection(transport);
