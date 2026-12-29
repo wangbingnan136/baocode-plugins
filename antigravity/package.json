@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-antigravity",
-  "version": "0.1.7",
+  "version": "0.1.10",
   "description": "BaoCode kernel plugin for Google Antigravity CLI (ACP)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -42,6 +42,7 @@
       "mode",
       "permission",
       "effort",
+      "contextSize",
       "commands",
       "context",
       "usage",
@@ -164,6 +165,335 @@
           "vi": "https://api.example.com"
         }
       },
+      "orchestratorPlanner": {
+        "type": "enum",
+        "enum": [
+          "gemini-4-neon:xhigh",
+          "gemini-4-neon:high",
+          "gemini-4-neon:medium",
+          "gemini-4-neon:low",
+          "gemini-4-carbon:high",
+          "gemini-4-carbon:medium",
+          "gemini-4-carbon:low",
+          "claude-opus-5-5:high",
+          "claude-opus-5-5:medium",
+          "claude-opus-5-5:low"
+        ],
+        "default": "gemini-4-neon:xhigh",
+        "group": {
+          "en": "Orchestrator",
+          "zh": "编排模式",
+          "vi": "Điều phối"
+        },
+        "title": {
+          "en": "Planning model",
+          "zh": "规划模型",
+          "vi": "Mô hình lập kế hoạch"
+        },
+        "description": {
+          "en": "For \"Orchestrator\" in the model picker: reads the code, writes the plan and looks at the work, but changes nothing. Beside \"Orchestrator\" you can pick another for one conversation alone.",
+          "zh": "用于模型菜单里的 Orchestrator：看代码、写计划、复核，不动手改。想只为一个对话换，在 Orchestrator 旁边的子菜单里挑。",
+          "vi": "Dùng cho \"Orchestrator\" trong bộ chọn mô hình: đọc mã, viết kế hoạch và xem lại công việc, không thay đổi gì. Cạnh \"Orchestrator\" có thể chọn mô hình khác cho riêng một cuộc trò chuyện."
+        },
+        "enumLabels": {
+          "gemini-4-neon:xhigh": {
+            "en": "Neon · XHigh",
+            "zh": "Neon · XHigh",
+            "vi": "Neon · XHigh"
+          },
+          "gemini-4-neon:high": {
+            "en": "Neon · High",
+            "zh": "Neon · High",
+            "vi": "Neon · High"
+          },
+          "gemini-4-neon:medium": {
+            "en": "Neon · Medium",
+            "zh": "Neon · Medium",
+            "vi": "Neon · Medium"
+          },
+          "gemini-4-neon:low": {
+            "en": "Neon · Low",
+            "zh": "Neon · Low",
+            "vi": "Neon · Low"
+          },
+          "gemini-4-carbon:high": {
+            "en": "Carbon · High",
+            "zh": "Carbon · High",
+            "vi": "Carbon · High"
+          },
+          "gemini-4-carbon:medium": {
+            "en": "Carbon · Medium",
+            "zh": "Carbon · Medium",
+            "vi": "Carbon · Medium"
+          },
+          "gemini-4-carbon:low": {
+            "en": "Carbon · Low",
+            "zh": "Carbon · Low",
+            "vi": "Carbon · Low"
+          },
+          "claude-opus-5-5:high": {
+            "en": "Opus 5.5 · High",
+            "zh": "Opus 5.5 · High",
+            "vi": "Opus 5.5 · High"
+          },
+          "claude-opus-5-5:medium": {
+            "en": "Opus 5.5 · Medium",
+            "zh": "Opus 5.5 · Medium",
+            "vi": "Opus 5.5 · Medium"
+          },
+          "claude-opus-5-5:low": {
+            "en": "Opus 5.5 · Low",
+            "zh": "Opus 5.5 · Low",
+            "vi": "Opus 5.5 · Low"
+          }
+        }
+      },
+      "orchestratorExecutor": {
+        "type": "enum",
+        "enum": [
+          "gemini-helium:xhigh",
+          "gemini-helium:high",
+          "gemini-helium:medium",
+          "gemini-helium:low",
+          "gemini-4-hydrogen:xhigh",
+          "gemini-4-hydrogen:high",
+          "gemini-4-hydrogen:medium",
+          "gemini-4-hydrogen:low",
+          "gemini-4-neon:xhigh",
+          "gemini-4-neon:high",
+          "gemini-4-neon:medium",
+          "gemini-4-neon:low",
+          "claude-sonnet-5-5:high",
+          "claude-sonnet-5-5:medium",
+          "claude-sonnet-5-5:low"
+        ],
+        "default": "gemini-helium:xhigh",
+        "group": {
+          "en": "Orchestrator",
+          "zh": "编排模式",
+          "vi": "Điều phối"
+        },
+        "title": {
+          "en": "Execution model",
+          "zh": "执行模型",
+          "vi": "Mô hình thực thi"
+        },
+        "description": {
+          "en": "Carries the plan out: edits, commands, tests. It hands back when a step fails twice, the plan does not fit, every 30 steps, or when you write meanwhile. The same as the planning model: one model does it all.",
+          "zh": "照着计划改代码、跑命令、做验证。同一步失败两次、计划对不上、每做 30 步，或你中途发话时，会交回规划模型。和规划模型选成一样，就由它一个干到底。",
+          "vi": "Thực hiện kế hoạch: sửa mã, chạy lệnh, kiểm thử. Trả lại khi một bước hỏng hai lần, kế hoạch không khớp, sau mỗi 30 bước, hoặc khi bạn nhắn giữa chừng. Chọn giống mô hình lập kế hoạch thì một mô hình làm tất cả."
+        },
+        "enumLabels": {
+          "gemini-helium:xhigh": {
+            "en": "Helium · XHigh",
+            "zh": "Helium · XHigh",
+            "vi": "Helium · XHigh"
+          },
+          "gemini-helium:high": {
+            "en": "Helium · High",
+            "zh": "Helium · High",
+            "vi": "Helium · High"
+          },
+          "gemini-helium:medium": {
+            "en": "Helium · Medium",
+            "zh": "Helium · Medium",
+            "vi": "Helium · Medium"
+          },
+          "gemini-helium:low": {
+            "en": "Helium · Low",
+            "zh": "Helium · Low",
+            "vi": "Helium · Low"
+          },
+          "gemini-4-hydrogen:xhigh": {
+            "en": "Hydrogen · XHigh",
+            "zh": "Hydrogen · XHigh",
+            "vi": "Hydrogen · XHigh"
+          },
+          "gemini-4-hydrogen:high": {
+            "en": "Hydrogen · High",
+            "zh": "Hydrogen · High",
+            "vi": "Hydrogen · High"
+          },
+          "gemini-4-hydrogen:medium": {
+            "en": "Hydrogen · Medium",
+            "zh": "Hydrogen · Medium",
+            "vi": "Hydrogen · Medium"
+          },
+          "gemini-4-hydrogen:low": {
+            "en": "Hydrogen · Low",
+            "zh": "Hydrogen · Low",
+            "vi": "Hydrogen · Low"
+          },
+          "gemini-4-neon:xhigh": {
+            "en": "Neon · XHigh",
+            "zh": "Neon · XHigh",
+            "vi": "Neon · XHigh"
+          },
+          "gemini-4-neon:high": {
+            "en": "Neon · High",
+            "zh": "Neon · High",
+            "vi": "Neon · High"
+          },
+          "gemini-4-neon:medium": {
+            "en": "Neon · Medium",
+            "zh": "Neon · Medium",
+            "vi": "Neon · Medium"
+          },
+          "gemini-4-neon:low": {
+            "en": "Neon · Low",
+            "zh": "Neon · Low",
+            "vi": "Neon · Low"
+          },
+          "claude-sonnet-5-5:high": {
+            "en": "Sonnet 5.5 · High",
+            "zh": "Sonnet 5.5 · High",
+            "vi": "Sonnet 5.5 · High"
+          },
+          "claude-sonnet-5-5:medium": {
+            "en": "Sonnet 5.5 · Medium",
+            "zh": "Sonnet 5.5 · Medium",
+            "vi": "Sonnet 5.5 · Medium"
+          },
+          "claude-sonnet-5-5:low": {
+            "en": "Sonnet 5.5 · Low",
+            "zh": "Sonnet 5.5 · Low",
+            "vi": "Sonnet 5.5 · Low"
+          }
+        }
+      },
+      "contextWindow": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Default context size (tokens)",
+          "zh": "默认上下文大小（token）",
+          "vi": "Kích thước ngữ cảnh mặc định (token)"
+        },
+        "description": {
+          "en": "With \"Default\" picked for the context, a conversation is compacted when it holds this much. 780 is taken as 780000. 0 leaves it to Google (Gemini 512000, Claude 840000).",
+          "zh": "上下文选「默认」时，对话到这么多就自动压缩。只写 780 也算 780000。填 0 用 Google 自己的（Gemini 51.2 万，Claude 84 万）。",
+          "vi": "Khi ngữ cảnh chọn \"Mặc định\", cuộc trò chuyện được nén khi đạt mức này. 780 được hiểu là 780000. 0 là để Google quyết định (Gemini 512000, Claude 840000)."
+        },
+        "default": 780000
+      },
+      "keepWarm": {
+        "type": "boolean",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Keep idle conversations warm",
+          "zh": "闲置时给缓存保温",
+          "vi": "Giữ ấm khi để không"
+        },
+        "description": {
+          "en": "Google forgets a conversation a few minutes after its last message, and reads all of it again at full price when you go on. Turned on, a short request is sent before that (Carbon after 1.5 minutes, Neon 3.4, others 4) for about 5% of that price. It is not shown in the chat. Not while something Antigravity started still runs.",
+          "zh": "你停下几分钟后，Google 就会忘掉这段对话，再接着聊要按全价重读一遍。打开后，会赶在它忘掉之前（Carbon 1.5 分钟，Neon 3.4 分钟，其他约 4 分钟）替你轻碰一次，每次约花重读一遍的 5%，聊天里不显示。Antigravity 还有程序在后台跑时不碰。",
+          "vi": "Vài phút sau tin nhắn cuối, Google quên cuộc trò chuyện và phải đọc lại toàn bộ với giá đầy đủ khi bạn tiếp tục. Khi bật, một yêu cầu ngắn được gửi trước lúc đó (Carbon sau 1,5 phút, Neon 3,4, còn lại 4) với khoảng 5% mức giá ấy và không hiện trong khung chat. Không gửi khi Antigravity còn chương trình chạy nền."
+        },
+        "default": true
+      },
+      "keepWarmPings": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Times at most",
+          "zh": "最多保温几次",
+          "vi": "Số lần tối đa"
+        },
+        "description": {
+          "en": "After each reply, 0 to 10. With 0 only the compaction below is done.",
+          "zh": "每次回复后最多保温几次，0 到 10。填 0 就只做下面的趁热压缩。",
+          "vi": "Sau mỗi câu trả lời, từ 0 đến 10. Với 0, chỉ thực hiện việc nén bên dưới."
+        },
+        "default": 3
+      },
+      "keepWarmSessions": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Conversations at once",
+          "zh": "最多同时保温几个对话",
+          "vi": "Số cuộc trò chuyện cùng lúc"
+        },
+        "description": {
+          "en": "Beyond that, the one you left longest ago is let go. Each keeps a process of about 160 MB.",
+          "zh": "超过时先放掉你最久没用的那个。每个会多占一个进程，约 160 MB。",
+          "vi": "Vượt quá, cuộc trò chuyện bạn rời lâu nhất được bỏ. Mỗi cuộc giữ một tiến trình khoảng 160 MB."
+        },
+        "default": 10
+      },
+      "keepWarmMinTokens": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "From this many tokens",
+          "zh": "对话多大才保温（token）",
+          "vi": "Từ số token này"
+        },
+        "description": {
+          "en": "A smaller conversation is let be: to read it again costs little.",
+          "zh": "上下文不到这么多就不管它：小对话重读一遍也花不了多少。",
+          "vi": "Cuộc trò chuyện nhỏ hơn được bỏ qua: đọc lại không tốn bao nhiêu."
+        },
+        "default": 150000
+      },
+      "keepWarmMinQuota": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Stop below this quota (%)",
+          "zh": "额度低于多少就停（%）",
+          "vi": "Dừng khi hạn mức dưới (%)"
+        },
+        "description": {
+          "en": "With less than this left for the model in use, nothing is kept warm or compacted. 0 does not look at the quota.",
+          "zh": "所用模型的剩余额度低于这个百分比时，不保温也不压缩。填 0 不看额度。",
+          "vi": "Khi mô hình đang dùng còn ít hơn mức này, không giữ ấm cũng không nén. 0 là không xét hạn mức."
+        },
+        "default": 15
+      },
+      "idleCompactTokens": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存",
+          "vi": "Ngữ cảnh và bộ nhớ đệm"
+        },
+        "title": {
+          "en": "Then compact from this many tokens",
+          "zh": "对话多大才趁热压缩（token）",
+          "vi": "Sau đó nén từ số token này"
+        },
+        "description": {
+          "en": "When you are not back after the last time, a conversation this large is compacted while it is still cheap to read, and every message after that costs less. Details may be lost. 0 never compacts.",
+          "zh": "保温次数用完你还没回来，上下文达到这么多就在 Google 忘掉之前先压缩：这时压缩便宜，之后每条消息也更省，但可能丢掉一些细节。填 0 不压缩。",
+          "vi": "Nếu bạn chưa quay lại sau lần cuối, cuộc trò chuyện lớn cỡ này được nén khi việc đọc còn rẻ, và mỗi tin nhắn sau đó tốn ít hơn. Có thể mất vài chi tiết. 0 là không bao giờ nén."
+        },
+        "default": 280000
+      },
       "binaryPath": {
         "type": "string",
         "title": {
@@ -196,6 +526,20 @@
           "vi": "Tự động phát hiện và dùng lại CLI agy / antigravity đã cài trên máy thay vì tải bản quản lý riêng. Nếu chưa đặt, chỉ dùng khi mới hơn bản đó."
         },
         "default": false
+      },
+      "stageUpdates": {
+        "type": "boolean",
+        "title": {
+          "en": "Progress updates",
+          "zh": "阶段汇报",
+          "vi": "Báo cáo tiến độ"
+        },
+        "description": {
+          "en": "Have Antigravity say in a sentence or two what it is doing and what it found while it works. For new conversations.",
+          "zh": "让 Antigravity 在干活途中用一两句话说明正在做什么、发现了什么。对新对话生效。",
+          "vi": "Để Antigravity nói ngắn gọn đang làm gì và tìm thấy gì trong lúc làm việc. Áp dụng cho cuộc trò chuyện mới."
+        },
+        "default": true
       },
       "autoWarm": {
         "type": "boolean",

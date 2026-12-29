@@ -330,7 +330,10 @@ async function execCli(opts: {
   environment: Record<string, string>;
   timeoutMs: number;
   timeoutMessage: string;
+  /** Ends it early, as the timeout does. */
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  if (opts.signal?.aborted) throw new AgyUnavailable(opts.timeoutMessage);
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([opts.executable, ...opts.args], {
@@ -353,13 +356,15 @@ async function execCli(opts: {
 
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    timedOut = true;
+    stopCli(proc);
+  };
   if (opts.timeoutMs > 0) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      stopCli(proc);
-    }, opts.timeoutMs);
+    timer = setTimeout(stop, opts.timeoutMs);
     timer.unref?.();
   }
+  opts.signal?.addEventListener("abort", stop, { once: true });
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
@@ -372,6 +377,7 @@ async function execCli(opts: {
     return { stdout, stderr, exitCode };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -388,6 +394,7 @@ export async function installAgyPlugin(opts: {
   geminiDir: string;
   timeoutMs?: number;
   isWindows?: boolean;
+  signal?: AbortSignal;
 }): Promise<void> {
   await withAgyGeminiHome({
     environment: {
@@ -404,6 +411,7 @@ export async function installAgyPlugin(opts: {
         environment,
         timeoutMs: opts.timeoutMs ?? 120_000,
         timeoutMessage: `${opts.source} did not download in time`,
+        signal: opts.signal,
       });
       if (exitCode !== 0) {
         const said = `${stderr}\n${stdout}`.trim().split("\n");

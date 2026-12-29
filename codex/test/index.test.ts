@@ -889,6 +889,9 @@ while (true) {
       reasoningTokens: 30,
       model: "gpt-5.5-codex",
     });
+
+    // As they went, for the app's live figures: from 0, the turn's alone, a notice told twice no more.
+    expect(events.flatMap((e) => (e.type === "output" ? [e.output.tokens] : []))).toEqual([0, 80, 80, 0, 120]);
   });
 
   test("dispose cancels pending initialize promptly and closes child and MCP endpoint", async () => {

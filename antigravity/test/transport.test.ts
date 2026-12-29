@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   appendFileSync,
   chmodSync,
@@ -245,8 +246,17 @@ class FakeRuntime implements AgyTransportRuntime {
   addonServers: string[] = [];
   addonInstructions: string[] = [];
 
-  async start(_cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport> {
+  readonly compactAt: (number | null | undefined)[] = [];
+  quota?: AgyTransportRuntime["quota"];
+  cachedModels?: AgyTransportRuntime["cachedModels"];
+  failoverAccount?: AgyTransportRuntime["failoverAccount"];
+
+  async start(
+    _cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyAcpTransport> {
     this.withAddons.push(opts?.addons);
+    this.compactAt.push(opts?.compactAt);
     const agent = this.makeAgent();
     this.started.push(agent);
     return agent;
@@ -305,7 +315,7 @@ function createHostAndSessionCtx(opts: {
   storeNotes: Array<{ op: string; entry: Record<string, unknown> }>;
   progress: Array<{ actionId: string; progress: number | null }>;
   onStream: (cb: (msg: Record<string, unknown>) => void) => () => void;
-  setAutoWarm: (enabled: boolean) => void;
+  configure: (config: Record<string, unknown>) => void;
 } {
   const sessionId = opts.sessionId ?? opts.resumeId ?? "12345678-1111-2222-3333-444444444444";
   const instanceId = opts.instanceId ?? `inst-${sessionId}`;
@@ -461,8 +471,8 @@ function createHostAndSessionCtx(opts: {
     stream,
     storeNotes,
     progress,
-    setAutoWarm(enabled) {
-      host.config.autoWarm = enabled;
+    configure(config) {
+      Object.assign(host.config, config);
       for (const cb of configListeners) cb({ config: host.config, secrets: {}, proxyEnv: {} });
     },
     onStream: (cb) => {
@@ -1718,6 +1728,64 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(replies.interaction).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
   });
 
+  test("what a turn has written is told as agy counts it, by the request", async () => {
+    const first = deferred<Record<string, unknown>>();
+    const runtime = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const sid = String(params.sessionId);
+      const text = (params.prompt as Array<{ text: string }>).at(-1)!.text;
+      const said = (sessionUpdate: string, words: string) =>
+        agent.say(sid, { sessionUpdate, content: { type: "text", text: words } });
+      const counted = (outputTokens: number) =>
+        agent.say(sid, {
+          sessionUpdate: "usage_update", used: 9_000, size: 1_048_576,
+          _meta: { antigravity: { turnUsage: { inputTokens: 90, outputTokens } } },
+        });
+      const answer = (outputTokens: number) => ({ stopReason: "end_turn", usage: { inputTokens: 90, outputTokens } });
+      if (text === "build") {
+        said("agent_thought_chunk", "A plan.");
+        counted(500);
+        const call = { toolCallId: "c1", name: "run_command", kind: "execute", rawInput: { CommandLine: "make" } };
+        agent.say(sid, { sessionUpdate: "tool_call", status: "in_progress", ...call });
+        agent.say(sid, { sessionUpdate: "tool_call_update", status: "completed", ...call });
+        counted(620);
+        said("agent_message_chunk", "Building.");
+        return first.promise;
+      }
+      if (text === "and test") {
+        // Sent meanwhile, a turn of its own in the app: agy ends the first, then counts anew.
+        counted(700);
+        first.resolve(answer(700));
+        await Bun.sleep(5);
+        counted(900);
+        counted(950);
+        return answer(950);
+      }
+      counted(30);
+      return answer(30);
+    }));
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream);
+    const told = () =>
+      stream.filter((m) => m.subtype === "output_reported").map((m) => (m.output as { tokens: number }).tokens);
+
+    const turn = kernel.send("build", { uuid: "u1" });
+    await waitFor(() => stream.some((m) => m.type === "stream_event" && JSON.stringify(m).includes("Building.")));
+    expect(told()).toEqual([0, 500, 620]);
+    // The counts have a call's input in them: it is not guessed at besides.
+    expect(JSON.stringify(stream)).not.toContain("input_json_delta");
+    transport.write({
+      type: "user", uuid: "u2", priority: "next",
+      message: { role: "user", content: [{ type: "text", text: "and test" }] },
+    });
+    await turn;
+    expect(told().slice(3)).toEqual([0, 80, 980, 1030]);
+    await kernel.send("thanks", { uuid: "u3" });
+    expect(told().slice(7)).toEqual([0, 30]);
+    await transport.end();
+  });
+
   test("steer, queue while foreground tool runs, cancel_async_message, and interrupt (no sync marker)", async () => {
     const firstPrompt = deferred<Record<string, unknown>>();
     const runtime = new FakeRuntime(
@@ -2684,7 +2752,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       createRuntime: () => mockRuntime,
       timings: FAST_TIMINGS,
     });
-    const { host, ctx, stream, onStream, setAutoWarm } = createHostAndSessionCtx({
+    const { host, ctx, stream, onStream, configure } = createHostAndSessionCtx({
       root,
       cwd,
       sessionId: "sess-forget",
@@ -2720,10 +2788,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(await kernelDef.exportLocalCredentials!(host)).toEqual({ token: "ok" });
     await kernelDef.warm!(host);
     expect(calls).not.toContain("warm");
-    setAutoWarm(true);
+    configure({ autoWarm: true });
     await kernelDef.warm!(host);
     expect(calls).toContain("warm");
-    setAutoWarm(false);
+    configure({ autoWarm: false });
     expect(calls.at(-1)).toBe("dropSpare");
 
     // Start a live session then call forgetSession.
@@ -5834,6 +5902,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   function harnessOf(
     rt: AgyTransportRuntime,
     host: Partial<Parameters<typeof createHostAndSessionCtx>[0]> = {},
+    timings: AgyTransportTimings = {},
   ) {
     const { ctx, stream, onStream, storeNotes } = createHostAndSessionCtx({
       root,
@@ -5844,7 +5913,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const transport = new AgyTransport(ctx, {
       runtime: rt,
       brainDir,
-      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10, ownTurnPollMs: 10, ownTurnQuietMs: 1_500 },
+      timings: { ...FAST_TIMINGS, retryPollIntervalMs: 10, ownTurnPollMs: 10, ownTurnQuietMs: 1_500, ...timings },
     });
     const texts = () =>
       stream
@@ -6067,7 +6136,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
     const gone = await h.send("one");
     expect(gone.is_error).toBe(true);
-    expect(gone.result).toBe("You have exhausted your quota on this model.");
+    expect(gone.result).toBe(
+      "You have exhausted your quota on this model.\n\n" +
+        "The quota is used up: wait until it resets, or go on with another model or account.",
+    );
     expect(texts()).toEqual(["Let me look."]);
 
     // With more after it, it was the model's own. agy's session has the turn
@@ -6157,5 +6229,705 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await new Promise((r) => setTimeout(r, 60));
     expect(retries()).toHaveLength(2);
     await transport.end();
+  });
+
+  test("a long history never pushes out what the user says now; a long message is kept in a file", async () => {
+    const prompts: string[] = [];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(agentSaying([["a"], ["b"]], prompts)));
+    const said = (role: string, i: number) => ({
+      type: role, uuid: `${role}-${i}`,
+      message: { role, id: `msg_claude_${i}`, content: [{ type: "text", text: `#${i} ${"说".repeat(1_500)}` }] },
+    });
+    const { h, transport } = harnessOf(rt, {
+      initialChain: Array.from({ length: 60 }, (_, i) => [said("user", i), said("assistant", i)]).flat(),
+    });
+    await h.send(`${"日志".repeat(19_500)} THE QUESTION`);
+    expect(Buffer.byteLength(prompts[0]!)).toBeLessThan(190_000);
+    expect(prompts[0]!.endsWith("THE QUESTION")).toBe(true);
+    expect(prompts[0]).toContain("began with another model");
+
+    await h.send(`START ${"长".repeat(100_000)} END`);
+    expect(Buffer.byteLength(prompts[1]!)).toBeLessThan(190_000);
+    expect(prompts[1]).toStartWith("START");
+    expect(prompts[1]).toEndWith("END");
+    const file = /in (\S+message-1\.md)/.exec(prompts[1]!)![1]!;
+    expect(readFileSync(file, "utf8")).toBe(`START ${"长".repeat(100_000)} END`);
+    await transport.end();
+  });
+
+  /** agy's own note of the context, as it leaves it in the conversation's database. */
+  function noteContext(limit: number, tools: number, messages: number): void {
+    const varint = (n: number): number[] => (n < 128 ? [n] : [(n % 128) | 128, ...varint(Math.floor(n / 128))]);
+    const num = (no: number, n: number) => [...varint(no * 8), ...varint(n)];
+    const msg = (no: number, ...body: number[][]) => [...varint(no * 8 + 2), ...varint(body.flat().length), ...body.flat()];
+    const part = (name: string, tokens: number) => msg(1, msg(1, [...Buffer.from(name)]), num(4, tokens));
+    mkdirSync(join(root, "conversations"), { recursive: true });
+    const db = new Database(join(root, "conversations", "agy-1.db"));
+    db.run("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+    db.query("INSERT INTO gen_metadata (data) VALUES (?)").run(Buffer.from(
+      msg(1, msg(9, msg(10, msg(3, part("Tools", tools), part("Chat Messages", messages)), num(4, limit)))),
+    ));
+    db.close();
+  }
+
+  test("the context is told against where agy compacts it, and that is the user's to pick", async () => {
+    let used = 0;
+    const agents = () =>
+      new FakeAcpTransport(async (agent, method, params) => {
+        if (method === "session/prompt") {
+          noteContext(rt.compactAt.at(-1) ?? 512_000, 100, used - 100);
+          agent.say("agy-1", {
+            sessionUpdate: "usage_update", used, size: 1_048_576,
+            _meta: { antigravity: { turnUsage: { inputTokens: used } } },
+          });
+        }
+        return defaultAgent()(agent, method, params);
+      });
+    const rt: FakeRuntime = new FakeRuntime(agents);
+    const config: Record<string, unknown> = { contextWindow: 0 };
+    const { h, stream, transport } = harnessOf(rt, { config });
+    const usage = () => stream.findLast((m) => m.subtype === "context_usage")!.usage as Record<string, unknown>;
+    used = 1_000;
+    await h.send("one");
+    expect(rt.compactAt).toEqual([null]);
+    expect(usage()).toMatchObject({ maxTokens: 512_000, rawMaxTokens: 1_048_576, autoCompactThreshold: 512_000 });
+    expect(usage().categories).toEqual([
+      { name: "Messages", tokens: 900, kind: "used" },
+      { name: "System tools", tokens: 100, kind: "used" },
+      { name: "Free space", tokens: 511_000, kind: "free" },
+    ]);
+
+    // Picked: agy is started anew for the next message, and told at once.
+    await h.control("apply_flag_settings", { settings: { contextSize: "786K" } });
+    expect((await h.control("get_context_usage")).response).toMatchObject({ maxTokens: 786_000 });
+    used = 2_000;
+    await h.send("two");
+    expect(rt.compactAt).toEqual([null, 786_000]);
+    expect(usage()).toMatchObject({ totalTokens: 2_000, maxTokens: 786_000 });
+    await h.control("apply_flag_settings", { settings: { contextSize: "786K", effortLevel: "low" } });
+    await h.send("three");
+    expect(rt.compactAt).toHaveLength(2);
+    await h.control("apply_flag_settings", { settings: { contextSize: "default" } });
+    used = 3_000;
+    await h.send("four");
+    expect(rt.compactAt).toEqual([null, 786_000, null]);
+    expect(usage()).toMatchObject({ maxTokens: 512_000 });
+
+    // What is set for all is taken up by one with no size of its own, at once too.
+    transport.ctx.host.config.contextWindow = 780; // As one may write 780,000.
+    transport.takeUpWindow();
+    expect((await h.control("get_context_usage")).response).toMatchObject({ maxTokens: 780_000 });
+    await h.send("five");
+    expect(rt.compactAt).toEqual([null, 786_000, null, 780_000]);
+    await h.control("apply_flag_settings", { settings: { contextSize: "256K" } });
+    await h.send("six");
+    transport.ctx.host.config.contextWindow = 512_000;
+    transport.takeUpWindow();
+    await h.send("seven");
+    expect(rt.compactAt).toEqual([null, 786_000, null, 780_000, 256_000]);
+    await transport.end();
+
+    const picked = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const other = harnessOf(picked, { autocompact: 256_000 });
+    await other.h.send("one");
+    expect(picked.compactAt).toEqual([256_000]);
+    await other.transport.end();
+    const untouched = harnessOf(picked);
+    await untouched.h.send("one");
+    expect(picked.compactAt).toEqual([256_000, 780_000]);
+    await untouched.transport.end();
+  });
+
+  test("a word to the user while it works, unless they or a bot want none", async () => {
+    const appended = async (host: Parameters<typeof harnessOf>[1]) => {
+      const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+      const { h, transport } = harnessOf(rt, host);
+      await h.send("go");
+      await transport.end();
+      return JSON.stringify(rt.started[0]!.requests.find((r) => r.method === "session/new")!.params._meta);
+    };
+    expect(await appended({})).toContain("<progress_updates>");
+    expect(await appended({ config: { stageUpdates: false } })).not.toContain("<progress_updates>");
+    expect(await appended({ approvesAll: true })).not.toContain("<progress_updates>");
+  });
+
+  test("a limit that runs out is told once, until it has recovered", async () => {
+    const lines = (stream: Record<string, unknown>[]) =>
+      stream.filter((m) => m.subtype === "informational").map((m) => m.content as string);
+    let left = 0.18;
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const bucket = (id: string, remainingFraction: number) => ({
+      id, window: "5h", name: id, remainingFraction, resetTime: null, description: null,
+    });
+    let lookups = 0;
+    rt.quota = async () => ({
+      groups: [
+        { name: "Gemini Models", description: null, buckets: [bucket("gemini-5h", left)] },
+        { name: "Claude and GPT models", description: null, buckets: [bucket("3p-5h", 0.01)] },
+      ],
+      fetchedAt: new Date(), description: `${++lookups}`,
+    });
+    const { h, stream, transport } = harnessOf(rt);
+    const turn = async (at: number) => {
+      AgyTransport.forgetQuotaLookup();
+      left = at;
+      await h.send("go");
+      await new Promise((r) => setTimeout(r, 20));
+      return lines(stream).length;
+    };
+    expect(await turn(0.18)).toBe(1);
+    expect(lines(stream)[0]).toBe("Quota running low: 18% left of Gemini · 5 hours.");
+    await h.send("not looked up again so soon");
+    expect(lookups).toBe(1);
+    expect(await turn(0.1)).toBe(1);
+    expect(await turn(0.9)).toBe(1);
+    expect(await turn(0.15)).toBe(2);
+    await transport.end();
+  });
+
+  test("silence is told of once, but not while something runs or waits for the user", async () => {
+    let answer!: () => void;
+    let step: "ask" | "silent" = "ask";
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method === "session/prompt" && step === "ask") {
+        const call = { toolCallId: "c1", name: "run_command", kind: "execute", rawInput: { CommandLine: "sleep" } };
+        agent.say("agy-1", { sessionUpdate: "tool_call", status: "in_progress", ...call });
+        await new Promise((r) => setTimeout(r, 250));
+        agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed" });
+      } else if (method === "session/prompt") {
+        await new Promise<void>((r) => { answer = r; });
+      }
+      return defaultAgent()(agent, method, params);
+    }));
+    const { h, stream, transport } = harnessOf(rt, {}, { stallAfterMs: 100 });
+    const told = () => stream.filter((m) => m.subtype === "informational");
+    await h.send("a long command");
+    expect(told()).toEqual([]);
+    step = "silent";
+    const done = h.send("nothing comes");
+    await waitFor(() => told().length === 1);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(told()).toHaveLength(1);
+    answer();
+    await done;
+    await new Promise((r) => setTimeout(r, 250));
+    expect(told()).toHaveLength(1);
+    await transport.end();
+  });
+
+  function noteCompaction(): void {
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    writeFileSync(log, `${JSON.stringify({ step_index: 9, type: "CHECKPOINT", status: "DONE", content: "They made a pie." })}\n`);
+  }
+
+  test("a default context size set while a conversation is open counts from its next message on", async () => {
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const kernel = createAntigravityKernel({ createRuntime: () => rt as never, timings: FAST_TIMINGS });
+    const { host, ctx, stream, onStream, configure } = createHostAndSessionCtx({ root, cwd });
+    await kernel.initialize?.(host);
+    const session = (await kernel.createSession(ctx)) as AgyTransport;
+    const h = new KernelHarness(session, stream, onStream);
+    await h.send("one");
+    configure({ contextWindow: 512_000 });
+    await h.send("two");
+    configure({ stageUpdates: false });
+    await h.send("three");
+    expect(rt.compactAt).toEqual([780_000, 512_000]);
+    await session.end();
+  });
+
+  /** A conversation left idle, and what agy was asked in it: the app's own requests as "(warm)" and "/compact". */
+  function leftIdle(
+    config: Record<string, unknown>,
+    {
+      used = 300_000, cached = 0.99, host = {}, timings = {}, onPrompt = (_: FakeAcpTransport, __: string): unknown => null,
+    }: {
+      used?: number;
+      cached?: number;
+      host?: Parameters<typeof harnessOf>[1];
+      timings?: AgyTransportTimings;
+      /** The answer to a request, if it is another than the usual. */
+      onPrompt?: (agent: FakeAcpTransport, said: string) => unknown;
+    } = {},
+  ) {
+    rmSync(join(brainDir, "agy-1"), { recursive: true, force: true });
+    const said: string[] = [];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method === "session/cancel") said.push("(called off)");
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const text = (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n");
+      said.push(text.includes("OK alone") ? "(warm)" : text);
+      const other = await onPrompt(agent, said.at(-1)!);
+      if (other) return other;
+      const step = { messageId: `step-${said.length}` };
+      if (text === "/compact") {
+        noteCompaction();
+      } else {
+        agent.say("agy-1", { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Hm." }, ...step });
+        agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply to ${said.at(-1)}` }, ...step });
+      }
+      if (text !== "/compact") noteContext(1_048_576, 5_000, used - 5_000);
+      const usage = { inputTokens: used * (1 - cached), cachedReadTokens: used * cached, outputTokens: 2 };
+      agent.say("agy-1", { sessionUpdate: "usage_update", used, size: 1_048_576, _meta: { antigravity: { turnUsage: usage } } });
+      return { stopReason: "end_turn", usage };
+    }), brainDir);
+    const all = harnessOf(rt, { config, ...host }, { warmAfterMs: 60, ...timings });
+    const states = () => all.stream.filter((m) => m.subtype === "session_state_changed").map((m) => m.state);
+    return { ...all, rt, said, rested: () => waitFor(() => states().at(-1) === "idle"), states };
+  }
+  const WARM = { keepWarm: true };
+  const whenCalledOff = async (agent: FakeAcpTransport) => {
+    await waitFor(() => agent.requests.some((r) => r.method === "session/cancel"));
+    return { stopReason: "cancelled" };
+  };
+
+  test("left idle, a large conversation is kept in Google's cache, then compacted, unseen", async () => {
+    const { h, stream, texts, transport, said, rested, states } = leftIdle({ ...WARM, keepWarmPings: 2 });
+    await h.send("bake");
+    expect(states()).toEqual(["running"]); // Said to be idle, a conversation out of view loses its process.
+    await rested();
+    expect(said).toEqual(["bake", "(warm)", "(warm)", "/compact"]);
+    expect(texts().filter(Boolean)).toEqual(["Reply to bake"]);
+    expect(h.results).toHaveLength(1);
+    const [made, ...more] = stream.filter((m) => m.subtype === "compact_boundary");
+    expect(more).toEqual([]);
+    expect(made!.compact_metadata).toMatchObject({ trigger: "auto", pre_tokens: 300_000 });
+    expect((await transport.contextUsage()).totalTokens).toBeLessThan(10_000);
+    // What it took is on record, apart from the turns.
+    const told = stream.filter((m) => m.subtype === "agy_subagent_usage");
+    expect(told.map((m) => m.agent_type)).toEqual(["Cache keep-warm", "Cache keep-warm", "Compaction while idle"]);
+    expect(told[0]).toMatchObject({ model: "gemini-4-neon", cache_read_tokens: 297_000, output_tokens: 2 });
+    expect(new Set(told.map((m) => m.conv_id)).size).toBe(3);
+
+    // The summary is agy's own: the next message goes as it is, and all begins anew after it.
+    await h.send("again");
+    await rested();
+    expect(said.slice(4)).toEqual(["again", "(warm)", "(warm)", "/compact"]);
+    await transport.end();
+  });
+
+  test("a message does not wait for what an idle conversation is asked", async () => {
+    for (const config of [WARM, { ...WARM, keepWarmPings: 0 }]) {
+      const { h, stream, texts, transport, said } = leftIdle(config, {
+        onPrompt: (agent, text) => text === "(warm)" || text === "/compact" ? whenCalledOff(agent) : null,
+      });
+      await h.send("bake");
+      await waitFor(() => said.length === 2);
+      const [asked] = said.slice(-1);
+      await h.send("wait, no pie", { priority: "now" });
+      expect(said).toEqual(["bake", asked!, "(called off)", "wait, no pie"]);
+      expect(texts().filter(Boolean)).toEqual(["Reply to bake", "Reply to wait, no pie"]);
+      expect(JSON.stringify(stream)).not.toContain("interrupted by user");
+      expect(stream.some((m) => m.subtype === "compact_boundary")).toBe(false);
+      await transport.end();
+    }
+  });
+
+  test("a message just after the answer is not taken for what is called off", async () => {
+    const { h, texts, transport, said, rested } = leftIdle({ ...WARM, keepWarmPings: 1, idleCompactTokens: 0 });
+    const inside = transport as unknown as { turn: { quiet: boolean } | null; readMainCheckpointsAsync(): Promise<string[]> };
+    const read = inside.readMainCheckpointsAsync.bind(transport);
+    let reads = 0;
+    let done: Promise<unknown> | undefined;
+    inside.readMainCheckpointsAsync = () => {
+      if (inside.turn?.quiet && ++reads === 2) done = h.send("and cream"); // The request has its answer.
+      return read();
+    };
+    await h.send("bake");
+    await waitFor(() => done !== undefined);
+    await done;
+    expect(said.slice(0, 3)).toEqual(["bake", "(warm)", "and cream"]);
+    expect(texts().filter(Boolean)).toEqual(["Reply to bake", "Reply to and cream"]);
+    await rested();
+    await transport.end();
+  });
+
+  test("an idle conversation is let be unless it pays, and nothing runs that would end with it", async () => {
+    const asked = async (...of: Parameters<typeof leftIdle>) => {
+      const { h, transport, said, rested } = leftIdle(...of);
+      await h.send("bake");
+      await rested();
+      await transport.end();
+      return said.slice(1);
+    };
+    expect(await asked({})).toEqual(["(warm)", "(warm)", "(warm)", "/compact"]);
+    expect(await asked({ keepWarm: false })).toEqual([]);
+    expect(await asked(WARM, { host: { approvesAll: true } })).toEqual([]);
+    expect(await asked(WARM, { used: 149_000 })).toEqual([]);
+    expect(await asked(WARM, { used: 160_000 })).toEqual(["(warm)", "(warm)", "(warm)"]);
+    // 100 and 200 as one may write 100,000 and 200,000.
+    expect(await asked({ ...WARM, keepWarmMinTokens: 100, keepWarmPings: 1 }, { used: 149_000 })).toEqual(["(warm)"]);
+    expect(await asked({ ...WARM, idleCompactTokens: 200, keepWarmPings: 0 }, { used: 199_000 })).toEqual([]);
+    expect(await asked({ ...WARM, idleCompactTokens: 0, keepWarmPings: 1 })).toEqual(["(warm)"]);
+    expect(await asked({ ...WARM, keepWarmPings: 0 })).toEqual(["/compact"]);
+    expect(await asked({ ...WARM, keepWarmPings: 99 }, { used: 160_000, timings: { warmAfterMs: 20 } })).toHaveLength(10);
+    // Gone from the cache after all, the next would cost in full as well.
+    expect(await asked(WARM, { cached: 0.1 })).toEqual(["(warm)"]);
+    // Google turned the turn down, or this.
+    expect(await asked(WARM, {
+      onPrompt: (agent) => {
+        agent.say("agy-1", { sessionUpdate: "usage_update", used: 300_000, _meta: { antigravity: {} } });
+        agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: QUOTA_GONE } });
+        return { stopReason: "end_turn", usage: { inputTokens: 3_000, cachedReadTokens: 297_000 } };
+      },
+    })).toEqual([]);
+    expect(await asked(WARM, { onPrompt: (_, text) => text === "(warm)" && { stopReason: "end_turn" } })).toEqual(["(warm)"]);
+    // Asked again by agy for long, it would find the cache gone.
+    expect(await asked(WARM, { timings: { warmLimitMs: 30 }, onPrompt: (agent, text) => text === "(warm)" && whenCalledOff(agent) })).toEqual(["(warm)", "(called off)"]);
+    // Over its own limit, agy compacts for so short a request too: told, and small enough from then on.
+    let limit = 0;
+    const own = leftIdle(WARM, {
+      onPrompt: (agent, text) => {
+        if (text !== "(warm)") return null;
+        noteCompaction();
+        const usage = { inputTokens: 1_000, cachedReadTokens: 300_000, outputTokens: 2 };
+        agent.say("agy-1", { sessionUpdate: "usage_update", used: limit = 9_000, size: 1_048_576, _meta: { antigravity: { turnUsage: usage } } });
+        return { stopReason: "end_turn", usage };
+      },
+    });
+    await own.h.send("bake");
+    await own.rested();
+    expect(own.said).toEqual(["bake", "(warm)"]);
+    expect(own.stream.filter((m) => m.subtype === "compact_boundary")).toHaveLength(1);
+    expect((await own.transport.contextUsage()).totalTokens).toBe(limit);
+    await own.transport.end();
+    // A server it left running ends when a request is called off.
+    expect(await asked(WARM, {
+      onPrompt: (agent) => void agent.say("agy-1", {
+        sessionUpdate: "tool_call", toolCallId: "srv", name: "run_command", kind: "execute", status: "in_progress",
+        rawInput: { CommandLine: "serve", IsDaemon: true }, content: [{ type: "content", content: { text: "background task with task id: agy-1/t9" } }],
+      }),
+    })).toEqual([]);
+  });
+
+  test("asked for a word, agy does no work unseen", async () => {
+    const { h, stream, transport, said, rested } = leftIdle(WARM, {
+      onPrompt: async (agent, text) => {
+        if (text !== "(warm)") return null;
+        const usage = { inputTokens: 3_000, cachedReadTokens: 297_000 };
+        agent.say("agy-1", { sessionUpdate: "usage_update", used: 300_000, _meta: { antigravity: { turnUsage: usage } } });
+        const call = { toolCallId: `c${said.length}`, name: "run_command", kind: "execute", rawInput: { CommandLine: "make pie" } };
+        agent.say("agy-1", { sessionUpdate: "tool_call", status: "in_progress", ...call });
+        const answer = await agent.ask("session/request_permission", {
+          sessionId: "agy-1", toolCall: call, options: [{ optionId: "yes", kind: "allow_once" }],
+        });
+        expect(answer).toEqual({ outcome: { outcome: "cancelled" } });
+        agent.say("agy-1", { sessionUpdate: "tool_call_update", status: "failed", ...call });
+        return { stopReason: "cancelled", usage };
+      },
+    });
+    for (const text of ["bake", "again"]) {
+      await h.send(text);
+      await rested();
+      expect(said.splice(0)).toEqual([text, "(warm)", "(called off)"]);
+    }
+    expect(h.asked).toEqual([]);
+    expect(JSON.stringify(stream)).not.toContain("make pie");
+    await transport.end();
+  });
+
+  test("no request is made for a cache that is another model's, is gone, or costs the last of the quota", async () => {
+    const bucket = (left: number) => ({ id: "5h", window: "5h", name: "5h", remainingFraction: left, resetTime: null, description: null });
+    const asked = async (config: Record<string, unknown>, then: (h: KernelHarness) => unknown, left?: number) => {
+      AgyTransport.forgetQuotaLookup();
+      const { h, rt, transport, said, rested } = leftIdle({ ...WARM, keepWarmPings: 1, idleCompactTokens: 0, ...config });
+      if (left !== undefined) rt.quota = async () => ({ groups: [{ name: "Gemini Models", description: null, buckets: [bucket(1), bucket(left)] }], fetchedAt: new Date(), description: null });
+      await h.send("bake");
+      await then(h);
+      await rested();
+      setSystemTime();
+      await transport.end();
+      return said.length - 1;
+    };
+    expect(await asked({}, () => {})).toBe(1);
+    expect(await asked({}, (h) => h.control("set_model", { model: "gemini-4-carbon" }))).toBe(0);
+    expect(await asked({}, () => setSystemTime(Date.now() + 60_000))).toBe(0); // The machine slept.
+    expect(await asked({}, () => {}, 0.16)).toBe(1);
+    expect(await asked({}, () => {}, 0.14)).toBe(0);
+    expect(await asked({ keepWarmMinQuota: 10 }, () => {}, 0.14)).toBe(1);
+    AgyTransport.forgetQuotaLookup();
+  });
+
+  test("what keeps a conversation warm does not count as the user's use of it", async () => {
+    const config = { ...WARM, idleCompactTokens: 0, keepWarmSessions: 2 };
+    const [first, second, third] = ["a", "b", "c"].map((id) =>
+      leftIdle(config, { host: { sessionId: id }, timings: { warmAfterMs: 200 } }),
+    );
+    await first!.h.send("bake");
+    await Bun.sleep(120);
+    await second!.h.send("bake");
+    await waitFor(() => first!.said.length === 2); // Later than the user was in the second.
+    await third!.h.send("bake");
+    await first!.rested();
+    expect(first!.said).toEqual(["bake", "(warm)"]);
+    expect([second, third].map((c) => c!.states().at(-1))).toEqual(["running", "running"]);
+    for (const { transport } of [first!, second!, third!]) await transport.end();
+  });
+
+  test("so many are kept warm at once, and the one left longest ago is let go", async () => {
+    const config = { ...WARM, keepWarmSessions: 3, idleCompactTokens: 0, keepWarmPings: 1 };
+    const all = ["a", "b", "c", "d"].map((id) => leftIdle(config, { host: { sessionId: id }, timings: { warmAfterMs: 400 } }));
+    for (const { h } of all) {
+      await h.send("bake");
+      await Bun.sleep(5);
+    }
+    // Two processes are the most beside a conversation (FAST_TIMINGS): not of those kept warm.
+    expect(all.map(({ transport }) => transport.hasActiveConnection)).toEqual([true, true, true, true]);
+    expect(all.map(({ states }) => states().at(-1))).toEqual(["idle", "running", "running", "running"]);
+    for (const { rested } of all) await rested();
+    expect(all.map(({ said }) => said.length)).toEqual([1, 2, 2, 2]);
+    for (const { transport } of all) await transport.end();
+  });
+
+  test("going back is not refused for a request the user does not see", async () => {
+    const { h, transport, said } = leftIdle(WARM, {
+      onPrompt: (agent, text) => text === "(warm)" ? whenCalledOff(agent) : null,
+    });
+    await h.send("bake", { uuid: "u1" });
+    await waitFor(() => said.length === 2);
+    expect((await h.control("rewind_conversation", { target_message_uuid: "u1" })).response).toEqual({ rewound: true });
+    await transport.end();
+  });
+
+  const FOUR = ["low", "medium", "high", "xhigh"];
+  const MODELS = [
+    { id: "gemini-4-neon", label: "Gemini Neon", efforts: FOUR },
+    { id: "gemini-4-carbon", label: "Gemini Carbon", efforts: FOUR.slice(0, 3) },
+    { id: "gemini-helium", label: "Gemini Helium", efforts: FOUR },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", efforts: FOUR },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", efforts: [] },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: FOUR.slice(0, 3) },
+  ];
+  const [PLAN, BACK] = ["## Plan for the execution model", "## Back to the planning model"];
+  const OPUS = { model: "gemini-pro-orchestrator", effort: "claude-opus-5-5:high", config: { orchestratorExecutor: "gemini-4-hydrogen:low" } };
+
+  /** A conversation on the orchestrator: which model agy was on for each prompt, and what that said. */
+  function orchestra(
+    host: Parameters<typeof harnessOf>[1],
+    /** What it answers; with nothing left, "Done.". */
+    replies: (string | ((agent: FakeAcpTransport, said: string) => unknown))[],
+    { models = MODELS, timings = {} }: { models?: typeof MODELS; timings?: AgyTransportTimings } = {},
+  ) {
+    const asked: { who: string; said: string }[] = [];
+    const rt = new FakeRuntime(() => {
+      let [model, level] = ["", ""];
+      return new FakeAcpTransport(async (agent, method, params) => {
+        if (method === "session/set_config_option") {
+          if (params.configId === "model") [model, level] = [String(params.value), ""];
+          else level = `:${params.value}`;
+          // As agy tells it: of the model it runs, not of what was picked.
+          agent.say("agy-1", { sessionUpdate: "config_option_update", configOptions: [{ id: "model", currentValue: model }] });
+          return {};
+        }
+        if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+        const said = (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n");
+        asked.push({ who: model + level, said });
+        const reply = replies.shift() ?? "Done.";
+        const text = typeof reply === "string" ? reply : await reply(agent, said);
+        const usage = { inputTokens: 10, cachedReadTokens: 200_000, outputTokens: 1 };
+        agent.say("agy-1", { sessionUpdate: "usage_update", used: 200_010, _meta: { antigravity: { turnUsage: usage } } });
+        if (typeof text !== "string") return { stopReason: "end_turn", usage };
+        agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${asked.length}` });
+        return { stopReason: "end_turn", usage };
+      });
+    }, brainDir);
+    rt.cachedModels = models;
+    const all = harnessOf(rt, host, timings);
+    const lines = () => all.stream.filter((m) => m.subtype === "informational").map((m) => m.content);
+    return { ...all, rt, asked, who: () => asked.map((a) => a.who), lines };
+  }
+
+  test("an orchestrator of the user's own pair: each model has its turn, by the rules of agy's", async () => {
+    const { h, stream, texts, transport, asked, who, lines } = orchestra(OPUS, [
+      `I looked.\n\n${PLAN}\n1. Bake.`,
+      `Burnt twice.\n\n${BACK}\nToo hot.`,
+      `${PLAN}\nAt 180 degrees.`,
+    ]);
+    const result = await h.send("make pie");
+    const [opus, hydrogen] = ["claude-opus-5-5:high", "gemini-4-hydrogen:low"];
+    expect(who()).toEqual([opus, hydrogen, opus, hydrogen]);
+    expect(asked.map(({ said }) => /You are the (planning model, |execution model now|planning model again)/.exec(said)?.[1])).toEqual([
+      "planning model, ", "execution model now", "planning model again", "execution model now",
+    ]);
+    expect(asked.map(({ said }) => said.includes("make pie"))).toEqual([true, false, false, false]);
+    expect(texts().filter(Boolean)).toHaveLength(4);
+    expect(lines()).toEqual(["Hydrogen · Low carries out the plan", "Opus 5.5 · High looks at the work", "Hydrogen · Low carries out the plan"]);
+    // One turn, and each model's share under its own name.
+    expect(h.results).toHaveLength(1);
+    expect(result).toMatchObject({ subtype: "success", model: "claude-opus-5-5", usage: { input_tokens: 20, cache_read_input_tokens: 400_000 } });
+    const apart = stream.filter((m) => m.subtype === "agy_subagent_usage");
+    expect(apart).toHaveLength(2);
+    expect(apart[0]).toMatchObject({ agent_type: "Execution model", model: "gemini-4-hydrogen", input_tokens: 10 });
+
+    // A question is the planner's to answer, as is every message at first.
+    await h.send("was it good?");
+    expect(who().slice(4)).toEqual([opus]);
+    // agy's own commands are no work to plan, and a plan the user is to approve is not handed over.
+    await h.send("/compact");
+    expect(asked.at(-1)!.said).toBe("/compact");
+    await h.control("set_permission_mode", { mode: "plan" });
+    await h.send("make a cake");
+    expect(asked.at(-1)).toEqual({ who: opus, said: expect.not.stringContaining("You are the planning model") });
+    await transport.end();
+  });
+
+  test("the pairs agy plays itself are left to it, and shown as the others are", async () => {
+    const first = async (host: Record<string, unknown>, models = MODELS) => {
+      const { h, transport, asked } = orchestra({ model: "gemini-pro-orchestrator", ...host }, [], { models });
+      await h.send("make pie");
+      await transport.end();
+      expect(asked).toHaveLength(1);
+      return [asked[0]!.who, asked[0]!.said.includes("two models")];
+    };
+    expect(await first({})).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ effort: "default" })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ effort: "gemini-4-carbon:high" })).toEqual(["gemini-pro-orchestrator", false]);
+    // Picked before there was one row: that very pair.
+    expect(await first({ model: "gemini-pro-orchestrator-neon", config: { orchestratorPlanner: "gemini-4-carbon:high" } })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ config: { orchestratorPlanner: "gemini-4-carbon:high" } })).toEqual(["gemini-pro-orchestrator", false]);
+    // Any other is played here, as is one this account is not offered.
+    expect(await first({ effort: "gemini-4-carbon:low" })).toEqual(["gemini-4-carbon:low", true]);
+    expect(await first({}, MODELS.filter((m) => m.id !== "gemini-pro-orchestrator-neon"))).toEqual(["gemini-4-neon:xhigh", true]);
+    // The same twice is that model alone, as in agy.
+    expect(await first({ effort: "gemini-4-neon:low", config: { orchestratorExecutor: "gemini-4-neon:low" } })).toEqual(["gemini-4-neon:low", false]);
+    // What the account does not have gives way to what it has.
+    expect(await first({ config: { orchestratorPlanner: "gemini-4-argon:high", orchestratorExecutor: "claude-sonnet-5-5:high" } })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    // A planner left over from the orchestrator says nothing to another model.
+    expect(await first({ model: "gemini-4-carbon", effort: "gemini-4-neon:low" })).toEqual(["gemini-4-carbon", false]);
+
+    const call = (agent: FakeAcpTransport, name: string, rawInput: Record<string, unknown>) => {
+      agent.say("agy-1", { sessionUpdate: "tool_call", toolCallId: name, name, status: "in_progress", kind: "other", rawInput });
+      agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: name, name, status: "completed", kind: "other", rawInput });
+    };
+    const { h, stream, texts, transport, lines } = orchestra({ model: "gemini-pro-orchestrator" }, [(agent) => {
+      call(agent, "exit_plan_mode", { plan: "1. Bake." });
+      call(agent, "enter_plan_mode", { reason: "Burnt." });
+      return "Order one.";
+    }]);
+    await h.send("make pie");
+    expect(texts().filter(Boolean)).toEqual([`${PLAN}\n\n1. Bake.`, `${BACK}\n\nBurnt.`, "Order one."]);
+    expect(lines()).toEqual(["Helium · XHigh carries out the plan", "Neon · XHigh looks at the work"]);
+    expect(JSON.stringify(stream)).not.toContain("plan_mode");
+    await transport.end();
+  });
+
+  test("the orchestrator's planner changes nothing, and goes on when that is refused", async () => {
+    const answers: unknown[] = [];
+    const edit = async (agent: FakeAcpTransport) => {
+      const toolCall = { toolCallId: `w${answers.length}`, name: "write_file", kind: "edit", rawInput: { Path: join(cwd, "pie.txt"), Content: "pie" } };
+      agent.say("agy-1", { sessionUpdate: "tool_call", status: "pending", ...toolCall });
+      answers.push(await agent.ask("session/request_permission", {
+        sessionId: "agy-1", toolCall, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }],
+      }));
+      return null; // Refused, agy ends its turn there.
+    };
+    const { h, transport, asked, who } = orchestra({ ...OPUS, permissionMode: "bypassPermissions" }, [edit, `${PLAN}\nWrite it.`, edit, edit]);
+    await h.send("make pie");
+    expect(answers).toEqual(["no", "yes"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    expect(who()).toEqual(["claude-opus-5-5:high", "claude-opus-5-5:high", "gemini-4-hydrogen:low"]);
+    expect(asked[1]!.said).toContain("That edit was refused");
+    // One of agy's own commands goes its own way, on one model.
+    await h.send("/goal make pie");
+    expect(answers.at(-1)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+    expect(who().slice(3)).toEqual(["claude-opus-5-5:high"]);
+    await transport.end();
+  });
+
+  test("the executor hands back when the user writes, and after thirty requests", async () => {
+    let work!: () => void;
+    const working = new Promise<void>((resolve) => { work = resolve; });
+    const { h, transport, asked, who } = orchestra(OPUS, [
+      `${PLAN}\nBake a hundred.`,
+      async (agent) => {
+        for (let i = 0; i < 30; i++) agent.say("agy-1", { sessionUpdate: "usage_update", used: 1_000 + i, _meta: { antigravity: {} } });
+        await waitFor(() => asked.length === 3);
+        return null;
+      },
+      `${BACK}\nThirty done.`,
+      `${PLAN}\nGo on.`,
+      async () => { work(); await waitFor(() => asked.length === 6); return null; },
+      `${BACK}\nAsked for sugar.`,
+      "Sugar noted.",
+    ]);
+    const done = h.send("make pies");
+    await working;
+    h.transport.write({ type: "user", priority: "now", message: { role: "user", content: [{ type: "text", text: "more sugar" }] } });
+    await done;
+    const [opus, hydrogen] = ["claude-opus-5-5:high", "gemini-4-hydrogen:low"];
+    expect(who()).toEqual([opus, hydrogen, hydrogen, opus, hydrogen, hydrogen, opus]);
+    expect(asked[2]!.said).toContain("You have worked 30 steps");
+    expect(asked[5]!.said).toMatch(/more sugar[^]*The user has written/);
+    await transport.end();
+  });
+
+  test("an orchestrator that goes round in circles stops, and one stopped or out of quota does not go on alone", async () => {
+    const circle = Array.from({ length: 40 }, (_, i) => `${i % 2 ? BACK : PLAN}\nAgain.`);
+    const round = orchestra(OPUS, circle);
+    await round.h.send("make pie");
+    expect(round.asked).toHaveLength(17);
+    expect(round.lines().at(-1)).toContain("16 times");
+    await round.transport.end();
+
+    const stopped = orchestra(OPUS, [`${PLAN}\nBake.`, async (agent) => {
+      stopped.transport.cancel();
+      await waitFor(() => agent.requests.some((r) => r.method === "session/cancel"));
+      return `${BACK}\nStopped.`;
+    }]);
+    await stopped.h.send("make pie");
+    expect(stopped.asked).toHaveLength(2);
+    expect(stopped.lines()).toEqual(["Hydrogen · Low carries out the plan"]);
+    await stopped.transport.end();
+
+    // Another account takes over: the executor goes on, on a session told all so far.
+    const moved = orchestra(OPUS, [`${PLAN}\nBake.`, () => { throw new AcpError(429, "RESOURCE_EXHAUSTED: quota hit"); }]);
+    moved.rt.failoverAccount = async () => ({
+      switched: true, fromAccountId: "a", fromAccount: "a@b.c", toAccountId: "b", toAccount: "b@b.c", toFingerprint: "f2", reason: "quota",
+    }) as never;
+    await moved.h.send("make pie");
+    expect(moved.who()).toEqual(["claude-opus-5-5:high", "gemini-4-hydrogen:low", "gemini-4-hydrogen:low"]);
+    expect(moved.asked[2]!.said).toMatch(/You are the execution model now[^]*Continue\./);
+    expect(moved.asked[2]!.said).toContain("make pie");
+    await moved.transport.end();
+  });
+
+  test("the planner is picked beside the orchestrator, for the next message and this conversation alone", async () => {
+    const { h, transport, who, asked } = orchestra({ model: "gemini-4-neon", effort: "low", config: { orchestratorExecutor: "gemini-4-hydrogen:low" } }, []);
+    await h.send("one");
+    await h.control("set_model", { model: "gemini-pro-orchestrator" });
+    await h.send("two");
+    await h.control("apply_flag_settings", { settings: { effortLevel: "claude-opus-5-5:medium" } });
+    await h.send("three");
+    transport.ctx.host.config.orchestratorExecutor = "gemini-helium:xhigh";
+    await h.control("apply_flag_settings", { settings: { effortLevel: "default" } });
+    await h.send("four");
+    await h.control("set_model", { model: "gemini-4-carbon" });
+    await h.control("apply_flag_settings", { settings: { effortLevel: "high" } });
+    await h.send("five");
+    expect(who()).toEqual(["gemini-4-neon:low", "gemini-4-neon:xhigh", "claude-opus-5-5:medium", "gemini-pro-orchestrator-neon", "gemini-4-carbon:high"]);
+    expect(asked.map(({ said }) => said.includes("two models"))).toEqual([false, true, true, false, false]);
+    await transport.end();
+  });
+
+  test("an idle orchestrator is kept warm for its planner, whom the next message goes to", async () => {
+    const left = async (host: Record<string, unknown>, executorMs: number, replies: Parameters<typeof orchestra>[1]) => {
+      const { h, transport, asked, stream } = orchestra(host, replies.map((r) => r === "work" ? async () => { await Bun.sleep(executorMs); return "Done."; } : r), { timings: { warmAfterMs: 150 } });
+      transport.ctx.host.config.keepWarmPings = 1;
+      await h.send("make pie");
+      await waitFor(() => stream.findLast((m) => m.subtype === "session_state_changed")!.state === "idle");
+      await transport.end();
+      return asked.filter(({ said }) => said.includes("OK alone")).map(({ who }) => who);
+    };
+    const own = { model: "gemini-pro-orchestrator" };
+    const exits = (agent: FakeAcpTransport) => {
+      const usage = { sessionUpdate: "usage_update", used: 200_010, _meta: { antigravity: {} } };
+      agent.say("agy-1", usage);
+      agent.say("agy-1", { sessionUpdate: "tool_call", toolCallId: "x", name: "exit_plan_mode", status: "in_progress", rawInput: { plan: "Bake." } });
+    };
+    expect(await left(OPUS, 10, [`${PLAN}\nBake.`, "work"])).toEqual(["claude-opus-5-5:high"]);
+    expect(await left(OPUS, 200, [`${PLAN}\nBake.`, "work"])).toEqual([]); // The planner's cache is gone by then.
+    expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(10); return "Done."; }])).toEqual(["gemini-pro-orchestrator-neon"]);
+    expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(200); return "Done."; }])).toEqual([]);
   });
 });

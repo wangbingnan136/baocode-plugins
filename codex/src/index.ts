@@ -640,7 +640,7 @@ class CodexSession implements KernelSession {
   private selectedPermission: string;
   private contextUsed = 0;
   private pendingPlan?: { id: string; text: string };
-  private inPlanMode = false;
+  private needsDefaultModeSync = false;
   private manualCompact = false;
   private hasServerModels = false;
   private modelRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1511,6 +1511,7 @@ class CodexSession implements KernelSession {
       this.turnLatestTotal = null;
       this.turnLastAccum = null;
       this.turnPrevTotalKey = null;
+      emit.output({ tokens: 0 });
 
       const review =
         !this.pendingBrief &&
@@ -1628,7 +1629,7 @@ class CodexSession implements KernelSession {
           params.serviceTier = desiredServiceTier;
         }
         const plan = this.selectedMode === "plan";
-        if ((plan || this.inPlanMode) && requestedModel) {
+        if ((plan || this.needsDefaultModeSync) && requestedModel) {
           params.collaborationMode = {
             mode: plan ? "plan" : "default",
             settings: {
@@ -1652,7 +1653,7 @@ class CodexSession implements KernelSession {
             typeof params.serviceTier === "string" ? params.serviceTier : null;
         }
         this.threadHasRollout = true;
-        this.inPlanMode = plan && !!requestedModel;
+        if (params.collaborationMode) this.needsDefaultModeSync = plan;
         this.acceptTurnId(turn.id, started.turn?.id);
         const subInterrupted = await subTurnDone;
         if (this.activeTurnId !== turn.id) return;
@@ -2219,7 +2220,7 @@ class CodexSession implements KernelSession {
     this.threadPromise = null;
     this.lastTotalUsage = null;
     this.contextUsed = 0;
-    this.inPlanMode = false;
+    this.needsDefaultModeSync = false;
     this.pendingPlan = undefined;
     this.turnIds.clear();
     this.extraTurnItems.clear();
@@ -3167,6 +3168,9 @@ class CodexSession implements KernelSession {
           { syncSelection: true },
         );
         this.threadId = res.thread?.id ?? resumeId;
+        // Codex can retain Plan across processes. Older servers may omit the
+        // mode on resume, so explicitly sync it on the next turn either way.
+        this.needsDefaultModeSync = true;
         this.historyMode = res.thread?.historyMode;
         // The shared chat replays BaoCode's SessionStore itself. Direct
         // catalog sessions need the persisted Codex history, exactly once.
@@ -3332,6 +3336,7 @@ class CodexSession implements KernelSession {
       emit,
     );
     this.threadId = id;
+    this.needsDefaultModeSync = false;
     this.historyMode = started.thread?.historyMode;
     this.loadedHistory = true;
     this.appliedContextWindow = targetContextWindow ?? null;
@@ -3676,6 +3681,9 @@ class CodexSession implements KernelSession {
           if (totalKey !== null) {
             this.turnPrevTotalKey = totalKey;
           }
+          // Told as each request ends, thoughts and calls included: the app times the model by it.
+          const taken = this.turnTokens();
+          if (taken) this.currentEmit.output({ tokens: taken.output });
         }
         return;
       }
@@ -4140,22 +4148,19 @@ class CodexSession implements KernelSession {
     resolve?.(interrupted);
   }
 
+  /** What the turn under way has taken so far. */
+  private turnTokens(): CodexTokenBreakdown | null {
+    const { turnBaselineTotal: baseline, turnLatestTotal: latest } = this;
+    return (latest && baseline && diffCodexBreakdown(latest, baseline)) || this.turnLastAccum;
+  }
+
   private consumeTurnUsage(): TurnUsage | undefined {
-    const baseline = this.turnBaselineTotal;
-    const latest = this.turnLatestTotal;
-    const accum = this.turnLastAccum;
+    const delta = this.turnTokens();
     this.turnBaselineTotal = null;
     this.turnLatestTotal = null;
     this.turnLastAccum = null;
     this.turnPrevTotalKey = null;
 
-    let delta: CodexTokenBreakdown | null = null;
-    if (latest && baseline) {
-      delta = diffCodexBreakdown(latest, baseline);
-    }
-    if (!delta) {
-      delta = accum;
-    }
     if (
       !delta ||
       (delta.input === 0 &&

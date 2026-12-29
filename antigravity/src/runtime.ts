@@ -112,6 +112,7 @@ import {
   type AgyStatusState,
   buildAgyQuotaSnapshot,
   buildAgyStatusPanel,
+  defaultWindow,
   toModelListResult,
 } from "./status.ts";
 
@@ -868,6 +869,8 @@ export class AgyRuntimeManager {
   private pendingPrune = false;
   private spare: AgyProcessTransport | null = null;
   private spareAddons = "";
+  /** Where the next conversation is compacted, most likely: as the last one was. */
+  private compactAt: number | null;
   private spareTimer: ReturnType<typeof setTimeout> | null = null;
   private spareGeneration = 0;
   private warmInFlight: Promise<void> | null = null;
@@ -885,6 +888,9 @@ export class AgyRuntimeManager {
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
   private addonSync = Promise.resolve("");
+  /** Settles once agy is installing none; [addonStop] makes it stop. */
+  private addonsDone: Promise<unknown> = Promise.resolve();
+  private readonly addonStop = new AbortController();
 
   private lastCredentialFingerprint: string | null = null;
   private lastCredentialAccount: string | null = null;
@@ -916,6 +922,7 @@ export class AgyRuntimeManager {
   constructor(ctx: KernelHostContext, options: AgyRuntimeOptions = {}) {
     this.ctx = ctx;
     this.options = options;
+    this.compactAt = defaultWindow(ctx.config);
     this.root = this.resolveRoot();
     this.managed = new ManagedAgy(this.root, {
       platform: this.platform,
@@ -1300,7 +1307,7 @@ export class AgyRuntimeManager {
    * shortcut: a copy installed here stays at its version until switched off
    * and on; install again once in a while if people ask.
    */
-  private syncAddons(): Promise<string> {
+  syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
     return (this.addonSync = this.addonSync.then(() => this.putAddons()));
   }
@@ -1312,7 +1319,10 @@ export class AgyRuntimeManager {
     try {
       await mkdir(dir, { recursive: true });
       const remove = (at: string) => rm(at, { recursive: true, force: true });
+      const installing = [...this.addonInstalls.values()].includes(null);
       for (const name of await readdir(dir)) {
+        // agy makes one in a folder `.install-…` here, then renames that.
+        if (installing && name.startsWith(".")) continue;
         if (!wanted.has(name)) await remove(this.addonAt(name));
       }
       for (const [name, source] of wanted) {
@@ -1333,9 +1343,9 @@ export class AgyRuntimeManager {
           for (const [file, text] of files) await writeFile(path.join(at, file), text, "utf8");
           continue;
         }
-        if (!existsSync(path.join(at, "plugin.json"))) {
+        if (this.addonInstalls.get(name) !== null && !existsSync(path.join(at, "plugin.json"))) {
           await remove(at);
-          void this.installAddon(name, source);
+          this.addonsDone = Promise.all([this.addonsDone, this.installAddon(name, source)]);
         }
       }
     } catch (error) {
@@ -1345,7 +1355,6 @@ export class AgyRuntimeManager {
   }
 
   private async installAddon(name: string, source: string): Promise<void> {
-    if (this.addonInstalls.get(name) === null) return;
     this.addonInstalls.set(name, null);
     this.emitStatus();
     try {
@@ -1356,6 +1365,7 @@ export class AgyRuntimeManager {
         environment,
         geminiDir: this.addonsDir,
         isWindows: this.isWindows,
+        signal: this.addonStop.signal,
       });
       // Takes it out again if it was switched off meanwhile, or is another.
       await this.syncAddons();
@@ -1408,7 +1418,7 @@ export class AgyRuntimeManager {
     this.ensureCacheLoaded();
     if (this.modelsCache && this.modelsCache.models.length > 0) {
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(this.modelsCache.models, this.signedInAccount),
+        toModelListResult(this.modelsCache.models, this.signedInAccount, this.ctx.locale),
       );
     }
     if (this.quotaCache && !isAgyQuotaEmpty(this.quotaCache)) {
@@ -1935,7 +1945,10 @@ export class AgyRuntimeManager {
    * `addons: false` leaves the add-ons out: their tools work on this machine's
    * files, not on those of the one the conversation is about.
    */
-  async start(cwd: string, opts?: { addons?: boolean }): Promise<AgyProcessTransport> {
+  async start(
+    cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyProcessTransport> {
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
       throw new AgyUnavailable(`The folder ${cwd} is gone`);
     }
@@ -1952,8 +1965,14 @@ export class AgyRuntimeManager {
     this.evictIfNeeded();
     const available = await this.syncAddons();
     const addons = opts?.addons === false ? "" : available;
+    // agy takes it from its environment: a spare for another one is of no use,
+    // but for a question by the way (a title), which says none.
+    const compactAt = opts?.compactAt === undefined ? this.compactAt : opts.compactAt;
+    const asBefore = compactAt === this.compactAt;
+    if (!asBefore) this.dropSpare();
+    this.compactAt = compactAt;
     // One still warming up is ahead of any started now: Google is asked already.
-    if (addons === available && this.warmInFlight) {
+    if (asBefore && addons === available && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
     }
     // Local tools can appear or disappear without a settings change.
@@ -1965,7 +1984,7 @@ export class AgyRuntimeManager {
       if (this.autoWarm) this.warm();
       return spare;
     }
-    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons });
+    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons, compactAt });
     if (this.autoWarm) this.warm();
     return transport;
   }
@@ -2054,6 +2073,7 @@ export class AgyRuntimeManager {
       sync?: boolean;
       geminiDir?: string;
       addons?: boolean;
+      compactAt?: number | null;
     },
   ): Promise<AgyProcessTransport> {
     const resolvedEnv = opts?.env ?? (await this.runEnvironment());
@@ -2073,7 +2093,8 @@ export class AgyRuntimeManager {
       const geminiDir = opts?.geminiDir ?? this.home;
       await mkdir(geminiDir, { recursive: true });
       await this.syncProviderSettings(geminiDir);
-      const given = opts?.processEnvironment ?? resolvedEnv;
+      const given = { ...(opts?.processEnvironment ?? resolvedEnv) };
+      if (opts?.compactAt) given.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(opts.compactAt);
       const processEnv = opts?.addons ? this.withAddonPaths(given) : given;
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
@@ -2201,7 +2222,11 @@ export class AgyRuntimeManager {
         await mkdir(this.home, { recursive: true });
         const addons = await this.syncAddons();
         if (generation !== this.spareGeneration) return;
-        const transport = await this.launch(this.home, { sync: false, addons: !!addons });
+        const transport = await this.launch(this.home, {
+          sync: false,
+          addons: !!addons,
+          compactAt: this.compactAt,
+        });
         const connection = this.queryConnection(transport);
         try {
           await connection.request("initialize", AGY_HELLO, {
@@ -2902,7 +2927,7 @@ export class AgyRuntimeManager {
         this.emitAccounts();
       }
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(result.models, this.signedInAccount),
+        toModelListResult(result.models, this.signedInAccount, this.ctx.locale),
       );
       this.emitStatus();
       return result.models;
@@ -2985,7 +3010,7 @@ export class AgyRuntimeManager {
       this.modelsCache = { models, account };
       this._signedIn = true;
       this._error = null;
-      this.ctx.reportModelsUpdated?.(toModelListResult(models, account));
+      this.ctx.reportModelsUpdated?.(toModelListResult(models, account, this.ctx.locale));
       this.emitStatus();
       return models;
     } catch (error) {
@@ -3299,7 +3324,7 @@ export class AgyRuntimeManager {
     if (slotModels && slotModels.models.length > 0) {
       await new AgyAccountCache(this.root).write(slotModels);
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(slotModels.models, active.email),
+        toModelListResult(slotModels.models, active.email, this.ctx.locale),
       );
     } else {
       await new AgyAccountCache(this.root).clear();
@@ -4043,7 +4068,13 @@ export class AgyRuntimeManager {
     this.remoteSignIn?.abort();
     const procs = [...this.live];
     this.live.clear();
-    await Promise.allSettled(procs.map((t) => t.close()));
+    // The app ends a plugin idle for a minute, and goes on showing the last
+    // status: an add-on still being installed is stopped, and told as not there.
+    this.addonStop.abort();
+    await Promise.allSettled([
+      ...procs.map((t) => t.close()),
+      this.addonSync.then(() => this.addonsDone),
+    ]);
   }
 
   // --- Status panel ----------------------------------------------------------

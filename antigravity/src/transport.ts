@@ -29,7 +29,7 @@ import {
   AcpError,
   formatAcpMcpServers,
 } from "@baocode/kernel-acp";
-import { startLocalMcpEndpoint } from "@baocode/kernel-sdk";
+import { resolveLocalized, startLocalMcpEndpoint } from "@baocode/kernel-sdk";
 import type {
   AuxiliaryPromptParams,
   CredentialSyncResult,
@@ -40,6 +40,7 @@ import type {
   KernelSessionContext,
   KernelTurn,
   LocalMcpEndpoint,
+  LocalizedText,
   McpHttpServerConfig,
   SessionEmitter,
 } from "@baocode/kernel-sdk";
@@ -49,6 +50,24 @@ import {
   type AgyFailoverErrorKind,
 } from "./accounts.ts";
 import { agyContextUsage, agyTokens } from "./context.ts";
+import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
+import { antigravityPoolName, type AgyModel, type AgyQuota } from "./cli.ts";
+import { explained } from "./failures.ts";
+import {
+  handOver,
+  type Handing,
+  handsOver,
+  isOrchestrator,
+  MOST_HANDOVERS,
+  orchestratorNotes,
+  REVIEW_AFTER,
+  type Seat,
+  seatLabel,
+  seatName,
+  type Seats,
+  seatsOf,
+} from "./orchestrator.ts";
+import { defaultWindow, formatQuotaWindowLabel, tokensSet } from "./status.ts";
 import { maskEmail } from "./credentials.ts";
 import {
   AgyUnavailable,
@@ -78,10 +97,10 @@ import {
   type MainTranscriptEntry,
   type SubagentTaskState,
 } from "./subagent_watcher.ts";
-import type {
-  SwarmSnapshot,
-  SwarmWorkerStep,
+import {
   WorkerUsageEntry,
+  type SwarmSnapshot,
+  type SwarmWorkerStep,
 } from "./swarm_model.ts";
 import { SwarmWatcher } from "./swarm_watcher.ts";
 import {
@@ -163,6 +182,27 @@ Writing style:
 /** Default BaoCode chat formatting/citation prompt appended when omitted. */
 export const DEFAULT_APPENDED_SYSTEM_PROMPT = `${CITING_CODE}\n\n${FILE_LINKS}\n\n${FORMATTING}`;
 
+/** Left to itself Gemini works for minutes without a word to the user. */
+const STAGE_UPDATES = `<progress_updates>
+Keep the user posted while you work, in the chat and in their language: before your first tool call, one sentence on what you do first and why; after a finding that matters, a change of course or a few steps, one or two on what came of it and what is next. These are not your final answer: go on working in the same turn. Do not tell every command, and do not leave the news to your thinking, tool summaries or files. Where the user's own instructions say when to report, those hold.
+</progress_updates>`;
+
+/** Below this share left a limit is told of, looked up this often at most. */
+const LOW_QUOTA = 0.2;
+const QUOTA_LOOKUP_MS = 10 * 60 * 1000;
+
+/** Asks nothing but that Google reads the conversation again. Called off by a message, it stays before that one. */
+const KEEP_WARM_PROMPT = `<system-reminder>
+Sent by the app, not by the user, only to keep the model's cache of this conversation. If nothing follows this note, reply with OK alone and call no tools. If anything does, ignore this note.
+</system-reminder>`;
+/** So late, the machine was asleep: the cache is gone, and to ask again costs in full. */
+const WARM_LATE_MS = 20_000;
+/** How long Google keeps a conversation's cache, less some time to spare: Carbon (agy's plain orchestrator too) drops it soonest. */
+const warmFor = (model: string | null): number =>
+  /carbon|orchestrator$/i.test(model ?? "") ? 90_000 : /neon/i.test(model ?? "") ? 204_000 : 255_000;
+/** What agy tells of a quiet turn that is taken in. */
+const QUIET_UPDATES = new Set(["usage_update", "config_option_update", "current_mode_update"]);
+
 const PLAN_PRESENTED_FALLBACK =
   "Your plan is now shown to the user, who will start it or say what " +
   "should change in their next message. End your turn here without " +
@@ -237,6 +277,14 @@ const REMINDERS_PATTERN = /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g;
 /** Inline handoff budget in UTF-8 bytes (~40k-55k tokens). */
 export const HANDOFF_BUDGET = 160_000;
 const MAX_HANDOFF_TEXT = 16_000;
+/** What the history keeps however long the user's message is. */
+const HANDOFF_LEAST = 24_000;
+
+/**
+ * agy (1.6.4) takes 192,000 bytes of a message, over all its texts, and cuts
+ * the rest off the end without a word. The lines it adds itself count as well.
+ */
+export const PROMPT_LIMIT = 184_000;
 const MAX_HANDOFF_VALUE = 600;
 
 /** Configurable timing and threshold constants for `AgyTransport`. */
@@ -261,6 +309,9 @@ export interface AgyTransportTimings {
   swarmPollIntervalMs?: number;
   ownTurnPollMs?: number;
   ownTurnQuietMs?: number;
+  stallAfterMs?: number;
+  warmAfterMs?: number | null;
+  warmLimitMs?: number;
 }
 
 export interface ResolvedAgyTransportTimings {
@@ -284,6 +335,11 @@ export interface ResolvedAgyTransportTimings {
   swarmPollIntervalMs: number;
   ownTurnPollMs: number;
   ownTurnQuietMs: number;
+  stallAfterMs: number;
+  /** How long after Google's last answer it is asked again; null goes by the model. */
+  warmAfterMs: number | null;
+  /** How long it may take over that; a compaction, five times as long. */
+  warmLimitMs: number;
 }
 
 export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
@@ -307,6 +363,9 @@ export const DEFAULT_AGY_TIMINGS: ResolvedAgyTransportTimings = {
   swarmPollIntervalMs: 1200,
   ownTurnPollMs: 400,
   ownTurnQuietMs: 3 * 60 * 1000,
+  stallAfterMs: 5 * 60 * 1000,
+  warmAfterMs: null,
+  warmLimitMs: 60 * 1000,
 };
 
 // --- Small helpers -----------------------------------------------------------
@@ -321,6 +380,12 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** A context size of the app's picker (`786K`) in tokens; null for the default. */
+function contextTokens(id: unknown): number | null {
+  const [, number, unit] = /^(\d+)(K?)$/i.exec(String(id)) ?? [];
+  return number ? Number(number) * (unit ? 1000 : 1) : null;
 }
 
 function trimmedString(value: unknown): string | null {
@@ -837,6 +902,79 @@ export function buildHandoffReminder(
   return lines.join("\n");
 }
 
+/**
+ * `handoff` in `room` bytes: it comes before what the user says now, which is
+ * at the end, where agy cuts.
+ */
+export function fitHandoff(handoff: string, room: number): string {
+  if (Buffer.byteLength(handoff) <= room) return handoff;
+  const lines = handoff.split("\n");
+  const messageOf = (line?: string): Record<string, unknown> | null => {
+    if (!line?.startsWith('{"role":"')) return null;
+    try {
+      return asRecord(JSON.parse(line));
+    } catch {
+      return null;
+    }
+  };
+  // The last run of them: a rule told above may show such a line too.
+  const to = lines.findLastIndex((line) => messageOf(line) !== null) + 1;
+  let from = to;
+  const messages: Record<string, unknown>[] = [];
+  for (let last; (last = messageOf(lines[from - 1])); from--) messages.unshift(last);
+  const render = (kept: Record<string, unknown>[]): string =>
+    [
+      ...lines.slice(0, from),
+      `(${messages.length - kept.length} of these messages left out: the user's own is long.)`,
+      ...kept.map((message) => JSON.stringify(message)),
+      ...lines.slice(to),
+    ].join("\n");
+  const left = room - Buffer.byteLength(render([])) - 8;
+  return cutUtf8(render(left > 0 ? withinBudget(messages, left) : []), room);
+}
+
+function textBytes(content: ReadonlyArray<Record<string, unknown>>): number {
+  return content.reduce(
+    (sum, { type, text }) =>
+      type === "text" && typeof text === "string" ? sum + Buffer.byteLength(text) : sum,
+    0,
+  );
+}
+
+/**
+ * `content` in `limit` bytes of text: of its longest texts the beginning and
+ * the end stay, where the user's own words are, and `keep` puts the whole in a
+ * file for agy to read (null: it could not).
+ */
+export function fitContent(
+  content: ReadonlyArray<Record<string, unknown>>,
+  limit: number,
+  keep: (text: string) => string | null,
+): ReadonlyArray<Record<string, unknown>> {
+  const out = [...content];
+  const bySize = out
+    .map((block, at) => ({ at, size: textBytes([block]) }))
+    .sort((a, b) => b.size - a.size);
+  for (const { at, size } of bySize) {
+    const over = textBytes(out) - limit;
+    if (over <= 0 || size <= 4_000) break;
+    const text = String(out[at].text);
+    const file = keep(text);
+    const room = Math.max(size - over - 800, 3_000);
+    out[at] = {
+      ...out[at],
+      text: [
+        cutUtf8(text, Math.trunc((room * 2) / 3)),
+        file === null
+          ? "[The middle of this message is left out: it is longer than you are given at once. Tell the user so.]"
+          : `[The middle of this message is left out: it is longer than you are given at once. All of it is in ${file}: read what is missing there before you answer.]`,
+        cutUtf8(text, Math.trunc(room / 3), true),
+      ].join("\n\n"),
+    };
+  }
+  return out;
+}
+
 /** Renders a lossless Markdown transcript of unseen entries, or `null` if none. */
 export function buildHandoffTranscript(
   chain: ReadonlyArray<Record<string, unknown>>,
@@ -1227,7 +1365,12 @@ export class AgyTransportConnection {
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
   version(): Promise<string | null>;
-  start(cwd: string, opts?: { addons?: boolean }): Promise<AgyAcpTransport>;
+  /** The account's models, as last asked for. */
+  readonly cachedModels?: AgyModel[] | null;
+  start(
+    cwd: string,
+    opts?: { addons?: boolean; compactAt?: number | null },
+  ): Promise<AgyAcpTransport>;
   warm(): void | Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
   syncCredentials?(): Promise<CredentialSyncResult>;
@@ -1249,6 +1392,7 @@ export interface AgyTransportRuntime {
   readonly brainDir?: string | null;
   readonly addonServers?: readonly string[];
   readonly addonInstructions?: readonly string[];
+  quota?(): Promise<AgyQuota>;
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -1471,7 +1615,15 @@ function expandBriefCommand(
 
 // --- Internal state classes --------------------------------------------------
 
-interface ActiveTurn {
+interface TurnUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheRead: number;
+  cacheWrite: number;
+  thought: number;
+}
+
+interface ActiveTurn extends TurnUsage {
   readonly uuid: string;
   begun: Date;
   cancelled: boolean;
@@ -1491,13 +1643,23 @@ interface ActiveTurn {
   step: string | null;
   /** Of agy's own: a timer rang, or a background program ended. */
   own: boolean;
+  /** Of the app's own, for an idle conversation: unseen, and gives way to a message. */
+  quiet: boolean;
+  /** The orchestrator's two models are played here (see orchestrator.ts). */
+  orchestrated: boolean;
+  /** The executor is at work, the planner's usage kept aside. */
+  executing: TurnUsage | null;
+  /** As agy's own executor is, whose planner it tells of by its tools alone. */
+  handedOver: boolean;
+  handovers: number;
+  /** Requests of the executor since it was handed the plan. */
+  worked: number;
+  /** The words last said, until something else is done. */
+  said: string;
+  /** An edit was refused to the planner, which ends agy's turn. */
+  refused: boolean;
   ending: boolean;
   readonly calls: Set<string>;
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheRead: number;
-  cacheWrite: number;
-  thought: number;
   readonly done: Deferred<void>;
 }
 
@@ -1520,6 +1682,14 @@ function createTurn(uuid: string): ActiveTurn {
     held: null,
     step: null,
     own: false,
+    quiet: false,
+    orchestrated: false,
+    executing: null,
+    handedOver: false,
+    handovers: 0,
+    worked: 0,
+    said: "",
+    refused: false,
     ending: false,
     calls: new Set(),
     inputTokens: null,
@@ -1530,6 +1700,19 @@ function createTurn(uuid: string): ActiveTurn {
     done: createDeferred<void>(),
   };
 }
+
+const NO_USAGE: TurnUsage = { inputTokens: null, outputTokens: null, cacheRead: 0, cacheWrite: 0, thought: 0 };
+
+/** For the usage page, apart from the turn's own. */
+const usageOf = (turn: TurnUsage): WorkerUsageEntry =>
+  new WorkerUsageEntry({
+    stepIndex: 0,
+    inputTokens: turn.inputTokens ?? 0,
+    cacheReadTokens: turn.cacheRead,
+    cacheWriteTokens: turn.cacheWrite,
+    outputTokens: turn.outputTokens ?? 0,
+    reasoningTokens: turn.thought,
+  });
 
 type BlockKind = "text" | "thinking";
 
@@ -1622,6 +1805,16 @@ export type ControlOutcome =
 export class AgyTransport implements KernelSession {
   /** Open transports keyed by conversation `sessionId`. */
   static readonly running = new Map<string, AgyTransport>();
+  /** When the quota was last looked up, and the limits told to be low, over all conversations. */
+  private static quotaLookedUp = 0;
+  private static quota: AgyQuota | null = null;
+  private static readonly lowTold = new Set<string>();
+
+  /** For tests, which do not wait for it to be due. */
+  static forgetQuotaLookup(): void {
+    AgyTransport.quotaLookedUp = 0;
+    AgyTransport.quota = null;
+  }
 
   /** Last command catalog reported by any Antigravity ACP session in this process. */
   private static cachedCommands: Record<string, unknown>[] = [];
@@ -1661,7 +1854,21 @@ export class AgyTransport implements KernelSession {
   private readonly cwd: string;
   private readonly persist: boolean;
   private readonly approvesAll: boolean;
-  private readonly autocompact: number | null;
+  /** Where the user wants this conversation compacted, in tokens; null is as set for all. */
+  private autocompact: number | null;
+  /** Where agy was told to, as it started. */
+  private startedWindow: number | null | undefined;
+  /** Whose turn it was when agy was last told a model, on the orchestrator. */
+  private seated: string | null = null;
+  /** What agy noted of the context with its last request; undefined until looked up. */
+  private noted: AgyContextRecord | null | undefined;
+  /** When agy last told anything of the session. */
+  private heardAt = 0;
+  /** Google's last answer in it: it keeps a cache from then on, for that model alone. */
+  private answered = { at: 0, by: "" };
+  /** How often that cache was kept since the last turn, and the clock for the next time. */
+  private warmed = 0;
+  private warmTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly ownPrompt: boolean;
   private readonly directories: string[];
   private readonly instructions: string | null;
@@ -1769,6 +1976,9 @@ export class AgyTransport implements KernelSession {
 
   private block: OpenBlock | null = null;
   private messagesCount = 0;
+  /** Tokens written in the app's turn, as told to it; and as agy counts them for the prompt under way. */
+  private written = 0;
+  private prompted = 0;
   private readonly calls = new Map<string, TrackedCall>();
   private exitPlans = 0;
   private plans = 0;
@@ -2024,6 +2234,7 @@ export class AgyTransport implements KernelSession {
           return;
         }
         this.queue.push(message);
+        if (this.turn?.quiet) this.interrupt();
         this.drainSteerableQueued();
         // At work on its own, agy takes a message up as it comes.
         if (this.turn?.own && this.asked.size === 0) void this.finish(this.turn, {});
@@ -2423,17 +2634,25 @@ export class AgyTransport implements KernelSession {
       case "set_model": {
         const raw = request.model;
         if (typeof raw === "string" && raw.length > 0 && raw !== "default") {
+          if (raw !== this.model) this.noted = null;
           this.model = raw;
         }
         const outcome = ok();
-        void this.applyOption("model", this.model);
+        void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("model", this.model));
         return outcome;
       }
       case "apply_flag_settings": {
         const settings = asRecord(request.settings);
         if (typeof settings.effortLevel === "string") {
           this.effort = settings.effortLevel;
-          void this.applyOption("thought_level", this.effort);
+          void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
+        }
+        if ("contextSize" in settings) {
+          const picked = contextTokens(settings.contextSize);
+          if (picked !== this.autocompact) {
+            this.autocompact = picked;
+            this.takeUpWindow();
+          }
         }
         return ok();
       }
@@ -2572,6 +2791,7 @@ export class AgyTransport implements KernelSession {
       command_uuid: uuid,
       state: "started",
     });
+    this.tellWritten(0);
   }
 
   private get hasRunningForegroundTool(): boolean {
@@ -2617,6 +2837,7 @@ export class AgyTransport implements KernelSession {
     if (priority === "next" && this.hasRunningForegroundTool) return false;
     if (
       turn === null ||
+      turn.quiet ||
       turn.cancelled ||
       turn.prompt === null ||
       !this.open ||
@@ -2657,7 +2878,12 @@ export class AgyTransport implements KernelSession {
       "session/prompt",
       {
         sessionId: session,
-        prompt: this.buildAcpPrompt(content),
+        // What the user says is for the orchestrator's planner.
+        prompt: this.buildAcpPrompt(
+          turn.executing
+            ? [...content, { type: "text", text: orchestratorNotes(this.ctx.host.locale).due("user") }]
+            : content,
+        ),
       },
       { timeoutMs: 0 },
     );
@@ -2751,7 +2977,7 @@ export class AgyTransport implements KernelSession {
       subtype: "init",
       cwd: this.cwd,
       model: this.model,
-      effort: this.effort,
+      effort: this.seats.planner.effort,
       permissionMode: this.mode,
       tools: [],
     });
@@ -2846,6 +3072,14 @@ export class AgyTransport implements KernelSession {
     const triedAccounts = new Set<string>();
     let refreshedExhausted = false;
     let resumeMidTurn = false;
+    // agy's own commands are no work to plan, and in plan mode the plan is the user's to approve.
+    turn.orchestrated =
+      this.seats.executor !== null &&
+      this.mode !== "plan" &&
+      !(slash && this.builtinCommandNames().has(slash.name));
+    const notes = orchestratorNotes(this.ctx.host.locale);
+    /** What the orchestrator's other model is told, once it has been handed the work. */
+    let passed: string | null = null;
     // Told by agy itself: its session has the turn, up to the failure.
     let failedInSession = false;
 
@@ -2859,6 +3093,7 @@ export class AgyTransport implements KernelSession {
         try {
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
+          if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
           preCheckpoints = (await this.readMainCheckpointsAsync()).length;
           this.flushedTextPlannerStep = Math.max(
@@ -2887,7 +3122,10 @@ export class AgyTransport implements KernelSession {
 
           let handoff: string | null = null;
           let promptContent: ReadonlyArray<Record<string, unknown>> = content;
-          if (resumeMidTurn) {
+          if (passed !== null) {
+            promptContent = [{ type: "text", text: passed }];
+            handoff = briefNotes && `<system-reminder>\n${briefNotes}\n</system-reminder>`;
+          } else if (resumeMidTurn) {
             const currentHistory = this.chain.filter(
               (e) => e.agyLocalOnly !== true,
             );
@@ -2952,12 +3190,14 @@ export class AgyTransport implements KernelSession {
               });
             }
           }
-          if (handoff !== null) {
-            this.handedOff += agyTokens(handoff);
+          if (turn.orchestrated && passed === null) {
+            const role = turn.executing ? notes.executes : notes.plans;
+            promptContent = [{ type: "text", text: role }, ...promptContent];
           }
-
-          stopWatching = this.watchRetries();
+          const watches = [this.watchRetries(), this.watchSilence()];
+          stopWatching = () => watches.forEach((stop) => stop());
           this.ahead = true;
+          this.prompted = 0;
           turn.prompt = this.connection.request(
             "session/prompt",
             {
@@ -2985,7 +3225,10 @@ export class AgyTransport implements KernelSession {
             failedInSession = true;
             throw failure;
           }
-          break;
+          passed = turn.cancelled ? null : this.passOn(turn, notes);
+          if (passed === null) break;
+          attempt = -1; // A prompt of its own, with accounts to try as the first had.
+          resumeMidTurn = false;
         } catch (caught) {
           if (caught instanceof AgyUnavailable) {
             error = caught.signIn
@@ -3050,7 +3293,7 @@ export class AgyTransport implements KernelSession {
           try {
             failover = await this.runtime.failoverAccount!({
               sessionId: this.sessionId,
-              model: this.model,
+              model: this.seat.model,
               reason: classified.kind,
               error: error!,
               resetUntilMs: classified.resetUntilMs,
@@ -3069,7 +3312,8 @@ export class AgyTransport implements KernelSession {
             triedAccounts.add(failover.fromAccountId);
           }
           if (failover.switched) {
-            if (hadPartialProgress) resumeMidTurn = true;
+            if (hadPartialProgress || turn.executing) resumeMidTurn = true;
+            passed = null;
             this.applyAccountSwitch({
               toAccount: failover.toAccount,
               fromAccount: failover.fromAccount,
@@ -3141,6 +3385,7 @@ export class AgyTransport implements KernelSession {
     if (this.connection) this.connection.transport.idle = false;
     this.emitStream({ type: "system", subtype: "session_state_changed", state: "running" });
     this.emitStream({ type: "system", subtype: "status", status: "requesting" });
+    this.tellWritten(0);
   }
 
   /**
@@ -3197,7 +3442,9 @@ export class AgyTransport implements KernelSession {
   ): Promise<void> {
     if (turn.ending) return;
     turn.ending = true;
+    this.noted = undefined;
     await this.drainNotifications();
+    this.bookExecutor(turn);
     if (this.closed) {
       this.turn = null;
       turn.done.resolve();
@@ -3246,18 +3493,7 @@ export class AgyTransport implements KernelSession {
       (!interrupted || stoppedInSession) &&
       this.agySession !== null
     ) {
-      this.synced = this.leaf;
-      this.ahead = false;
-      const syncNote: Record<string, unknown> = {
-        type: AGY_SYNC_TYPE,
-        agySessionId: this.agySession,
-        syncedUuid: this.synced,
-        handedOff: this.handedOff,
-      };
-      if (turn.step !== null) syncNote.step = turn.step;
-      if (this.used !== null) syncNote.used = this.used;
-      if (this.size !== null) syncNote.size = this.size;
-      this.storeNote(syncNote);
+      this.noteSynced(turn);
     }
 
     this.swarmWatcher?.checkNow();
@@ -3288,21 +3524,318 @@ export class AgyTransport implements KernelSession {
             reasoning_tokens: turn.thought,
           },
     };
-    if (error !== null) resultMsg.result = error;
+    if (error !== null) resultMsg.result = explained(error, this.ctx.host.locale);
     if (this.model !== null) {
       resultMsg.modelUsage = {
         [this.model]: this.size !== null ? { contextWindow: this.size } : {},
       };
+      if (isOrchestrator(this.model)) resultMsg.model = this.seats.planner.model;
     }
     this.emitStream(resultMsg);
+    this.idleSoon();
+    this.warmed = 0;
+    this.rest(error === null);
+    turn.done.resolve();
+    this.next();
+    void this.tellLowQuota().catch(() => {});
+  }
+
+  /** Puts on record that agy's session has all there is of the conversation. */
+  private noteSynced(turn: ActiveTurn): void {
+    this.synced = this.leaf;
+    this.ahead = false;
+    const syncNote: Record<string, unknown> = {
+      type: AGY_SYNC_TYPE,
+      agySessionId: this.agySession,
+      syncedUuid: this.synced,
+      handedOff: this.handedOff,
+    };
+    if (turn.step !== null) syncNote.step = turn.step;
+    if (this.used !== null) syncNote.used = this.used;
+    if (this.size !== null) syncNote.size = this.size;
+    this.storeNote(syncNote);
+  }
+
+  // --- The orchestrator (see orchestrator.ts) ----------------------------------
+
+  /** Who plans, and who carries out if that is another. */
+  private get seats(): Seats {
+    return seatsOf(this.model, this.effort, this.ctx.host.config, this.runtime.cachedModels ?? null);
+  }
+
+  /** The model agy is to run: whose turn it is. */
+  private get seat(): Seat {
+    const { planner, executor } = this.seats;
+    return (this.turn?.executing && executor) || planner;
+  }
+
+  private async takeSeat(): Promise<void> {
+    const { seat } = this;
+    this.seated = seatName(seat);
+    await this.applyOption("model", seat.model);
+    await this.applyOption("thought_level", seat.effort);
+  }
+
+  /** What the other model is told, if the one at work has handed over to it. */
+  private passOn(turn: ActiveTurn, notes: ReturnType<typeof orchestratorNotes>): string | null {
+    const handing: Handing = turn.executing ? "back" : "plan";
+    if (turn.refused) {
+      turn.refused = false;
+      if (++turn.handovers <= MOST_HANDOVERS) return notes.refused;
+    }
+    if (!turn.orchestrated || !handsOver(turn.said, handing, this.ctx.host.locale)) return null;
+    if (++turn.handovers > MOST_HANDOVERS) {
+      this.tellUser({
+        en: `The two models have handed the work back and forth ${MOST_HANDOVERS} times. It stops here: say how to go on.`,
+        zh: `两个模型已经来回交接了 ${MOST_HANDOVERS} 次，先停在这里。请告诉它们接下来怎么做。`,
+        vi: `Hai mô hình đã chuyển việc qua lại ${MOST_HANDOVERS} lần. Dừng tại đây: hãy cho biết cần làm gì tiếp.`,
+      });
+      return null;
+    }
+    this.closeOpen();
+    if (handing === "back") this.bookExecutor(turn);
+    else {
+      const { inputTokens, outputTokens, cacheRead, cacheWrite, thought } = turn;
+      turn.executing = { inputTokens, outputTokens, cacheRead, cacheWrite, thought };
+      Object.assign(turn, NO_USAGE);
+    }
+    turn.worked = 0;
+    turn.said = "";
+    this.tellSeat(handing);
+    return handing === "back" ? notes.reviews : notes.executes;
+  }
+
+  /** Says in the chat who goes on. */
+  private tellSeat(handing: Handing): void {
+    const { pair } = this.seats;
+    if (!pair) return;
+    const who = seatLabel(pair[handing], this.runtime.cachedModels ?? null);
+    this.tellUser(
+      handing === "back"
+        ? { en: `${who} looks at the work`, zh: `交回 ${who} 复核`, vi: `${who} xem lại công việc` }
+        : { en: `${who} carries out the plan`, zh: `交给 ${who} 执行`, vi: `${who} thực hiện kế hoạch` },
+    );
+  }
+
+  /** What the executor took goes on record under its own model; the turn's is the planner's. */
+  private bookExecutor(turn: ActiveTurn): void {
+    if (turn.executing === null) return;
+    this.emitSubagentUsage({
+      source: "orchestrator",
+      convId: `${turn.uuid}-${turn.handovers}`,
+      agentId: "executor",
+      agentType: resolveLocalized(
+        { en: "Execution model", zh: "执行模型", vi: "Mô hình thực thi" },
+        this.ctx.host.locale,
+      ),
+      fallbackModel: this.seat.model,
+      usage: usageOf(turn),
+    });
+    Object.assign(turn, turn.executing);
+    turn.executing = null;
+  }
+
+  /** The planner looks at long work now and then: the executor is asked to hand back. */
+  private askForReview(turn: ActiveTurn): void {
+    if (turn.prompt === null || turn.cancelled || !this.connection || !this.agySession) return;
+    const text = orchestratorNotes(this.ctx.host.locale).due("steps");
+    turn.prompt = this.connection.request(
+      "session/prompt",
+      { sessionId: this.agySession, prompt: [{ type: "text", text }] },
+      { timeoutMs: 0 },
+    );
+    turn.prompt.catch(() => {}); // `run()` hears of it as it awaits the last one.
+  }
+
+  // --- Left idle: Google's cache kept, a large context compacted ---------------
+
+  /** What is to be asked of agy for a conversation left idle, as the user set it; null for nothing. */
+  private quietRequest(): string | null {
+    const set = this.ctx.host.config ?? {};
+    if (
+      set.keepWarm === false ||
+      this.approvesAll ||
+      !this.open ||
+      !this.hasActiveConnection ||
+      this.answered.by !== seatName(this.seat) ||
+      // To call a request off ends what agy left running: a server, a standing job.
+      this.hasBackgroundWork ||
+      !this.isSessionIdle()
+    ) {
+      return null;
+    }
+    const left = (this.quotaGroup?.buckets ?? []).map((b) => b.remainingFraction * 100);
+    if (Math.min(100, ...left) < this.picked("keepWarmMinQuota", 15)) return null;
+    const used = this.used ?? 0;
+    if (
+      this.warmed < Math.min(this.picked("keepWarmPings", 3), 10) &&
+      used >= tokensSet(set.keepWarmMinTokens, 150_000)
+    ) {
+      return KEEP_WARM_PROMPT;
+    }
+    const most = tokensSet(set.idleCompactTokens, 280_000);
+    return most > 0 && used >= most ? "/compact" : null;
+  }
+
+  private picked(key: string, normal: number): number {
+    const value = this.ctx.host.config?.[key];
+    return typeof value === "number" && value >= 0 ? value : normal;
+  }
+
+  /**
+   * Nothing is under way. The app is told, and ends the process of a conversation
+   * that is not in view; one to be kept warm (`warm`) only once that is over.
+   */
+  private rest(warm: boolean): void {
+    if (this.warmTimer !== null) clearTimeout(this.warmTimer);
+    this.warmTimer = null;
+    const due = this.answered.at + (this.timings.warmAfterMs ?? warmFor(this.seat.model));
+    if (!warm || due <= Date.now() || !this.quietRequest()) {
+      this.emitStream({ type: "system", subtype: "session_state_changed", state: "idle" });
+      return;
+    }
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = null;
+      if (this.turn !== null) return; // It rests again after that.
+      const text = Date.now() - due > WARM_LATE_MS ? null : this.quietRequest();
+      if (text) void this.askQuietly(text);
+      else this.rest(false);
+    }, due - Date.now());
+    // Of too many, those the user left longest ago are let go.
+    const warmed = [...new Set(AgyTransport.running.values())].filter((t) => t.warmTimer !== null);
+    warmed.sort((a, b) => b.lastUsed.getTime() - a.lastUsed.getTime());
+    for (const t of warmed.slice(this.picked("keepWarmSessions", 10))) t.rest(false);
+  }
+
+  /** Asks agy between turns: nothing of it shows but a compaction, and what it took is told apart. */
+  private async askQuietly(text: string): Promise<void> {
+    const { connection, agySession, lastUsed, used } = this;
+    const turn = (this.turn = createTurn(randomUUID()));
+    turn.quiet = true;
+    turn.compacting = text === "/compact";
+    connection!.transport.idle = false;
+    const limit = setTimeout(
+      () => this.interrupt(),
+      this.timings.warmLimitMs * (turn.compacting ? 5 : 1),
+    );
+    try {
+      const before = (await this.readMainCheckpointsAsync()).length;
+      if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
+      if (!turn.cancelled) {
+        turn.prompt = connection!.request(
+          "session/prompt",
+          { sessionId: agySession, prompt: [{ type: "text", text }] },
+          { timeoutMs: 0 },
+        );
+        const { usage } = await turn.prompt;
+        turn.prompt = null;
+        this.applyUsage(usage);
+        await this.drainNotifications();
+      }
+      // Over its own limit, agy compacts for the shortest of requests as well.
+      const summary = (await this.readMainCheckpointsAsync()).slice(before).at(-1);
+      if (summary) {
+        this.recordCompaction({ trigger: "auto", beforeUsed: used, summary });
+        this.noteSynced(turn);
+      }
+    } catch {
+      // The process ended or Google turned it down: the conversation is as it was.
+    }
+    clearTimeout(limit);
+    this.turn = null;
+    turn.done.resolve();
+    if (this.closed) return;
+    this.emitSubagentUsage({
+      source: "idle",
+      convId: turn.uuid,
+      agentId: turn.compacting ? "idle-compaction" : "keep-warm",
+      agentType: resolveLocalized(
+        turn.compacting
+          ? { en: "Compaction while idle", zh: "闲置时压缩", vi: "Nén khi nhàn rỗi" }
+          : { en: "Cache keep-warm", zh: "缓存保温", vi: "Giữ ấm bộ nhớ đệm" },
+        this.ctx.host.locale,
+      ),
+      fallbackModel: this.seat.model,
+      usage: usageOf(turn),
+    });
+    this.idleSoon();
+    this.lastUsed = lastUsed; // The user's own use says whose process is ended first.
+    this.warmed++;
+    // Mostly not from the cache, it was gone: the next would cost in full as well.
+    this.rest(!turn.cancelled && !turn.compacting && turn.cacheRead > (turn.inputTokens ?? 0));
+    this.next();
+    void this.tellLowQuota().catch(() => {});
+  }
+
+  /** A line in the chat, for as long as it is open. */
+  private tellUser(text: LocalizedText): void {
     this.emitStream({
       type: "system",
-      subtype: "session_state_changed",
-      state: "idle",
+      subtype: "informational",
+      level: "notice",
+      content: resolveLocalized(text, this.ctx.host.locale),
+      uuid: randomUUID(),
     });
-    turn.done.resolve();
-    this.idleSoon();
-    this.next();
+  }
+
+  /** The limits of the model in use, as last looked up. */
+  private get quotaGroup(): AgyQuota["groups"][number] | undefined {
+    if (this.runtime.isApiKeyMode) return undefined;
+    const others = /claude|gpt/i;
+    return AgyTransport.quota?.groups.find(
+      ({ name }) => others.test(name) === others.test(this.seat.model ?? ""),
+    );
+  }
+
+  /** Tells once of a limit of the model in use that runs out, until it has recovered. */
+  private async tellLowQuota(): Promise<void> {
+    const now = Date.now();
+    if (this.runtime.isApiKeyMode || !this.runtime.quota) return;
+    if (now - AgyTransport.quotaLookedUp < QUOTA_LOOKUP_MS) return;
+    AgyTransport.quotaLookedUp = now;
+    AgyTransport.quota = await this.runtime.quota().catch(() => null);
+    const group = this.quotaGroup;
+    for (const bucket of group?.buckets ?? []) {
+      const key = `${this.credentialFingerprint}|${bucket.id}`;
+      if (bucket.remainingFraction >= LOW_QUOTA) AgyTransport.lowTold.delete(key);
+      else if (!AgyTransport.lowTold.has(key)) {
+        AgyTransport.lowTold.add(key);
+        const locale = this.ctx.host.locale.replaceAll("_", "-");
+        const of = `${antigravityPoolName(group!.name)} · ${resolveLocalized(formatQuotaWindowLabel(bucket), locale)}`;
+        const left = `${Math.round(bucket.remainingFraction * 100)}%`;
+        const at = bucket.resetTime?.toLocaleString(locale, {
+          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+        });
+        this.tellUser({
+          en: `Quota running low: ${left} left of ${of}${at ? `, back in full at ${at}` : ""}.`,
+          zh: `额度快用完了：${of} 只剩 ${left}${at ? `，${at} 恢复` : ""}。`,
+          vi: `Hạn mức sắp hết: ${of} chỉ còn ${left}${at ? `, đặt lại lúc ${at}` : ""}.`,
+        });
+      }
+    }
+  }
+
+  /**
+   * Tells once in a turn that nothing has come of it for long, with nothing in
+   * sight that it waits for. Until the returned function is called.
+   */
+  private watchSilence(): () => void {
+    const { stallAfterMs } = this.timings;
+    this.heardAt = Date.now();
+    const timer = setInterval(() => {
+      if (this.asked.size > 0 || this.hasBackgroundWork || this.hasRunningForegroundTool) {
+        this.heardAt = Date.now();
+      }
+      if (Date.now() - this.heardAt < stallAfterMs) return;
+      clearInterval(timer);
+      const minutes = Math.round(stallAfterMs / 60_000);
+      this.tellUser({
+        en: `Nothing has come from Google for ${minutes} minutes: the model may still be thinking, or the request is stuck. agy waits up to 10 minutes and then tries again; to go on sooner, stop and send the message again.`,
+        zh: `已经 ${minutes} 分钟没有新进展：模型可能还在想，也可能请求卡住了。agy 最多等 10 分钟会自己重试；不想等的话，点停止再重发。`,
+        vi: `Đã ${minutes} phút không có gì mới: mô hình có thể vẫn đang nghĩ, hoặc yêu cầu bị kẹt. agy đợi tối đa 10 phút rồi tự thử lại; muốn nhanh hơn, hãy dừng và gửi lại.`,
+      });
+    }, stallAfterMs / 10);
+    return () => clearInterval(timer);
   }
 
   private static isSystemReminderText(text: string): boolean {
@@ -3401,9 +3934,17 @@ export class AgyTransport implements KernelSession {
     agySessionId: string,
     before: ReadonlyArray<Record<string, unknown>>,
   ): string | null {
-    if (!this.brainDir || !isSafeSegment(agySessionId)) return null;
     const markdown = buildHandoffTranscript(before, this.synced);
-    if (markdown === null) return null;
+    return markdown === null ? null : this.writeScratch(agySessionId, "handoff", markdown);
+  }
+
+  /** Keeps `text` as `<name>-<n>.md` among agy's own files of the session, for agy to read. */
+  private writeScratch(
+    agySessionId: string | null,
+    name: string,
+    text: string,
+  ): string | null {
+    if (!this.brainDir || !agySessionId || !isSafeSegment(agySessionId)) return null;
     try {
       mkdirSync(this.brainDir, { recursive: true });
       const scratch = resolveContainedBrainPath(
@@ -3419,15 +3960,15 @@ export class AgyTransport implements KernelSession {
       let index = 1;
       while (true) {
         try {
-          lstatSync(join(realScratch, `handoff-${index}.md`));
+          lstatSync(join(realScratch, `${name}-${index}.md`));
           index++;
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
           return null;
         }
       }
-      const filePath = join(realScratch, `handoff-${index}.md`);
-      writeFileSync(filePath, markdown, { encoding: "utf8", flag: "wx" });
+      const filePath = join(realScratch, `${name}-${index}.md`);
+      writeFileSync(filePath, text, { encoding: "utf8", flag: "wx" });
       return filePath;
     } catch {
       return null;
@@ -3502,6 +4043,7 @@ export class AgyTransport implements KernelSession {
     summary: string | null;
   }): void {
     const { trigger, beforeUsed, summary } = params;
+    const window = this.compactsAt ?? this.size;
     let afterUsed: number | null = null;
     if (beforeUsed !== null && beforeUsed > 0 && summary !== null) {
       const breakdown = this.computeContextUsage(beforeUsed);
@@ -3526,8 +4068,10 @@ export class AgyTransport implements KernelSession {
       }
     }
     this.handedOff = 0;
-    if (afterUsed !== null) {
-      this.used = afterUsed;
+    // One agy made by itself is in the middle of a turn: `used` was told since.
+    if (this.turn?.compacting) {
+      this.used = afterUsed ?? this.used;
+      if (this.noted) this.noted = { ...this.noted, parts: [] };
     }
 
     let boundaryUuid: string | null = null;
@@ -3536,9 +4080,7 @@ export class AgyTransport implements KernelSession {
       if (beforeUsed !== null && beforeUsed > 0) {
         compactMetadata.preTokens = beforeUsed;
       }
-      if (this.size !== null && this.size > 0) {
-        compactMetadata.contextWindow = this.size;
-      }
+      if (window) compactMetadata.contextWindow = window;
       const boundary = this.storeAppend({
         type: "system",
         subtype: "compact_boundary",
@@ -3567,9 +4109,7 @@ export class AgyTransport implements KernelSession {
     if (afterUsed !== null) {
       compactMeta.post_tokens = afterUsed;
     }
-    if (this.size !== null && this.size > 0) {
-      compactMeta.context_window = this.size;
-    }
+    if (window) compactMeta.context_window = window;
     this.emitStream({
       type: "system",
       subtype: "compact_boundary",
@@ -3622,7 +4162,8 @@ export class AgyTransport implements KernelSession {
     this.abortInFlightMcp();
     if (!this.open && this.starting !== null) {
       this.dropConnection();
-    } else if (this.agySession !== null) {
+    } else if (this.agySession !== null && (!turn.quiet || turn.prompt !== null)) {
+      // With nothing asked, agy may take it for what it is asked next.
       this.connection?.notify("session/cancel", { sessionId: this.agySession });
     }
     // Nothing answers for a turn of agy's own.
@@ -4479,7 +5020,7 @@ export class AgyTransport implements KernelSession {
         return { rewound: true };
       }
       if (this.turn !== null) {
-        if (request.interrupt_if_running !== true) {
+        if (request.interrupt_if_running !== true && !this.turn.quiet) {
           return { rewound: false, error: "A turn is running" };
         }
         dropQueueFrom(0);
@@ -4573,7 +5114,7 @@ export class AgyTransport implements KernelSession {
     try {
       result = await this.runtime.ensureTurnAccount({
         sessionId: this.sessionId,
-        model: this.model,
+        model: this.seat.model,
       });
     } catch {
       return;
@@ -4657,7 +5198,8 @@ export class AgyTransport implements KernelSession {
     for (const other of AgyTransport.running.values()) {
       if (seen.has(other)) continue;
       seen.add(other);
-      if (other.hasActiveConnection) others.push(other);
+      // Those kept warm have a limit of their own.
+      if (other.hasActiveConnection && other.warmTimer === null && !other.turn?.quiet) others.push(other);
     }
     if (others.length < limit) return;
     const evictable = others
@@ -4696,6 +5238,7 @@ export class AgyTransport implements KernelSession {
     // On a project of another machine agy is to use the `remote` tools alone.
     const transport = await this.runtime.start(this.cwd, {
       addons: !this.disablesBuiltinTools,
+      compactAt: (this.startedWindow = this.window),
     });
     if (startAborted()) abortStart(transport);
     const connection = new AgyTransportConnection(transport, {
@@ -4807,9 +5350,7 @@ export class AgyTransport implements KernelSession {
     }
     this.open = true;
     this.watchSwarm();
-    await this.applyOption("model", this.model);
-    if (startAborted() || this.connection !== connection) abortStart();
-    await this.applyOption("thought_level", this.effort);
+    await this.takeSeat();
     if (startAborted() || this.connection !== connection) abortStart();
     await this.applyAcpMode();
     if (startAborted() || this.connection !== connection) abortStart();
@@ -4838,6 +5379,10 @@ export class AgyTransport implements KernelSession {
     ];
     if (this.instructions) parts.push(this.instructions);
     parts.push(...(this.runtime.addonInstructions ?? []));
+    // A bot passes on all it is told: there the reply alone counts.
+    if (this.ctx.host.config?.stageUpdates !== false && !this.approvesAll) {
+      parts.push(STAGE_UPDATES);
+    }
     if (briefText) parts.push(briefText);
     parts.push(
       "Notes from BaoCode, the app you run in, come in <system-reminder> " +
@@ -5442,6 +5987,7 @@ export class AgyTransport implements KernelSession {
         : { outcome: { outcome: "selected", optionId: id } };
 
     await this.drainNotifications();
+    if (this.turn?.quiet) return selected(null); // Tracked, the call would count as running for good.
     const update = isRecord(params.toolCall) ? params.toolCall : null;
 
     // Subagent interaction prompt (not a tool approval).
@@ -5550,6 +6096,11 @@ export class AgyTransport implements KernelSession {
     if (this.isHostRemoteMcpCall(call)) return true;
     if (call.edits && this.isBrainArtifact(call)) return true;
     if (call.edits && this.isAutoMemory(call)) return true;
+    // The orchestrator's planner looks and decides; what is to be done is the executor's.
+    if (call.edits && this.turn?.orchestrated && !this.turn.executing) {
+      this.turn.refused = true;
+      return false;
+    }
     if (this.approvesAll) return true;
     if (this.mode === "bypassPermissions") return true;
     if (call.edits && (this.mode === "acceptEdits" || this.mode === "auto")) {
@@ -5842,6 +6393,7 @@ export class AgyTransport implements KernelSession {
     params: Record<string, unknown>,
   ): void {
     if (this.closed || this.connection !== connection) return;
+    this.heardAt = Date.now();
     if (this.notificationDrain !== null) {
       this.pendingNotifications.push({ connection, method, params });
       return;
@@ -5898,6 +6450,11 @@ export class AgyTransport implements KernelSession {
       typeof update.toolCallId === "string" &&
       !this.isChildCallId(update.toolCallId) &&
       !this.calls.has(update.toolCallId);
+    if (this.turn?.quiet && !QUIET_UPDATES.has(String(update.sessionUpdate))) {
+      // Asked for no work, it is to do none unseen.
+      if (newCall) this.interrupt();
+      return null;
+    }
     if (
       newCall ||
       update.sessionUpdate === "agent_message_chunk" ||
@@ -5906,6 +6463,19 @@ export class AgyTransport implements KernelSession {
       this.beginOwnTurn();
     }
     if (this.turn?.own) this.watchOwnTurn();
+    if (this.turn && (update.name === "exit_plan_mode" || update.name === "enter_plan_mode")) {
+      // agy's own pair: a plan or a report, no work. It is said as the pairs played here say it.
+      if (newCall) {
+        const handing = update.name === "exit_plan_mode" ? "plan" : "back";
+        const { plan, reason } = asRecord(update.rawInput ?? update.args);
+        this.turn.handedOver = handing === "plan";
+        this.closeOpen();
+        this.chunk("text", handOver(handing, String(plan ?? reason ?? ""), this.ctx.host.locale));
+        this.closeOpen();
+        this.tellSeat(handing);
+      }
+      return null;
+    }
 
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
@@ -6049,6 +6619,8 @@ export class AgyTransport implements KernelSession {
       const id = raw.id ?? raw.configId;
       const value = trimmedString(raw.currentValue ?? raw.value);
       if (!value) continue;
+      // On the orchestrator agy tells whose turn it is, not what was picked.
+      if (isOrchestrator(this.model)) return;
       if (id === "model") this.model = value;
       else if (id === "thought_level") this.effort = value;
     }
@@ -6063,17 +6635,48 @@ export class AgyTransport implements KernelSession {
 
   // --- Context usage & commands ----------------------------------------------
 
+  /** Where the conversation is to be compacted, in tokens; null leaves it to Google. */
+  private get window(): number | null {
+    return this.autocompact ?? defaultWindow(this.ctx.host.config);
+  }
+
+  /** With another window than it runs with, agy starts anew for the next message: it takes that from its environment. */
+  takeUpWindow(): void {
+    if (this.window === this.startedWindow) return;
+    this.noted = null;
+    this.recycleForProxyChange();
+  }
+
+  /** In tokens: as agy noted with its last request, until there is one as the user picked. */
+  private get compactsAt(): number | null {
+    if (this.noted === undefined) {
+      this.cachedUsageKey = null;
+      this.noted =
+        this.brainDir && this.agySession && isSafeSegment(this.agySession)
+          ? readContextRecord(
+              join(dirname(this.brainDir), "conversations", `${this.agySession}.db`),
+            )
+          : null;
+    }
+    const { window } = this;
+    if (this.noted || window === null) return this.noted?.limit ?? null;
+    return Math.min(window, this.size ?? window);
+  }
+
   private computeContextUsage(usedOverride?: number): Record<string, unknown> {
     const effectiveUsed = usedOverride ?? this.used ?? 0;
-    const effectiveSize = this.size ?? this.autocompact ?? 0;
+    const effectiveSize = this.size ?? this.window ?? 0;
+    const limit = this.compactsAt;
     const brief = this.toldBrief ?? this.currentBrief ?? { files: [], skills: [] };
-    const key = `${effectiveUsed}|${effectiveSize}|${this.handedOff}|${this.chain.length}|${this.leaf ?? ""}|${briefSignature(brief)}`;
+    const key = `${effectiveUsed}|${effectiveSize}|${limit}|${this.handedOff}|${this.chain.length}|${this.leaf ?? ""}|${briefSignature(brief)}`;
     if (this.cachedUsage !== null && this.cachedUsageKey === key) {
       return this.cachedUsage;
     }
     const result = agyContextUsage({
       used: effectiveUsed,
       size: effectiveSize,
+      limit,
+      parts: this.noted?.parts,
       brief,
       chain: this.chain,
       handedOff: this.handedOff,
@@ -6088,6 +6691,24 @@ export class AgyTransport implements KernelSession {
     const beforeUsed = this.used;
     const beforeSize = this.size;
     const compacting = this.turn?.compacting === true;
+    // Of a request, not of a session taken up again.
+    const request = asRecord(usage._meta).antigravity;
+    if (isRecord(request)) {
+      this.noted = undefined;
+      const { turn } = this;
+      const output = toIntOrNull(asRecord(request.turnUsage).outputTokens);
+      if (output !== null && turn && !turn.quiet) {
+        // Each prompt is counted from 0, and a turn may take several.
+        this.tellWritten(this.written + output - (output < this.prompted ? 0 : this.prompted));
+        this.prompted = output;
+      }
+      // The next message is the orchestrator's planner's to answer: its cache counts.
+      if (!turn?.executing && !turn?.handedOver) {
+        this.answered = { at: Date.now(), by: seatName(this.seat) };
+      } else if (turn.executing && ++turn.worked % REVIEW_AFTER === 0) {
+        this.askForReview(turn);
+      }
+    }
 
     const rawUsed = toIntOrNull(usage.used);
     if (rawUsed !== null && (rawUsed > 0 || this.used === null)) {
@@ -6114,13 +6735,26 @@ export class AgyTransport implements KernelSession {
     const input = toIntOrNull(usage.inputTokens);
     if (input !== null) turn.inputTokens = (turn.inputTokens ?? 0) + input;
     const output = toIntOrNull(usage.outputTokens);
-    if (output !== null) turn.outputTokens = (turn.outputTokens ?? 0) + output;
+    if (output !== null) {
+      turn.outputTokens = (turn.outputTokens ?? 0) + output;
+      this.prompted = 0; // The prompt is answered.
+    }
     const cacheRead = toIntOrNull(usage.cachedReadTokens);
     if (cacheRead !== null) turn.cacheRead += cacheRead;
     const cacheWrite = toIntOrNull(usage.cachedWriteTokens);
     if (cacheWrite !== null) turn.cacheWrite += cacheWrite;
     const thought = toIntOrNull(usage.thoughtTokens);
     if (thought !== null) turn.thought += thought;
+  }
+
+  /**
+   * How much the app's turn has written by now, which its deltas do not tell:
+   * of thoughts they are a summary, of a tool call there are none. By these
+   * counts the app shows the turn's tokens and times the model; 0 as it begins.
+   */
+  private tellWritten(tokens: number): void {
+    this.written = tokens;
+    this.emitStream({ type: "system", subtype: "output_reported", output: { tokens } });
   }
 
   private builtinCommandNames(): Set<string> {
@@ -6150,9 +6784,18 @@ export class AgyTransport implements KernelSession {
     return null;
   }
 
-  private buildAcpPrompt(content: ReadonlyArray<Record<string, unknown>>, handoff?: string | null) {
+  private buildAcpPrompt(
+    content: ReadonlyArray<Record<string, unknown>>,
+    handoff: string | null = null,
+  ) {
     const expanded = this.expandSlashContent(content);
-    return AgyTransport.acpPrompt(expanded, handoff, expanded !== content);
+    const history = Math.min(Buffer.byteLength(handoff ?? ""), HANDOFF_LEAST);
+    const said = fitContent(expanded, PROMPT_LIMIT - history, (text) =>
+      this.writeScratch(this.agySession, "message", text),
+    );
+    const told = handoff && fitHandoff(handoff, PROMPT_LIMIT - textBytes(said));
+    if (told) this.handedOff += agyTokens(told);
+    return AgyTransport.acpPrompt(said, told, expanded !== content);
   }
 
   private expandSlashContent(
@@ -6282,6 +6925,8 @@ export class AgyTransport implements KernelSession {
       if (kind === "text") {
         this.turn.emittedText = true;
         this.turn.promptEmittedText = true;
+        if (this.block?.kind !== "text") this.turn.said = "";
+        this.turn.said += text;
       }
     }
     let block = this.block;
@@ -6468,17 +7113,6 @@ export class AgyTransport implements KernelSession {
     call.input = use.input;
     call.parentToolUseId = parentToolUseId;
 
-    if (parentToolUseId === null && Object.keys(use.input).length > 0) {
-      this.emitEvent({
-        type: "content_block_delta",
-        index: -1,
-        delta: {
-          type: "input_json_delta",
-          partial_json: JSON.stringify(use.input),
-          timed: false,
-        },
-      });
-    }
     const suppressedPlanArtifact =
       call.edits &&
       parentToolUseId === null &&
@@ -6932,6 +7566,7 @@ export class AgyTransport implements KernelSession {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    if (this.warmTimer !== null) clearTimeout(this.warmTimer);
     this.swarmWatcher?.dispose();
     this.swarmWatcher = null;
     if (this.bgPollTimer !== null) {
