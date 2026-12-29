@@ -340,7 +340,7 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
   }
 
   cliRows.push({
-    label: t("Version", "版本", "Phiên bản"),
+    label: t("CLI version", "CLI 版本", "Phiên bản CLI"),
     value:
       version !== null
         ? version
@@ -352,7 +352,7 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
 
   if (latest !== null) {
     cliRows.push({
-      label: t("Latest", "最新版本", "Mới nhất"),
+      label: t("Latest CLI", "CLI 最新版本", "CLI mới nhất"),
       value: outdated
         ? t(`Version ${latest} is out`, `有新版本 ${latest}`, `Đã có phiên bản ${latest}`)
         : latest,
