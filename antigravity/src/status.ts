@@ -18,6 +18,7 @@ import {
   isAgyQuotaEmpty,
 } from "./cli.ts";
 import { maskEmail } from "./credentials.ts";
+import { formatEffortLabel, isOrchestrator, ORCHESTRATOR, plannerOptions } from "./orchestrator.ts";
 
 export type AgySetupStage =
   | "idle"
@@ -75,12 +76,6 @@ function t(en: string, zh: string, vi: string): Record<string, string> {
   return { en, zh, vi };
 }
 
-function formatEffortLabel(effort: string): string {
-  if (!effort) return effort;
-  if (effort.toLowerCase() === "xhigh") return "XHigh";
-  return effort[0]!.toUpperCase() + effort.slice(1);
-}
-
 /** Where a conversation is compacted; the first is picked while the user has not. */
 const CONTEXT_SIZES: KernelOption[] = [
   { id: "default", label: "Default", description: "As the plugin's settings have it: 780K unless changed" },
@@ -105,10 +100,18 @@ export function defaultWindow(config: Record<string, unknown> | undefined): numb
 export function toModelListResult(
   models: readonly AgyModel[],
   account?: string | null,
+  locale = "en",
 ): ModelListResult {
   const options: KernelOption[] = [];
   const effortsByModel: Record<string, KernelOption[]> = {};
   for (const model of models) {
+    if (isOrchestrator(model.id)) {
+      // Google lists its pairs one by one; the user picks who plans, and in the settings who carries out.
+      if (effortsByModel[ORCHESTRATOR]) continue;
+      options.push({ id: ORCHESTRATOR, label: "Orchestrator" });
+      effortsByModel[ORCHESTRATOR] = plannerOptions(models, locale);
+      continue;
+    }
     options.push({ id: model.id, label: model.label });
     if (model.efforts.length > 0) {
       effortsByModel[model.id] = model.efforts.map((effort) => ({

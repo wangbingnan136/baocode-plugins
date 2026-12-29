@@ -248,6 +248,8 @@ class FakeRuntime implements AgyTransportRuntime {
 
   readonly compactAt: (number | null | undefined)[] = [];
   quota?: AgyTransportRuntime["quota"];
+  cachedModels?: AgyTransportRuntime["cachedModels"];
+  failoverAccount?: AgyTransportRuntime["failoverAccount"];
 
   async start(
     _cwd: string,
@@ -6628,5 +6630,246 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await waitFor(() => said.length === 2);
     expect((await h.control("rewind_conversation", { target_message_uuid: "u1" })).response).toEqual({ rewound: true });
     await transport.end();
+  });
+
+  const FOUR = ["low", "medium", "high", "xhigh"];
+  const MODELS = [
+    { id: "gemini-4-neon", label: "Gemini Neon", efforts: FOUR },
+    { id: "gemini-4-carbon", label: "Gemini Carbon", efforts: FOUR.slice(0, 3) },
+    { id: "gemini-helium", label: "Gemini Helium", efforts: FOUR },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", efforts: FOUR },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", efforts: [] },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: FOUR.slice(0, 3) },
+  ];
+  const [PLAN, BACK] = ["## Plan for the execution model", "## Back to the planning model"];
+  const OPUS = { model: "gemini-pro-orchestrator", effort: "claude-opus-5-5:high", config: { orchestratorExecutor: "gemini-4-hydrogen:low" } };
+
+  /** A conversation on the orchestrator: which model agy was on for each prompt, and what that said. */
+  function orchestra(
+    host: Parameters<typeof harnessOf>[1],
+    /** What it answers; with nothing left, "Done.". */
+    replies: (string | ((agent: FakeAcpTransport, said: string) => unknown))[],
+    { models = MODELS, timings = {} }: { models?: typeof MODELS; timings?: AgyTransportTimings } = {},
+  ) {
+    const asked: { who: string; said: string }[] = [];
+    const rt = new FakeRuntime(() => {
+      let [model, level] = ["", ""];
+      return new FakeAcpTransport(async (agent, method, params) => {
+        if (method === "session/set_config_option") {
+          if (params.configId === "model") [model, level] = [String(params.value), ""];
+          else level = `:${params.value}`;
+          // As agy tells it: of the model it runs, not of what was picked.
+          agent.say("agy-1", { sessionUpdate: "config_option_update", configOptions: [{ id: "model", currentValue: model }] });
+          return {};
+        }
+        if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+        const said = (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n");
+        asked.push({ who: model + level, said });
+        const reply = replies.shift() ?? "Done.";
+        const text = typeof reply === "string" ? reply : await reply(agent, said);
+        const usage = { inputTokens: 10, cachedReadTokens: 200_000, outputTokens: 1 };
+        agent.say("agy-1", { sessionUpdate: "usage_update", used: 200_010, _meta: { antigravity: { turnUsage: usage } } });
+        if (typeof text !== "string") return { stopReason: "end_turn", usage };
+        agent.say("agy-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${asked.length}` });
+        return { stopReason: "end_turn", usage };
+      });
+    }, brainDir);
+    rt.cachedModels = models;
+    const all = harnessOf(rt, host, timings);
+    const lines = () => all.stream.filter((m) => m.subtype === "informational").map((m) => m.content);
+    return { ...all, rt, asked, who: () => asked.map((a) => a.who), lines };
+  }
+
+  test("an orchestrator of the user's own pair: each model has its turn, by the rules of agy's", async () => {
+    const { h, stream, texts, transport, asked, who, lines } = orchestra(OPUS, [
+      `I looked.\n\n${PLAN}\n1. Bake.`,
+      `Burnt twice.\n\n${BACK}\nToo hot.`,
+      `${PLAN}\nAt 180 degrees.`,
+    ]);
+    const result = await h.send("make pie");
+    const [opus, hydrogen] = ["claude-opus-5-5:high", "gemini-4-hydrogen:low"];
+    expect(who()).toEqual([opus, hydrogen, opus, hydrogen]);
+    expect(asked.map(({ said }) => /You are the (planning model, |execution model now|planning model again)/.exec(said)?.[1])).toEqual([
+      "planning model, ", "execution model now", "planning model again", "execution model now",
+    ]);
+    expect(asked.map(({ said }) => said.includes("make pie"))).toEqual([true, false, false, false]);
+    expect(texts().filter(Boolean)).toHaveLength(4);
+    expect(lines()).toEqual(["Hydrogen · Low carries out the plan", "Opus 5.5 · High looks at the work", "Hydrogen · Low carries out the plan"]);
+    // One turn, and each model's share under its own name.
+    expect(h.results).toHaveLength(1);
+    expect(result).toMatchObject({ subtype: "success", model: "claude-opus-5-5", usage: { input_tokens: 20, cache_read_input_tokens: 400_000 } });
+    const apart = stream.filter((m) => m.subtype === "agy_subagent_usage");
+    expect(apart).toHaveLength(2);
+    expect(apart[0]).toMatchObject({ agent_type: "Execution model", model: "gemini-4-hydrogen", input_tokens: 10 });
+
+    // A question is the planner's to answer, as is every message at first.
+    await h.send("was it good?");
+    expect(who().slice(4)).toEqual([opus]);
+    // agy's own commands are no work to plan, and a plan the user is to approve is not handed over.
+    await h.send("/compact");
+    expect(asked.at(-1)!.said).toBe("/compact");
+    await h.control("set_permission_mode", { mode: "plan" });
+    await h.send("make a cake");
+    expect(asked.at(-1)).toEqual({ who: opus, said: expect.not.stringContaining("You are the planning model") });
+    await transport.end();
+  });
+
+  test("the pairs agy plays itself are left to it, and shown as the others are", async () => {
+    const first = async (host: Record<string, unknown>, models = MODELS) => {
+      const { h, transport, asked } = orchestra({ model: "gemini-pro-orchestrator", ...host }, [], { models });
+      await h.send("make pie");
+      await transport.end();
+      expect(asked).toHaveLength(1);
+      return [asked[0]!.who, asked[0]!.said.includes("two models")];
+    };
+    expect(await first({})).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ effort: "default" })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ effort: "gemini-4-carbon:high" })).toEqual(["gemini-pro-orchestrator", false]);
+    // Picked before there was one row: that very pair.
+    expect(await first({ model: "gemini-pro-orchestrator-neon", config: { orchestratorPlanner: "gemini-4-carbon:high" } })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    expect(await first({ config: { orchestratorPlanner: "gemini-4-carbon:high" } })).toEqual(["gemini-pro-orchestrator", false]);
+    // Any other is played here, as is one this account is not offered.
+    expect(await first({ effort: "gemini-4-carbon:low" })).toEqual(["gemini-4-carbon:low", true]);
+    expect(await first({}, MODELS.filter((m) => m.id !== "gemini-pro-orchestrator-neon"))).toEqual(["gemini-4-neon:xhigh", true]);
+    // The same twice is that model alone, as in agy.
+    expect(await first({ effort: "gemini-4-neon:low", config: { orchestratorExecutor: "gemini-4-neon:low" } })).toEqual(["gemini-4-neon:low", false]);
+    // What the account does not have gives way to what it has.
+    expect(await first({ config: { orchestratorPlanner: "gemini-4-argon:high", orchestratorExecutor: "claude-sonnet-5-5:high" } })).toEqual(["gemini-pro-orchestrator-neon", false]);
+    // A planner left over from the orchestrator says nothing to another model.
+    expect(await first({ model: "gemini-4-carbon", effort: "gemini-4-neon:low" })).toEqual(["gemini-4-carbon", false]);
+
+    const call = (agent: FakeAcpTransport, name: string, rawInput: Record<string, unknown>) => {
+      agent.say("agy-1", { sessionUpdate: "tool_call", toolCallId: name, name, status: "in_progress", kind: "other", rawInput });
+      agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: name, name, status: "completed", kind: "other", rawInput });
+    };
+    const { h, stream, texts, transport, lines } = orchestra({ model: "gemini-pro-orchestrator" }, [(agent) => {
+      call(agent, "exit_plan_mode", { plan: "1. Bake." });
+      call(agent, "enter_plan_mode", { reason: "Burnt." });
+      return "Order one.";
+    }]);
+    await h.send("make pie");
+    expect(texts().filter(Boolean)).toEqual([`${PLAN}\n\n1. Bake.`, `${BACK}\n\nBurnt.`, "Order one."]);
+    expect(lines()).toEqual(["Helium · XHigh carries out the plan", "Neon · XHigh looks at the work"]);
+    expect(JSON.stringify(stream)).not.toContain("plan_mode");
+    await transport.end();
+  });
+
+  test("the orchestrator's planner changes nothing, and goes on when that is refused", async () => {
+    const answers: unknown[] = [];
+    const edit = async (agent: FakeAcpTransport) => {
+      const toolCall = { toolCallId: `w${answers.length}`, name: "write_file", kind: "edit", rawInput: { Path: join(cwd, "pie.txt"), Content: "pie" } };
+      agent.say("agy-1", { sessionUpdate: "tool_call", status: "pending", ...toolCall });
+      answers.push(await agent.ask("session/request_permission", {
+        sessionId: "agy-1", toolCall, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }],
+      }));
+      return null; // Refused, agy ends its turn there.
+    };
+    const { h, transport, asked, who } = orchestra({ ...OPUS, permissionMode: "bypassPermissions" }, [edit, `${PLAN}\nWrite it.`, edit, edit]);
+    await h.send("make pie");
+    expect(answers).toEqual(["no", "yes"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    expect(who()).toEqual(["claude-opus-5-5:high", "claude-opus-5-5:high", "gemini-4-hydrogen:low"]);
+    expect(asked[1]!.said).toContain("That edit was refused");
+    // One of agy's own commands goes its own way, on one model.
+    await h.send("/goal make pie");
+    expect(answers.at(-1)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+    expect(who().slice(3)).toEqual(["claude-opus-5-5:high"]);
+    await transport.end();
+  });
+
+  test("the executor hands back when the user writes, and after thirty requests", async () => {
+    let work!: () => void;
+    const working = new Promise<void>((resolve) => { work = resolve; });
+    const { h, transport, asked, who } = orchestra(OPUS, [
+      `${PLAN}\nBake a hundred.`,
+      async (agent) => {
+        for (let i = 0; i < 30; i++) agent.say("agy-1", { sessionUpdate: "usage_update", used: 1_000 + i, _meta: { antigravity: {} } });
+        await waitFor(() => asked.length === 3);
+        return null;
+      },
+      `${BACK}\nThirty done.`,
+      `${PLAN}\nGo on.`,
+      async () => { work(); await waitFor(() => asked.length === 6); return null; },
+      `${BACK}\nAsked for sugar.`,
+      "Sugar noted.",
+    ]);
+    const done = h.send("make pies");
+    await working;
+    h.transport.write({ type: "user", priority: "now", message: { role: "user", content: [{ type: "text", text: "more sugar" }] } });
+    await done;
+    const [opus, hydrogen] = ["claude-opus-5-5:high", "gemini-4-hydrogen:low"];
+    expect(who()).toEqual([opus, hydrogen, hydrogen, opus, hydrogen, hydrogen, opus]);
+    expect(asked[2]!.said).toContain("You have worked 30 steps");
+    expect(asked[5]!.said).toMatch(/more sugar[^]*The user has written/);
+    await transport.end();
+  });
+
+  test("an orchestrator that goes round in circles stops, and one stopped or out of quota does not go on alone", async () => {
+    const circle = Array.from({ length: 40 }, (_, i) => `${i % 2 ? BACK : PLAN}\nAgain.`);
+    const round = orchestra(OPUS, circle);
+    await round.h.send("make pie");
+    expect(round.asked).toHaveLength(17);
+    expect(round.lines().at(-1)).toContain("16 times");
+    await round.transport.end();
+
+    const stopped = orchestra(OPUS, [`${PLAN}\nBake.`, async (agent) => {
+      stopped.transport.cancel();
+      await waitFor(() => agent.requests.some((r) => r.method === "session/cancel"));
+      return `${BACK}\nStopped.`;
+    }]);
+    await stopped.h.send("make pie");
+    expect(stopped.asked).toHaveLength(2);
+    expect(stopped.lines()).toEqual(["Hydrogen · Low carries out the plan"]);
+    await stopped.transport.end();
+
+    // Another account takes over: the executor goes on, on a session told all so far.
+    const moved = orchestra(OPUS, [`${PLAN}\nBake.`, () => { throw new AcpError(429, "RESOURCE_EXHAUSTED: quota hit"); }]);
+    moved.rt.failoverAccount = async () => ({
+      switched: true, fromAccountId: "a", fromAccount: "a@b.c", toAccountId: "b", toAccount: "b@b.c", toFingerprint: "f2", reason: "quota",
+    }) as never;
+    await moved.h.send("make pie");
+    expect(moved.who()).toEqual(["claude-opus-5-5:high", "gemini-4-hydrogen:low", "gemini-4-hydrogen:low"]);
+    expect(moved.asked[2]!.said).toMatch(/You are the execution model now[^]*Continue\./);
+    expect(moved.asked[2]!.said).toContain("make pie");
+    await moved.transport.end();
+  });
+
+  test("the planner is picked beside the orchestrator, for the next message and this conversation alone", async () => {
+    const { h, transport, who, asked } = orchestra({ model: "gemini-4-neon", effort: "low", config: { orchestratorExecutor: "gemini-4-hydrogen:low" } }, []);
+    await h.send("one");
+    await h.control("set_model", { model: "gemini-pro-orchestrator" });
+    await h.send("two");
+    await h.control("apply_flag_settings", { settings: { effortLevel: "claude-opus-5-5:medium" } });
+    await h.send("three");
+    transport.ctx.host.config.orchestratorExecutor = "gemini-helium:xhigh";
+    await h.control("apply_flag_settings", { settings: { effortLevel: "default" } });
+    await h.send("four");
+    await h.control("set_model", { model: "gemini-4-carbon" });
+    await h.control("apply_flag_settings", { settings: { effortLevel: "high" } });
+    await h.send("five");
+    expect(who()).toEqual(["gemini-4-neon:low", "gemini-4-neon:xhigh", "claude-opus-5-5:medium", "gemini-pro-orchestrator-neon", "gemini-4-carbon:high"]);
+    expect(asked.map(({ said }) => said.includes("two models"))).toEqual([false, true, true, false, false]);
+    await transport.end();
+  });
+
+  test("an idle orchestrator is kept warm for its planner, whom the next message goes to", async () => {
+    const left = async (host: Record<string, unknown>, executorMs: number, replies: Parameters<typeof orchestra>[1]) => {
+      const { h, transport, asked, stream } = orchestra(host, replies.map((r) => r === "work" ? async () => { await Bun.sleep(executorMs); return "Done."; } : r), { timings: { warmAfterMs: 150 } });
+      transport.ctx.host.config.keepWarmPings = 1;
+      await h.send("make pie");
+      await waitFor(() => stream.findLast((m) => m.subtype === "session_state_changed")!.state === "idle");
+      await transport.end();
+      return asked.filter(({ said }) => said.includes("OK alone")).map(({ who }) => who);
+    };
+    const own = { model: "gemini-pro-orchestrator" };
+    const exits = (agent: FakeAcpTransport) => {
+      const usage = { sessionUpdate: "usage_update", used: 200_010, _meta: { antigravity: {} } };
+      agent.say("agy-1", usage);
+      agent.say("agy-1", { sessionUpdate: "tool_call", toolCallId: "x", name: "exit_plan_mode", status: "in_progress", rawInput: { plan: "Bake." } });
+    };
+    expect(await left(OPUS, 10, [`${PLAN}\nBake.`, "work"])).toEqual(["claude-opus-5-5:high"]);
+    expect(await left(OPUS, 200, [`${PLAN}\nBake.`, "work"])).toEqual([]); // The planner's cache is gone by then.
+    expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(10); return "Done."; }])).toEqual(["gemini-pro-orchestrator-neon"]);
+    expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(200); return "Done."; }])).toEqual([]);
   });
 });

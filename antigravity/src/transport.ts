@@ -51,8 +51,22 @@ import {
 } from "./accounts.ts";
 import { agyContextUsage, agyTokens } from "./context.ts";
 import { readContextRecord, type AgyContextRecord } from "./context_record.ts";
-import { antigravityPoolName, type AgyQuota } from "./cli.ts";
+import { antigravityPoolName, type AgyModel, type AgyQuota } from "./cli.ts";
 import { explained } from "./failures.ts";
+import {
+  handOver,
+  type Handing,
+  handsOver,
+  isOrchestrator,
+  MOST_HANDOVERS,
+  orchestratorNotes,
+  REVIEW_AFTER,
+  type Seat,
+  seatLabel,
+  seatName,
+  type Seats,
+  seatsOf,
+} from "./orchestrator.ts";
 import { defaultWindow, formatQuotaWindowLabel, tokensSet } from "./status.ts";
 import { maskEmail } from "./credentials.ts";
 import {
@@ -183,9 +197,9 @@ Sent by the app, not by the user, only to keep the model's cache of this convers
 </system-reminder>`;
 /** So late, the machine was asleep: the cache is gone, and to ask again costs in full. */
 const WARM_LATE_MS = 20_000;
-/** How long Google keeps a conversation's cache, less some time to spare: Carbon drops it soonest. */
+/** How long Google keeps a conversation's cache, less some time to spare: Carbon (agy's plain orchestrator too) drops it soonest. */
 const warmFor = (model: string | null): number =>
-  /carbon/i.test(model ?? "") ? 90_000 : /neon/i.test(model ?? "") ? 204_000 : 255_000;
+  /carbon|orchestrator$/i.test(model ?? "") ? 90_000 : /neon/i.test(model ?? "") ? 204_000 : 255_000;
 /** What agy tells of a quiet turn that is taken in. */
 const QUIET_UPDATES = new Set(["usage_update", "config_option_update", "current_mode_update"]);
 
@@ -1351,6 +1365,8 @@ export class AgyTransportConnection {
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
   version(): Promise<string | null>;
+  /** The account's models, as last asked for. */
+  readonly cachedModels?: AgyModel[] | null;
   start(
     cwd: string,
     opts?: { addons?: boolean; compactAt?: number | null },
@@ -1599,7 +1615,15 @@ function expandBriefCommand(
 
 // --- Internal state classes --------------------------------------------------
 
-interface ActiveTurn {
+interface TurnUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheRead: number;
+  cacheWrite: number;
+  thought: number;
+}
+
+interface ActiveTurn extends TurnUsage {
   readonly uuid: string;
   begun: Date;
   cancelled: boolean;
@@ -1621,13 +1645,21 @@ interface ActiveTurn {
   own: boolean;
   /** Of the app's own, for an idle conversation: unseen, and gives way to a message. */
   quiet: boolean;
+  /** The orchestrator's two models are played here (see orchestrator.ts). */
+  orchestrated: boolean;
+  /** The executor is at work, the planner's usage kept aside. */
+  executing: TurnUsage | null;
+  /** As agy's own executor is, whose planner it tells of by its tools alone. */
+  handedOver: boolean;
+  handovers: number;
+  /** Requests of the executor since it was handed the plan. */
+  worked: number;
+  /** The words last said, until something else is done. */
+  said: string;
+  /** An edit was refused to the planner, which ends agy's turn. */
+  refused: boolean;
   ending: boolean;
   readonly calls: Set<string>;
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheRead: number;
-  cacheWrite: number;
-  thought: number;
   readonly done: Deferred<void>;
 }
 
@@ -1651,6 +1683,13 @@ function createTurn(uuid: string): ActiveTurn {
     step: null,
     own: false,
     quiet: false,
+    orchestrated: false,
+    executing: null,
+    handedOver: false,
+    handovers: 0,
+    worked: 0,
+    said: "",
+    refused: false,
     ending: false,
     calls: new Set(),
     inputTokens: null,
@@ -1661,6 +1700,19 @@ function createTurn(uuid: string): ActiveTurn {
     done: createDeferred<void>(),
   };
 }
+
+const NO_USAGE: TurnUsage = { inputTokens: null, outputTokens: null, cacheRead: 0, cacheWrite: 0, thought: 0 };
+
+/** For the usage page, apart from the turn's own. */
+const usageOf = (turn: TurnUsage): WorkerUsageEntry =>
+  new WorkerUsageEntry({
+    stepIndex: 0,
+    inputTokens: turn.inputTokens ?? 0,
+    cacheReadTokens: turn.cacheRead,
+    cacheWriteTokens: turn.cacheWrite,
+    outputTokens: turn.outputTokens ?? 0,
+    reasoningTokens: turn.thought,
+  });
 
 type BlockKind = "text" | "thinking";
 
@@ -1806,6 +1858,8 @@ export class AgyTransport implements KernelSession {
   private autocompact: number | null;
   /** Where agy was told to, as it started. */
   private startedWindow: number | null | undefined;
+  /** Whose turn it was when agy was last told a model, on the orchestrator. */
+  private seated: string | null = null;
   /** What agy noted of the context with its last request; undefined until looked up. */
   private noted: AgyContextRecord | null | undefined;
   /** When agy last told anything of the session. */
@@ -2581,14 +2635,14 @@ export class AgyTransport implements KernelSession {
           this.model = raw;
         }
         const outcome = ok();
-        void this.applyOption("model", this.model);
+        void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("model", this.model));
         return outcome;
       }
       case "apply_flag_settings": {
         const settings = asRecord(request.settings);
         if (typeof settings.effortLevel === "string") {
           this.effort = settings.effortLevel;
-          void this.applyOption("thought_level", this.effort);
+          void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
         }
         if ("contextSize" in settings) {
           const picked = contextTokens(settings.contextSize);
@@ -2820,7 +2874,12 @@ export class AgyTransport implements KernelSession {
       "session/prompt",
       {
         sessionId: session,
-        prompt: this.buildAcpPrompt(content),
+        // What the user says is for the orchestrator's planner.
+        prompt: this.buildAcpPrompt(
+          turn.executing
+            ? [...content, { type: "text", text: orchestratorNotes(this.ctx.host.locale).due("user") }]
+            : content,
+        ),
       },
       { timeoutMs: 0 },
     );
@@ -2914,7 +2973,7 @@ export class AgyTransport implements KernelSession {
       subtype: "init",
       cwd: this.cwd,
       model: this.model,
-      effort: this.effort,
+      effort: this.seats.planner.effort,
       permissionMode: this.mode,
       tools: [],
     });
@@ -3009,6 +3068,14 @@ export class AgyTransport implements KernelSession {
     const triedAccounts = new Set<string>();
     let refreshedExhausted = false;
     let resumeMidTurn = false;
+    // agy's own commands are no work to plan, and in plan mode the plan is the user's to approve.
+    turn.orchestrated =
+      this.seats.executor !== null &&
+      this.mode !== "plan" &&
+      !(slash && this.builtinCommandNames().has(slash.name));
+    const notes = orchestratorNotes(this.ctx.host.locale);
+    /** What the orchestrator's other model is told, once it has been handed the work. */
+    let passed: string | null = null;
     // Told by agy itself: its session has the turn, up to the failure.
     let failedInSession = false;
 
@@ -3022,6 +3089,7 @@ export class AgyTransport implements KernelSession {
         try {
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
+          if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
           preCheckpoints = (await this.readMainCheckpointsAsync()).length;
           this.flushedTextPlannerStep = Math.max(
@@ -3050,7 +3118,10 @@ export class AgyTransport implements KernelSession {
 
           let handoff: string | null = null;
           let promptContent: ReadonlyArray<Record<string, unknown>> = content;
-          if (resumeMidTurn) {
+          if (passed !== null) {
+            promptContent = [{ type: "text", text: passed }];
+            handoff = briefNotes && `<system-reminder>\n${briefNotes}\n</system-reminder>`;
+          } else if (resumeMidTurn) {
             const currentHistory = this.chain.filter(
               (e) => e.agyLocalOnly !== true,
             );
@@ -3115,6 +3186,10 @@ export class AgyTransport implements KernelSession {
               });
             }
           }
+          if (turn.orchestrated && passed === null) {
+            const role = turn.executing ? notes.executes : notes.plans;
+            promptContent = [{ type: "text", text: role }, ...promptContent];
+          }
           const watches = [this.watchRetries(), this.watchSilence()];
           stopWatching = () => watches.forEach((stop) => stop());
           this.ahead = true;
@@ -3145,7 +3220,10 @@ export class AgyTransport implements KernelSession {
             failedInSession = true;
             throw failure;
           }
-          break;
+          passed = turn.cancelled ? null : this.passOn(turn, notes);
+          if (passed === null) break;
+          attempt = -1; // A prompt of its own, with accounts to try as the first had.
+          resumeMidTurn = false;
         } catch (caught) {
           if (caught instanceof AgyUnavailable) {
             error = caught.signIn
@@ -3210,7 +3288,7 @@ export class AgyTransport implements KernelSession {
           try {
             failover = await this.runtime.failoverAccount!({
               sessionId: this.sessionId,
-              model: this.model,
+              model: this.seat.model,
               reason: classified.kind,
               error: error!,
               resetUntilMs: classified.resetUntilMs,
@@ -3229,7 +3307,8 @@ export class AgyTransport implements KernelSession {
             triedAccounts.add(failover.fromAccountId);
           }
           if (failover.switched) {
-            if (hadPartialProgress) resumeMidTurn = true;
+            if (hadPartialProgress || turn.executing) resumeMidTurn = true;
+            passed = null;
             this.applyAccountSwitch({
               toAccount: failover.toAccount,
               fromAccount: failover.fromAccount,
@@ -3359,6 +3438,7 @@ export class AgyTransport implements KernelSession {
     turn.ending = true;
     this.noted = undefined;
     await this.drainNotifications();
+    this.bookExecutor(turn);
     if (this.closed) {
       this.turn = null;
       turn.done.resolve();
@@ -3443,6 +3523,7 @@ export class AgyTransport implements KernelSession {
       resultMsg.modelUsage = {
         [this.model]: this.size !== null ? { contextWindow: this.size } : {},
       };
+      if (isOrchestrator(this.model)) resultMsg.model = this.seats.planner.model;
     }
     this.emitStream(resultMsg);
     this.idleSoon();
@@ -3469,6 +3550,97 @@ export class AgyTransport implements KernelSession {
     this.storeNote(syncNote);
   }
 
+  // --- The orchestrator (see orchestrator.ts) ----------------------------------
+
+  /** Who plans, and who carries out if that is another. */
+  private get seats(): Seats {
+    return seatsOf(this.model, this.effort, this.ctx.host.config, this.runtime.cachedModels ?? null);
+  }
+
+  /** The model agy is to run: whose turn it is. */
+  private get seat(): Seat {
+    const { planner, executor } = this.seats;
+    return (this.turn?.executing && executor) || planner;
+  }
+
+  private async takeSeat(): Promise<void> {
+    const { seat } = this;
+    this.seated = seatName(seat);
+    await this.applyOption("model", seat.model);
+    await this.applyOption("thought_level", seat.effort);
+  }
+
+  /** What the other model is told, if the one at work has handed over to it. */
+  private passOn(turn: ActiveTurn, notes: ReturnType<typeof orchestratorNotes>): string | null {
+    const handing: Handing = turn.executing ? "back" : "plan";
+    if (turn.refused) {
+      turn.refused = false;
+      if (++turn.handovers <= MOST_HANDOVERS) return notes.refused;
+    }
+    if (!turn.orchestrated || !handsOver(turn.said, handing, this.ctx.host.locale)) return null;
+    if (++turn.handovers > MOST_HANDOVERS) {
+      this.tellUser({
+        en: `The two models have handed the work back and forth ${MOST_HANDOVERS} times. It stops here: say how to go on.`,
+        zh: `两个模型已经来回交接了 ${MOST_HANDOVERS} 次，先停在这里。请告诉它们接下来怎么做。`,
+        vi: `Hai mô hình đã chuyển việc qua lại ${MOST_HANDOVERS} lần. Dừng tại đây: hãy cho biết cần làm gì tiếp.`,
+      });
+      return null;
+    }
+    this.closeOpen();
+    if (handing === "back") this.bookExecutor(turn);
+    else {
+      const { inputTokens, outputTokens, cacheRead, cacheWrite, thought } = turn;
+      turn.executing = { inputTokens, outputTokens, cacheRead, cacheWrite, thought };
+      Object.assign(turn, NO_USAGE);
+    }
+    turn.worked = 0;
+    turn.said = "";
+    this.tellSeat(handing);
+    return handing === "back" ? notes.reviews : notes.executes;
+  }
+
+  /** Says in the chat who goes on. */
+  private tellSeat(handing: Handing): void {
+    const { pair } = this.seats;
+    if (!pair) return;
+    const who = seatLabel(pair[handing], this.runtime.cachedModels ?? null);
+    this.tellUser(
+      handing === "back"
+        ? { en: `${who} looks at the work`, zh: `交回 ${who} 复核`, vi: `${who} xem lại công việc` }
+        : { en: `${who} carries out the plan`, zh: `交给 ${who} 执行`, vi: `${who} thực hiện kế hoạch` },
+    );
+  }
+
+  /** What the executor took goes on record under its own model; the turn's is the planner's. */
+  private bookExecutor(turn: ActiveTurn): void {
+    if (turn.executing === null) return;
+    this.emitSubagentUsage({
+      source: "orchestrator",
+      convId: `${turn.uuid}-${turn.handovers}`,
+      agentId: "executor",
+      agentType: resolveLocalized(
+        { en: "Execution model", zh: "执行模型", vi: "Mô hình thực thi" },
+        this.ctx.host.locale,
+      ),
+      fallbackModel: this.seat.model,
+      usage: usageOf(turn),
+    });
+    Object.assign(turn, turn.executing);
+    turn.executing = null;
+  }
+
+  /** The planner looks at long work now and then: the executor is asked to hand back. */
+  private askForReview(turn: ActiveTurn): void {
+    if (turn.prompt === null || turn.cancelled || !this.connection || !this.agySession) return;
+    const text = orchestratorNotes(this.ctx.host.locale).due("steps");
+    turn.prompt = this.connection.request(
+      "session/prompt",
+      { sessionId: this.agySession, prompt: [{ type: "text", text }] },
+      { timeoutMs: 0 },
+    );
+    turn.prompt.catch(() => {}); // `run()` hears of it as it awaits the last one.
+  }
+
   // --- Left idle: Google's cache kept, a large context compacted ---------------
 
   /** What is to be asked of agy for a conversation left idle, as the user set it; null for nothing. */
@@ -3479,7 +3651,7 @@ export class AgyTransport implements KernelSession {
       this.approvesAll ||
       !this.open ||
       !this.hasActiveConnection ||
-      this.answered.by !== `${this.model} ${this.effort}` ||
+      this.answered.by !== seatName(this.seat) ||
       // To call a request off ends what agy left running: a server, a standing job.
       this.hasBackgroundWork ||
       !this.isSessionIdle()
@@ -3511,7 +3683,7 @@ export class AgyTransport implements KernelSession {
   private rest(warm: boolean): void {
     if (this.warmTimer !== null) clearTimeout(this.warmTimer);
     this.warmTimer = null;
-    const due = this.answered.at + (this.timings.warmAfterMs ?? warmFor(this.model));
+    const due = this.answered.at + (this.timings.warmAfterMs ?? warmFor(this.seat.model));
     if (!warm || due <= Date.now() || !this.quietRequest()) {
       this.emitStream({ type: "system", subtype: "session_state_changed", state: "idle" });
       return;
@@ -3542,6 +3714,7 @@ export class AgyTransport implements KernelSession {
     );
     try {
       const before = (await this.readMainCheckpointsAsync()).length;
+      if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
       if (!turn.cancelled) {
         turn.prompt = connection!.request(
           "session/prompt",
@@ -3576,14 +3749,8 @@ export class AgyTransport implements KernelSession {
           : { en: "Cache keep-warm", zh: "缓存保温", vi: "Giữ ấm bộ nhớ đệm" },
         this.ctx.host.locale,
       ),
-      usage: new WorkerUsageEntry({
-        stepIndex: 0,
-        inputTokens: turn.inputTokens ?? 0,
-        cacheReadTokens: turn.cacheRead,
-        cacheWriteTokens: turn.cacheWrite,
-        outputTokens: turn.outputTokens ?? 0,
-        reasoningTokens: turn.thought,
-      }),
+      fallbackModel: this.seat.model,
+      usage: usageOf(turn),
     });
     this.idleSoon();
     this.lastUsed = lastUsed; // The user's own use says whose process is ended first.
@@ -3610,7 +3777,7 @@ export class AgyTransport implements KernelSession {
     if (this.runtime.isApiKeyMode) return undefined;
     const others = /claude|gpt/i;
     return AgyTransport.quota?.groups.find(
-      ({ name }) => others.test(name) === others.test(this.model ?? ""),
+      ({ name }) => others.test(name) === others.test(this.seat.model ?? ""),
     );
   }
 
@@ -4941,7 +5108,7 @@ export class AgyTransport implements KernelSession {
     try {
       result = await this.runtime.ensureTurnAccount({
         sessionId: this.sessionId,
-        model: this.model,
+        model: this.seat.model,
       });
     } catch {
       return;
@@ -5177,9 +5344,7 @@ export class AgyTransport implements KernelSession {
     }
     this.open = true;
     this.watchSwarm();
-    await this.applyOption("model", this.model);
-    if (startAborted() || this.connection !== connection) abortStart();
-    await this.applyOption("thought_level", this.effort);
+    await this.takeSeat();
     if (startAborted() || this.connection !== connection) abortStart();
     await this.applyAcpMode();
     if (startAborted() || this.connection !== connection) abortStart();
@@ -5925,6 +6090,11 @@ export class AgyTransport implements KernelSession {
     if (this.isHostRemoteMcpCall(call)) return true;
     if (call.edits && this.isBrainArtifact(call)) return true;
     if (call.edits && this.isAutoMemory(call)) return true;
+    // The orchestrator's planner looks and decides; what is to be done is the executor's.
+    if (call.edits && this.turn?.orchestrated && !this.turn.executing) {
+      this.turn.refused = true;
+      return false;
+    }
     if (this.approvesAll) return true;
     if (this.mode === "bypassPermissions") return true;
     if (call.edits && (this.mode === "acceptEdits" || this.mode === "auto")) {
@@ -6287,6 +6457,19 @@ export class AgyTransport implements KernelSession {
       this.beginOwnTurn();
     }
     if (this.turn?.own) this.watchOwnTurn();
+    if (this.turn && (update.name === "exit_plan_mode" || update.name === "enter_plan_mode")) {
+      // agy's own pair: a plan or a report, no work. It is said as the pairs played here say it.
+      if (newCall) {
+        const handing = update.name === "exit_plan_mode" ? "plan" : "back";
+        const { plan, reason } = asRecord(update.rawInput ?? update.args);
+        this.turn.handedOver = handing === "plan";
+        this.closeOpen();
+        this.chunk("text", handOver(handing, String(plan ?? reason ?? ""), this.ctx.host.locale));
+        this.closeOpen();
+        this.tellSeat(handing);
+      }
+      return null;
+    }
 
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
@@ -6430,6 +6613,8 @@ export class AgyTransport implements KernelSession {
       const id = raw.id ?? raw.configId;
       const value = trimmedString(raw.currentValue ?? raw.value);
       if (!value) continue;
+      // On the orchestrator agy tells whose turn it is, not what was picked.
+      if (isOrchestrator(this.model)) return;
       if (id === "model") this.model = value;
       else if (id === "thought_level") this.effort = value;
     }
@@ -6503,7 +6688,13 @@ export class AgyTransport implements KernelSession {
     // Of a request, not of a session taken up again.
     if (isRecord(asRecord(usage._meta).antigravity)) {
       this.noted = undefined;
-      this.answered = { at: Date.now(), by: `${this.model} ${this.effort}` };
+      const { turn } = this;
+      // The next message is the orchestrator's planner's to answer: its cache counts.
+      if (!turn?.executing && !turn?.handedOver) {
+        this.answered = { at: Date.now(), by: seatName(this.seat) };
+      } else if (turn.executing && ++turn.worked % REVIEW_AFTER === 0) {
+        this.askForReview(turn);
+      }
     }
 
     const rawUsed = toIntOrNull(usage.used);
@@ -6708,6 +6899,8 @@ export class AgyTransport implements KernelSession {
       if (kind === "text") {
         this.turn.emittedText = true;
         this.turn.promptEmittedText = true;
+        if (this.block?.kind !== "text") this.turn.said = "";
+        this.turn.said += text;
       }
     }
     let block = this.block;

@@ -509,7 +509,7 @@ export function createAntigravityKernel(
     ): Promise<ModelListResult> {
       const rt = ensureRuntime(ctx);
       const models = await rt.models({ refresh: opts?.refresh === true });
-      return toModelListResult(models, rt.signedInAccount);
+      return toModelListResult(models, rt.signedInAccount, ctx.locale);
     },
 
     async getQuota(

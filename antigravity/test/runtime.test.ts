@@ -69,6 +69,7 @@ import {
   usesFileTokenStorage,
 } from "../src/credentials.ts";
 import {
+  AGY_EFFORTS,
   AgyRelease,
   AgyUnavailable,
   DEFAULT_DOWNLOADS_PREFIX,
@@ -81,6 +82,7 @@ import {
   targetOf,
   verifySha512,
 } from "../src/release.ts";
+import { EXECUTORS, PLANNERS } from "../src/orchestrator.ts";
 import { AgyRuntimeManager } from "../src/runtime.ts";
 import {
   buildAgyQuotaSnapshot,
@@ -258,6 +260,27 @@ function assertTrilingualClean(text: LocalizedText | undefined, label: string) {
 
 // --- 1. Manifest & README ----------------------------------------------------
 
+test("the pairs Google lists are one row, its planners beside it", () => {
+  const model = (id: string, label: string, efforts: string[] = []) => ({ id, label, efforts });
+  const listed = [
+    model("gemini-4-neon", "Gemini Neon", ["high", "xhigh"]),
+    model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    model("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    model("claude-opus-5-5", "Claude Opus 5.5", ["high"]),
+    model("claude-sonnet-5-5", "Claude Sonnet 5.5", ["high"]),
+  ];
+  const { models, effortsByModel } = toModelListResult(listed, null, "zh-CN");
+  expect(models.map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5", "claude-sonnet-5-5"]);
+  expect(models[1]!.label).toBe("Orchestrator");
+  expect(effortsByModel!["gemini-pro-orchestrator"]!.map((o) => [o.id, o.label])).toEqual([
+    ["default", "规划：按设置"],
+    ["gemini-4-neon:high", "Neon · High"],
+    ["gemini-4-neon:xhigh", "Neon · XHigh"],
+    ["claude-opus-5-5:high", "Opus 5.5 · High"],
+  ]);
+  expect(toModelListResult([listed[0]!]).models.map((m) => m.id)).toEqual(["gemini-4-neon"]);
+});
+
 describe("package.json manifest", () => {
   test("declares Protocol v2, zero runtime deps, icon.png, and clean trilingual copy", () => {
     const pkg = JSON.parse(
@@ -341,6 +364,23 @@ describe("package.json manifest", () => {
       schema.autoWarm?.description as LocalizedText,
       "autoWarm.description",
     );
+    // Who may plan and carry out, named as the transport reads them; the first is what stands when left alone.
+    for (const [key, roles, normal] of [
+      ["orchestratorPlanner", PLANNERS, "gemini-4-neon:xhigh"],
+      ["orchestratorExecutor", EXECUTORS, "gemini-helium:xhigh"],
+    ] as const) {
+      const { enum: seats, enumLabels, default: standing, ...field } = schema[key] as Record<string, never> & { enum: string[] };
+      expect(standing as unknown).toBe(normal);
+      expect(seats[0]).toBe(normal);
+      for (const seat of seats) {
+        expect(roles).toContain(seat.split(":")[0]!);
+        expect(AGY_EFFORTS as readonly string[]).toContain(seat.split(":")[1]!);
+        assertTrilingualClean((enumLabels as Record<string, LocalizedText>)[seat], `${key}.${seat}`);
+      }
+      for (const part of ["group", "title", "description"]) {
+        assertTrilingualClean((field as Record<string, LocalizedText>)[part], `${key}.${part}`);
+      }
+    }
     // As the transport takes them when they are left alone.
     const idle = {
       contextWindow: 780_000, keepWarm: true, keepWarmPings: 3, keepWarmSessions: 10,

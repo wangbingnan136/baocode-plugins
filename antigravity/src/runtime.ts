@@ -1418,7 +1418,7 @@ export class AgyRuntimeManager {
     this.ensureCacheLoaded();
     if (this.modelsCache && this.modelsCache.models.length > 0) {
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(this.modelsCache.models, this.signedInAccount),
+        toModelListResult(this.modelsCache.models, this.signedInAccount, this.ctx.locale),
       );
     }
     if (this.quotaCache && !isAgyQuotaEmpty(this.quotaCache)) {
@@ -2927,7 +2927,7 @@ export class AgyRuntimeManager {
         this.emitAccounts();
       }
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(result.models, this.signedInAccount),
+        toModelListResult(result.models, this.signedInAccount, this.ctx.locale),
       );
       this.emitStatus();
       return result.models;
@@ -3010,7 +3010,7 @@ export class AgyRuntimeManager {
       this.modelsCache = { models, account };
       this._signedIn = true;
       this._error = null;
-      this.ctx.reportModelsUpdated?.(toModelListResult(models, account));
+      this.ctx.reportModelsUpdated?.(toModelListResult(models, account, this.ctx.locale));
       this.emitStatus();
       return models;
     } catch (error) {
@@ -3324,7 +3324,7 @@ export class AgyRuntimeManager {
     if (slotModels && slotModels.models.length > 0) {
       await new AgyAccountCache(this.root).write(slotModels);
       this.ctx.reportModelsUpdated?.(
-        toModelListResult(slotModels.models, active.email),
+        toModelListResult(slotModels.models, active.email, this.ctx.locale),
       );
     } else {
       await new AgyAccountCache(this.root).clear();
