@@ -1728,6 +1728,64 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(replies.interaction).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
   });
 
+  test("what a turn has written is told as agy counts it, by the request", async () => {
+    const first = deferred<Record<string, unknown>>();
+    const runtime = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const sid = String(params.sessionId);
+      const text = (params.prompt as Array<{ text: string }>).at(-1)!.text;
+      const said = (sessionUpdate: string, words: string) =>
+        agent.say(sid, { sessionUpdate, content: { type: "text", text: words } });
+      const counted = (outputTokens: number) =>
+        agent.say(sid, {
+          sessionUpdate: "usage_update", used: 9_000, size: 1_048_576,
+          _meta: { antigravity: { turnUsage: { inputTokens: 90, outputTokens } } },
+        });
+      const answer = (outputTokens: number) => ({ stopReason: "end_turn", usage: { inputTokens: 90, outputTokens } });
+      if (text === "build") {
+        said("agent_thought_chunk", "A plan.");
+        counted(500);
+        const call = { toolCallId: "c1", name: "run_command", kind: "execute", rawInput: { CommandLine: "make" } };
+        agent.say(sid, { sessionUpdate: "tool_call", status: "in_progress", ...call });
+        agent.say(sid, { sessionUpdate: "tool_call_update", status: "completed", ...call });
+        counted(620);
+        said("agent_message_chunk", "Building.");
+        return first.promise;
+      }
+      if (text === "and test") {
+        // Sent meanwhile, a turn of its own in the app: agy ends the first, then counts anew.
+        counted(700);
+        first.resolve(answer(700));
+        await Bun.sleep(5);
+        counted(900);
+        counted(950);
+        return answer(950);
+      }
+      counted(30);
+      return answer(30);
+    }));
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream);
+    const told = () =>
+      stream.filter((m) => m.subtype === "output_reported").map((m) => (m.output as { tokens: number }).tokens);
+
+    const turn = kernel.send("build", { uuid: "u1" });
+    await waitFor(() => stream.some((m) => m.type === "stream_event" && JSON.stringify(m).includes("Building.")));
+    expect(told()).toEqual([0, 500, 620]);
+    // The counts have a call's input in them: it is not guessed at besides.
+    expect(JSON.stringify(stream)).not.toContain("input_json_delta");
+    transport.write({
+      type: "user", uuid: "u2", priority: "next",
+      message: { role: "user", content: [{ type: "text", text: "and test" }] },
+    });
+    await turn;
+    expect(told().slice(3)).toEqual([0, 80, 980, 1030]);
+    await kernel.send("thanks", { uuid: "u3" });
+    expect(told().slice(7)).toEqual([0, 30]);
+    await transport.end();
+  });
+
   test("steer, queue while foreground tool runs, cancel_async_message, and interrupt (no sync marker)", async () => {
     const firstPrompt = deferred<Record<string, unknown>>();
     const runtime = new FakeRuntime(
