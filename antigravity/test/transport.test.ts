@@ -6029,6 +6029,58 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   }
   const forkedAfter = (step: string) => ({ jetbrains: { air: { fork: { messageId: step } } } });
 
+  test("an SSH project's tools are the model's from the first step, however the conversation is opened", async () => {
+    const url = "http://127.0.0.1:1/mcp";
+    const opened = async (...names: string[]) => {
+      const forks: Record<string, unknown>[] = [];
+      const rt = new FakeRuntime(forkingAgent([], forks));
+      const { h, transport } = harnessOf(rt, { mcpServers: names.map((name) => ({ name, type: "http" as const, url })) });
+      await h.send("one", { uuid: "u1" });
+      rt.started.at(-1)!.close(1);
+      await h.send("two", { uuid: "u2" });
+      await h.control("rewind_conversation", { target_message_uuid: "u2" });
+      await h.send("two again", { uuid: "u3" });
+      await transport.end();
+      expect(forks[0]).toMatchObject({ _meta: forkedAfter("step-1") });
+      return rt.started
+        .flatMap((agent) => agent.requests)
+        .filter((r) => /^session\/(new|resume|fork)$/.test(r.method))
+        .map((r) => [r.method.slice(8), (r.params._meta as { antigravity?: { eagerMcpServers?: string[] } })?.antigravity?.eagerMcpServers]);
+    };
+    expect(await opened("remote", "exa")).toEqual([["new", ["remote"]], ["resume", ["remote"]], ["fork", ["remote"]]]);
+    expect(await opened("exa")).toEqual([["new", undefined], ["resume", undefined], ["fork", undefined]]);
+  });
+
+  test("a tool the app wants at hand is so for agy, but not the one for pictures: agy has its own", async () => {
+    const wanted = { "anthropic/alwaysLoad": true };
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const { h, transport } = harnessOf(rt, {
+      sdkServers: ["baocode"],
+      onMcpCall: async (_, message) => ({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { tools: [{ name: "local_run", _meta: wanted }, { name: "generate_image", _meta: wanted }, { name: "browser_open" }] },
+      }),
+    });
+    await h.send("hi");
+    const [server] = rt.started[0]!.requests.find((r) => r.method === "session/new")!.params.mcpServers as {
+      url: string;
+      headers: { name: string; value: string }[];
+    }[];
+    const answer = await fetch(server!.url, {
+      method: "POST",
+      headers: server!.headers.map(({ name, value }): [string, string] => [name, value]),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const { result } = (await answer.json()) as { result: { tools: { name: string; _meta?: Record<string, unknown> }[] } };
+    expect(result.tools.map(({ name, _meta }) => [name, _meta?.["antigravity/alwaysLoad"]])).toEqual([
+      ["local_run", true],
+      ["generate_image", undefined],
+      ["browser_open", undefined],
+    ]);
+    await transport.end();
+  });
+
   test("going back forks agy's own session after the turn left, else tells it as text", async () => {
     const prompts: [string, string][] = [];
     const forks: Record<string, unknown>[] = [];
