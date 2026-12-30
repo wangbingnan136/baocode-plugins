@@ -77,7 +77,9 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
 }
 
 /** agy 1.6.5 discovers .agents after the first prompt. Give just this CLI its startup config. */
-export async function projectMcpHome(addons: string, cwd: string, names: readonly string[]): Promise<string | undefined> {
+export async function projectMcpHome(
+  addons: string, cwd: string, names: readonly string[], dataDir?: string,
+): Promise<string | undefined> {
   const config = path.join(addons, "config");
   const file = path.join(config, "mcp_config.json");
   const project = serversIn(path.join(cwd, ".agents", "mcp_config.json"));
@@ -107,6 +109,18 @@ export async function projectMcpHome(addons: string, cwd: string, names: readonl
         if (process.platform === "win32" && !item.isDirectory()) await link(src, dst);
         else await symlink(src, dst, process.platform === "win32" ? "junction" : undefined);
       }
+    }
+    if (dataDir) {
+      // Linux agy 1.6.6 publishes no daemon record. Keep its generated MCP files private
+      // while pointing its conversations, settings and existing credentials at the usual home.
+      const view = path.join(dir, "antigravity-cli");
+      await mkdir(view);
+      for (const name of ["brain", "conversations", "cache", "implicit", "media_cas", "builtin", "log", "crashes", "daemon"]) {
+        await mkdir(path.join(dataDir, name), { recursive: true });
+      }
+      const entries = new Set([...await readdir(dataDir), "conversation_summaries.db", "installation_id", "jetski_state.pbtxt"]);
+      entries.delete("mcp");
+      for (const name of entries) await symlink(path.join(dataDir, name), path.join(view, name));
     }
     await writeConfig(path.join(dir, "config", "mcp_config.json"), { ...settings, mcpServers: servers });
     return dir;

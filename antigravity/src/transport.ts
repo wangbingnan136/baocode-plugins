@@ -1176,6 +1176,7 @@ export interface AgyAcpTransport {
   readonly exited: Promise<AcpExitInfo | number>;
   readonly ended?: boolean;
   readonly pid?: number;
+  readonly mcpDir?: string;
   idle?: boolean;
   touch?(): void;
   onMessage(cb: (message: Record<string, unknown>) => void): () => void;
@@ -6109,7 +6110,24 @@ export class AgyTransport implements KernelSession {
     const connection = this.connection;
     const answer = await withTimeout(this.askAgy("GetMcpServerStates"), timeout, () => new Error("MCP status timed out"))
       .catch(() => null);
-    if (!answer || connection !== this.connection) return null;
+    if (connection !== this.connection) return null;
+    if (!answer) {
+      const dir = connection?.transport.mcpDir;
+      if (!dir) return null;
+      return this.ownMcpNames.flatMap((name) => {
+        if (!isSafeSegment(name)) return [];
+        try {
+          const folder = join(dir, name);
+          if (!lstatSync(folder).isDirectory()) return [];
+          const tools = readdirSync(folder, { withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+            .map((entry) => ({ name: entry.name.slice(0, -5) }));
+          return tools.length ? [{ spec: { serverName: name }, status: "MCP_SERVER_STATUS_READY", tools }] : [];
+        } catch {
+          return [];
+        }
+      });
+    }
     return Array.isArray(answer.states) ? answer.states.filter(isRecord) : [];
   }
 

@@ -199,14 +199,16 @@ export class AgyProcessTransport {
   private resolveExited!: (exit: AcpExit) => void;
 
   readonly exited: Promise<AcpExit>;
+  readonly mcpDir?: string;
   lastUsed: number = Date.now();
   idle = false;
 
   constructor(
     proc: ReturnType<typeof Bun.spawn>,
-    opts?: { onExit?: (code: number) => void },
+    opts?: { onExit?: (code: number) => void; mcpDir?: string },
   ) {
     this.proc = proc;
+    this.mcpDir = opts?.mcpDir;
     if (!proc.stdin || typeof proc.stdin === "number") {
       throw new Error("Failed to open piped stdin for Antigravity process");
     }
@@ -2252,7 +2254,9 @@ export class AgyRuntimeManager {
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
       }
-      const projectHome = opts?.projectMcp && await projectMcpHome(this.addonsDir, cwd, opts.projectMcp);
+      const dataDir = process.platform === "linux" ? path.join(geminiDir, "antigravity-cli") : undefined;
+      const projectHome = opts?.projectMcp && await projectMcpHome(this.addonsDir, cwd, opts.projectMcp, dataDir);
+      const isolated = dataDir && projectHome;
       const cleanup = () => {
         if (projectHome) void rm(projectHome, { recursive: true, force: true }).catch(() => {});
       };
@@ -2261,7 +2265,7 @@ export class AgyRuntimeManager {
         proc = Bun.spawn(
           [
             executable,
-            ...this.acpArgumentsFor(geminiDir, opts?.addons, projectHome),
+            ...this.acpArgumentsFor(isolated ?? geminiDir, opts?.addons, projectHome),
             ...(opts?.extraArguments ?? []),
           ],
           {
@@ -2282,6 +2286,7 @@ export class AgyRuntimeManager {
         });
       }
       const transport = new AgyProcessTransport(proc, {
+        mcpDir: isolated && path.join(isolated, "antigravity-cli", "mcp"),
         onExit: () => {
           cleanup();
           this.live.delete(transport);

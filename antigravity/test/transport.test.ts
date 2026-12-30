@@ -7501,9 +7501,16 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       await h.send("first");
       expect(listed).toEqual([true]);
       expect(readFileSync(starts, "utf8")).toBe("1");
+      const checkCatalog = async () => {
+        expect((await h.control("mcp_status")).response).toMatchObject({
+          mcpServers: [{ name: "slow", scope: "project", status: "connected", tools: [{ name: "fixture_slow_echo" }] }],
+        });
+      };
+      await checkCatalog();
       for (const enabled of [false, true]) {
         expect((await h.control("mcp_toggle", { serverName: "slow", enabled })).subtype).toBe("success");
       }
+      await checkCatalog();
       expect(listed).toEqual([true]);
       await h.send("next");
       expect(listed).toEqual([true, true]);

@@ -182,7 +182,15 @@ test("project MCP has a private startup config, preserves add-ons and never ente
   await waitFor(() => acpRuns().length === 2);
   const [, isolated, , data] = acpRuns().at(-1)!;
   expect(isolated).not.toBe(path.dirname(cfg));
-  expect(path.resolve(isolated, data)).toBe(path.join(runtime.home, "antigravity-cli"));
+  const appData = path.resolve(isolated, data);
+  const shared = path.join(runtime.home, "antigravity-cli");
+  if (process.platform === "linux") {
+    expect(child.mcpDir).toBe(path.join(appData, "mcp"));
+    expect(realpathSync(path.join(appData, "conversations"))).toBe(path.join(shared, "conversations"));
+    writeFileSync(path.join(appData, "conversations", "test.db"), "kept");
+  } else {
+    expect(appData).toBe(shared);
+  }
   expect(realpathSync(path.join(isolated, "config", "skills"))).toBe(path.join(cfg, "skills"));
   expect(readFileSync(path.join(isolated, "config", "GEMINI.md"), "utf8")).toBe("instructions");
   expect(JSON.parse(readFileSync(path.join(isolated, "config", "mcp_config.json"), "utf8"))).toEqual({
@@ -193,6 +201,9 @@ test("project MCP has a private startup config, preserves add-ons and never ente
   expect(runtime.hasSpare).toBe(true);
   await child.close();
   await waitFor(() => !existsSync(isolated));
+  if (process.platform === "linux") {
+    expect(readFileSync(path.join(shared, "conversations", "test.db"), "utf8")).toBe("kept");
+  }
   expect(readFileSync(source, "utf8")).toBe(local);
   expect(readFileSync(settings, "utf8")).toBe(app);
   expect(readFileSync(path.join(cfg, "GEMINI.md"), "utf8")).toBe("instructions");
