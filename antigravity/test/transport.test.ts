@@ -7833,12 +7833,19 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
     t.states.here = { status: "MCP_SERVER_STATUS_PENDING" };
     t.states.broken = { status: "MCP_SERVER_STATUS_ERROR", error: "Failed to contact https://host/?token=secret" };
+    const ask = t.runtime.askAgy!;
+    let attempts = 0;
+    t.runtime.askAgy = async (...args) => {
+      if (args[1] === "GetMcpServerStates" && ++attempts === 1) throw new Error("daemon is starting");
+      return ask(...args);
+    };
     const first = t.h.send("hi");
     await waitFor(() => t.requests("session/new").length === 1);
     await Bun.sleep(75);
     expect(t.told()).toHaveLength(0);
     t.states.here = { status: "MCP_SERVER_STATUS_READY", tools: [{ name: "ping", description: "private" }] };
     await first;
+    expect(attempts).toBeGreaterThan(1);
     expect(t.runtime.projectMcp).toEqual([["here", "broken"]]);
     expect(t.told()).toHaveLength(1);
     expect(await t.status()).toEqual({ here: "connected ping", broken: "failed Antigravity did not reach it." });

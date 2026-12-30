@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { removeTestHome } from "./temp.ts";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -255,5 +255,5 @@ request_max_retries = 0
 try {
   await smoke(binary);
 } finally {
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await removeTestHome(home);
 }

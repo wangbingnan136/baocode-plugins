@@ -5903,12 +5903,14 @@ export class AgyTransport implements KernelSession {
         }
       }
     }
-    if (projectMcp.length) {
-      // A pending handshake omits the tool from the very first model request.
+    if (projectMcp.length && transport.pid !== undefined && this.runtime.askAgy) {
+      // The daemon endpoint can appear after session/new, before the first tool handshake.
       const until = performance.now() + 5_000;
-      while (performance.now() < until && !startAborted() && this.connection === connection) {
-        const states = await this.mcpStates();
-        if (!states || projectMcp.every((name) => {
+      while (!startAborted() && this.connection === connection) {
+        const remaining = until - performance.now();
+        if (remaining <= 0) break;
+        const states = await this.mcpStates(Math.min(remaining, 1_000));
+        if (states && projectMcp.every((name) => {
           const state = states.find((s) => s.spec?.serverName === name);
           return /_(READY|ERROR|DISABLED_BY_ADMIN)$/.test(state?.status);
         })) break;
@@ -6103,9 +6105,9 @@ export class AgyTransport implements KernelSession {
     return this.runtime.askAgy(pid, method, body);
   }
 
-  private async mcpStates(): Promise<Record<string, any>[] | null> {
+  private async mcpStates(timeout = 1_000): Promise<Record<string, any>[] | null> {
     const connection = this.connection;
-    const answer = await withTimeout(this.askAgy("GetMcpServerStates"), 1_000, () => new Error("MCP status timed out"))
+    const answer = await withTimeout(this.askAgy("GetMcpServerStates"), timeout, () => new Error("MCP status timed out"))
       .catch(() => null);
     if (!answer || connection !== this.connection) return null;
     return Array.isArray(answer.states) ? answer.states.filter(isRecord) : [];

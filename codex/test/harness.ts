@@ -1,5 +1,6 @@
 import { afterEach } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { removeTestHome } from "./temp.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -28,7 +29,7 @@ export async function until(condition: () => boolean, ms = 3500) {
 // framing, session callbacks, request IDs, cleanup and process lifetimes.
 export function fixture(script = "", overrides: Partial<KernelHostContext> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "baocode-codex-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => removeTestHome(dir));
   const executable = join(dir, "codex");
   const log = join(dir, "rpc.jsonl");
   writeFileSync(log, "");
