@@ -34,10 +34,12 @@ let counter = 0;
 let mainTurnCount = 0;
 let running = null;
 let ownTurns = 0;
+let delayedInterrupt;
 let goal = process.env.THREAD_GOAL ? JSON.parse(process.env.THREAD_GOAL) : null;
 const event = (threadId, method, params) => send({ method, params: { threadId, ...params } });
-const over = (tid, status = "completed") => {
-  event(tid, "turn/completed", { turn: { id: running, status } });
+const over = (tid, status = "completed", id = running) => {
+  event(tid, "turn/completed", { turn: { id, status } });
+  if (id !== running) return;
   running = null;
   if (status === "completed") goOn(tid);
 };
@@ -47,6 +49,7 @@ const goOn = (tid) => setTimeout(() => {
   if (goal?.status !== "active" || running) return;
   running = "own-" + (++ownTurns);
   event(tid, "turn/started", { turn: { id: running } });
+  if (ownTurns === 2) delayedInterrupt?.();
   if (process.env.STALL_OWN_TURNS) return;
   if (ownTurns === 2) {
     goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
@@ -118,7 +121,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/steer":
       if (process.env.REJECT_STEER) {
         fail(-32600, "turn closing");
-        setTimeout(() => over(params.threadId), 70);
+        const rejected = running;
+        setTimeout(() => over(params.threadId, "completed", rejected), 70);
         break;
       }
       if (!running) { fail(-32600, "no active turn to steer"); break; }
@@ -128,7 +132,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/interrupt":
       reply({});
       if (params?.threadId && params?.turnId) {
-        setTimeout(() => over(params.threadId, "interrupted"), 15);
+        const finish = () => over(params.threadId, "interrupted", params.turnId);
+        if (process.env.DELAY_FIRST_INTERRUPT && params.turnId === "own-1") delayedInterrupt = finish;
+        else setTimeout(finish, 15);
       }
       break;
     case "turn/start": {
@@ -688,7 +694,8 @@ describe("Codex's own goals", () => {
   });
 
   test("a stop holds, and it pauses, resumes and clears", async () => {
-    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1" } });
+    // Deliver the first stop acknowledgement after the resumed turn starts.
+    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1", DELAY_FIRST_INTERRUPT: "1" } });
     const own = (n: number) => waitUntil(() => env.requests("turn/interrupt").length === n);
     const goal = env.session.send({ id: "goal", text: "/goal Fly" }, env.emit);
     await waitUntil(() => env.requests("thread/goal/set").length === 1);
@@ -715,6 +722,9 @@ describe("Codex's own goals", () => {
     expect(over(env, "resume")).toEqual([]);
     await env.session.cancel!();
     await again;
+    await own(2);
+    expect(env.requests("turn/interrupt")[1].params.turnId).toBe("own-2");
+    expect(over(env, "resume")).toEqual([true]);
     await env.session.send({ id: "clear", text: "/goal clear" }, env.emit);
     expect(kept(env).at(-1)).toMatchObject({ condition: "Fly", met: true, sentinel: true });
     expect(env.notices().at(-1)?.text).toBe("Goal cleared: Fly");
