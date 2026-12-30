@@ -116,6 +116,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/goal/clear":
       goal = null;
       reply({ cleared: true });
+      if (process.env.LATE_GOAL_CLEAR) await Bun.sleep(40);
       tellGoal(params.threadId);
       break;
     case "turn/steer":
@@ -757,11 +758,16 @@ describe("Codex's own goals", () => {
     const fresh = await setupFixture({
       initialChain: [goalRecord("Updated", { sentinel: true })],
       sessionOverrides: { resume: { id: "kept", title: "Kept", cwd: "/repo", updatedAt: 0 } },
-      extraEnv: { THREAD_GOAL: JSON.stringify({ objective: "Old", status: "paused" }) },
+      extraEnv: { THREAD_GOAL: JSON.stringify({ objective: "Old", status: "paused" }), LATE_GOAL_CLEAR: "1" },
     });
+    await fresh.session.prepare!(fresh.emit);
+    await fresh.session.mcp!({ action: "refresh" });
     await fresh.session.send({ id: "query", text: "/goal" }, fresh.emit);
     expect(fresh.notices().at(-1)?.text).toBe("Goal active: Updated");
     expect(fresh.requests("thread/goal/set")).toEqual([]);
+    expect(kept(fresh)).toEqual([]);
+    await fresh.session.send({ id: "follow", text: "Continue" }, fresh.emit);
+    expect(fresh.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Updated", status: "active" });
   });
 
   test("a conversation opened again does not go on unseen, nor toward what is over", async () => {

@@ -3683,7 +3683,8 @@ class CodexSession implements KernelSession {
     // The thread being taken up again counts: Codex may go on toward its goal at once.
     const ours = !eventThreadId || eventThreadId === (this.threadId ?? this.resumeId);
     if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
-      if (ours && this.goalSynced) this.goalChanged((params.goal as CodexGoal | undefined) ?? null);
+      // Clearing the old native goal can notify us after syncGoal staged its replacement.
+      if (ours && this.goalSynced && !this.goalToSet) this.goalChanged((params.goal as CodexGoal | undefined) ?? null);
       return;
     }
     const starts = method === "turn/started" && ours;
