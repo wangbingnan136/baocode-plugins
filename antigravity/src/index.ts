@@ -40,6 +40,7 @@ export const ANTIGRAVITY_CAPABILITIES: readonly KernelCapability[] = [
   "model",
   "mode",
   "permission",
+  "autoApprove" as KernelCapability, // Optional capability added after the 0.11 SDK.
   "effort",
   "contextSize",
   "commands",
@@ -140,6 +141,7 @@ export type AntigravityRuntimeLike = Pick<
   handleCliConfigChanged?: () => void;
   handleAddonsChanged?: () => Promise<void>;
   syncAddons?: () => Promise<string>;
+  updateAddon?: (name: string) => Promise<string>;
 };
 
 export interface CreateAntigravityKernelOptions {
@@ -166,6 +168,7 @@ export function createAntigravityKernel(
   let unsubConfig: (() => void) | null = null;
   let lastBinaryPath: string | null = null;
   let lastPreferSystemCli = false;
+  let lastAcpOptions = "";
   let lastProxyKey = "";
   let lastAuthKey = "";
   let lastAddons = "";
@@ -194,13 +197,16 @@ export function createAntigravityKernel(
     lastBinaryPath =
       typeof ctx.config.binaryPath === "string" ? ctx.config.binaryPath : null;
     lastPreferSystemCli = Boolean(ctx.config.preferSystemCli);
+    lastAcpOptions = JSON.stringify([ctx.config.agent, ctx.config.terminalSandbox]);
     lastProxyKey = JSON.stringify(ctx.proxyEnv ?? {});
     lastAuthKey = authConfigKey(ctx.config ?? {}, ctx.secrets ?? {});
     lastAddons = JSON.stringify(ctx.config.addons ?? {});
     lastWindow = defaultWindow(ctx.config);
     if (typeof ctx.onConfigUpdated === "function") {
       unsubConfig = ctx.onConfigUpdated((update) => {
-        if (update.config.autoWarm === false) runtime?.dropSpare();
+        const acpOptions = JSON.stringify([update.config.agent, update.config.terminalSandbox]);
+        if (update.config.autoWarm === false || acpOptions !== lastAcpOptions) runtime?.dropSpare();
+        lastAcpOptions = acpOptions;
         const nextAddons = JSON.stringify(update.config.addons ?? {});
         if (nextAddons !== lastAddons) {
           lastAddons = nextAddons;
@@ -314,6 +320,20 @@ export function createAntigravityKernel(
     ): Promise<PluginActionResult> {
       const rt = ensureRuntime(ctx);
       try {
+        // The app's own card of an add-on asks for it by this id too.
+        if (actionId.startsWith("updateAddon:")) {
+          const name = actionId.slice("updateAddon:".length);
+          const version = await rt.updateAddon!(name);
+          return {
+            ok: true,
+            message: t(
+              `Updated ${name} to ${version}. New conversations use it.`,
+              `${name} 已更新到 ${version}，新对话会用上。`,
+              `Đã cập nhật ${name} lên ${version}. Cuộc trò chuyện mới sẽ dùng bản này.`,
+            ),
+            refreshStatus: true,
+          };
+        }
         switch (actionId) {
           case "install":
           case "update": {

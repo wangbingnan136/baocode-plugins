@@ -102,6 +102,24 @@ test("Codex workers publish a single swarm representation with monotonic seq and
   expect(nextSwarm.messages[0]!.seq).toBeGreaterThan(firstSeq);
 });
 
+test("a subagent goes by the name the model gave it, live and reopened", async () => {
+  // As Codex 0.180 tells of one: its path alone while it runs, a nickname too once listed.
+  const { host, create, emit, events } = fixture(`
+    if(method==="turn/start") {
+      start();
+      event("item/completed",{threadId,turnId,item:{type:"subAgentActivity",id:"c",kind:"started",agentThreadId:"child",agentPath:"/root/check_tests"}});
+      finish();continue;
+    }
+    if(method==="thread/list") {ok({data:[{id:"child",parentThreadId:"primary",agentNickname:"Anscombe",source:{subAgent:{thread_spawn:{agent_path:"/root/check_tests"}}},status:{type:"idle"}}]});continue;}
+  `);
+  await (await create()).send({ id: "root", text: "use one" }, emit);
+  const live = events.flatMap((e) => (e.type === "swarmReported" ? [e.swarm] : [])).at(-1);
+  const reopened = await plugin.restoreSwarm!(host, { sessionId: "local", remoteSessionId: "primary" });
+  for (const swarm of [live, reopened]) {
+    expect(swarm).toMatchObject({ members: [{ role: "coordinator" }, { name: "check_tests", conversationId: "child" }] });
+  }
+});
+
 test("remote command paths cannot cause reads from the desktop even without empty workspace.tools", async () => {
   const { dir, create, frames, states, emit } = fixture();
   const path = dir + "/SKILL.md";
@@ -143,7 +161,38 @@ test("interruption after the completed plan item still never offers a runnable d
   expect(frames("turn/start")).toHaveLength(1);
 });
 
-test("MCP relaunch keeps the thread, waits to send and refuses active turns and host bridges", async () => {
+test("MCP panel toggles the injected alias only while it still belongs to this local bridge", async () => {
+  const { dir, create, emit } = fixture(`
+    if (method === "mcpServerStatus/list") {
+      const disabled = process.argv.includes("mcp_servers.my_server.enabled=false");
+      ok({data: disabled ? [] : [{name:"my_server",runtimeStatus:"connected"}]}); continue;
+    }
+  `);
+  const mcpServers = [{ name: "my.server", type: "http" as const, url: "http://127.0.0.1:1" }];
+  const s = await create({ mcpServers });
+  await s.send({ id: "1", text: "first" }, emit);
+  const toggle = (enabled: boolean) => s.mcp!({ action: "setEnabled", name: "my.server", enabled });
+  expect(await toggle(false)).toMatchObject({ ok: true, servers: [{ name: "my.server", scope: "host", status: "disabled" }] });
+  expect(await toggle(true)).toMatchObject({ ok: true, servers: [{ name: "my.server", scope: "host", status: "connected" }] });
+  await Bun.write(dir + "/config.toml", '[mcp_servers.my_server]\ncommand = "native"\n');
+  expect(await toggle(false)).toMatchObject({ ok: false, servers: [{ name: "my_server", scope: "codex", status: "connected" }] });
+  expect(await toggle(false)).toEqual({ ok: false });
+});
+
+test("an unattended or remote session cannot switch an injected local server", async () => {
+  const { create } = fixture();
+  const server = { name: "notes", type: "http" as const, url: "http://127.0.0.1:1" };
+  for (const options of [
+    { mcpServers: [server], approvesAll: true },
+    { mcpServers: [server, { ...server, name: "remote" }] },
+    { mcpServers: [server], workspace: { folders: [], tools: [] } },
+  ]) {
+    const s = await create(options);
+    expect(await s.mcp!({ action: "setEnabled", name: "notes", enabled: false })).toEqual({ ok: false });
+  }
+});
+
+test("MCP relaunch keeps the thread, waits to send and refuses active turns and remote bridges", async () => {
   const { create, emit, frames, events } = fixture(`
     if(method==="mcpServerStatus/list"){
       const disabled=process.argv.includes("mcp_servers.notes.enabled=false");

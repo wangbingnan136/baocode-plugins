@@ -12,11 +12,7 @@ import {
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
 import plugin from "../src/index.ts";
-import {
-  extractActiveGoalFromChain,
-  parseGoalCommand,
-  parseGoalVerdict,
-} from "../src/goal.ts";
+import { keptGoal, parseGoalCommand } from "../src/goal.ts";
 import {
   expandBriefCommand,
   findDollarSkillMentions,
@@ -36,10 +32,31 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 let mainTid;
 let counter = 0;
 let mainTurnCount = 0;
-let checkTurnCount = 0;
-const checkThreads = new Set();
+let running = null;
+let ownTurns = 0;
+let delayedInterrupt;
+let goal = process.env.THREAD_GOAL ? JSON.parse(process.env.THREAD_GOAL) : null;
 const event = (threadId, method, params) => send({ method, params: { threadId, ...params } });
-const verdicts = process.env.GOAL_VERDICTS ? JSON.parse(process.env.GOAL_VERDICTS) : [{ ok: true, reason: "Verified" }];
+const over = (tid, status = "completed", id = running) => {
+  event(tid, "turn/completed", { turn: { id, status } });
+  if (id !== running) return;
+  running = null;
+  if (status === "completed") goOn(tid);
+};
+const tellGoal = (tid) => event(tid, goal ? "thread/goal/updated" : "thread/goal/cleared", goal ? { goal } : {});
+// As the real one: turn after turn by itself while a goal is active. The second meets it.
+const goOn = (tid) => setTimeout(() => {
+  if (goal?.status !== "active" || running) return;
+  running = "own-" + (++ownTurns);
+  event(tid, "turn/started", { turn: { id: running } });
+  if (ownTurns === 2) delayedInterrupt?.();
+  if (process.env.STALL_OWN_TURNS) return;
+  if (ownTurns === 2) {
+    goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
+    tellGoal(tid);
+  }
+  over(tid);
+}, 5);
 let skillsPhase = 0;
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -72,62 +89,57 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "thread/start": {
-      if (process.env.REJECT_ISOLATED && params?.isolatedDynamicTools) {
-        fail(-32602, "unknown field isolatedDynamicTools");
-        break;
-      }
-      const tid = (params?.ephemeral ? "aux-" : "thread-") + (++counter);
-      if (params?.ephemeral) checkThreads.add(tid);
-      else mainTid = tid;
-      reply({
-        thread: { id: tid },
-        ...(params?.isolatedDynamicTools ? { isolatedDynamicTools: true } : {}),
-      });
+      mainTid = "thread-" + (++counter);
+      reply({ thread: { id: mainTid } });
       break;
     }
+    case "thread/resume":
+      reply({ thread: { id: params.threadId } });
+      if (goal) tellGoal(params.threadId);
+      goOn(params.threadId);
+      break;
+    case "thread/settings/update":
+      reply({});
+      break;
     case "thread/unsubscribe":
       reply({ status: "unsubscribed" });
+      break;
+    case "thread/goal/get":
+      reply({ goal });
+      break;
+    case "thread/goal/set":
+      goal = { ...goal, objective: params.objective ?? goal.objective, status: params.status };
+      reply({ goal });
+      tellGoal(params.threadId);
+      goOn(params.threadId);
+      break;
+    case "thread/goal/clear":
+      goal = null;
+      reply({ cleared: true });
+      if (process.env.LATE_GOAL_CLEAR) await Bun.sleep(40);
+      tellGoal(params.threadId);
+      break;
+    case "turn/steer":
+      if (process.env.REJECT_STEER) {
+        fail(-32600, "turn closing");
+        const rejected = running;
+        setTimeout(() => over(params.threadId, "completed", rejected), 70);
+        break;
+      }
+      if (!running) { fail(-32600, "no active turn to steer"); break; }
+      reply({ turnId: running });
+      over(params.threadId);
       break;
     case "turn/interrupt":
       reply({});
       if (params?.threadId && params?.turnId) {
-        setTimeout(() => {
-          event(params.threadId, "turn/completed", {
-            turn: { id: params.turnId, status: "interrupted" },
-          });
-        }, 15);
+        const finish = () => over(params.threadId, "interrupted", params.turnId);
+        if (process.env.DELAY_FIRST_INTERRUPT && params.turnId === "own-1") delayedInterrupt = finish;
+        else setTimeout(finish, 15);
       }
       break;
     case "turn/start": {
       const tid = params.threadId;
-      if (checkThreads.has(tid)) {
-        const turnId = "check-turn-" + (++checkTurnCount);
-        reply({ turn: { id: turnId } });
-        event(tid, "turn/started", { turn: { id: turnId } });
-        if (process.env.STALL_GOAL_CHECK) {
-          break;
-        }
-        if (process.env.CHECK_REQUEST_TOOL) {
-          send({
-            id: 900 + checkTurnCount,
-            method: "item/commandExecution/requestApproval",
-            params: { threadId: tid, turnId, itemId: "cmd-aux", command: "rm -rf /" },
-          });
-        }
-        const v = verdicts[Math.min(checkTurnCount - 1, verdicts.length - 1)];
-        const text = typeof v === "string" ? v : JSON.stringify(v);
-        event(tid, "thread/tokenUsage/updated", {
-          turnId,
-          tokenUsage: { total: { totalTokens: 50, inputTokens: 40, outputTokens: 10 } },
-        });
-        event(tid, "item/completed", {
-          turnId,
-          item: { type: "agentMessage", id: "chk-" + checkTurnCount, phase: "final_answer", text },
-        });
-        event(tid, "turn/completed", { turn: { id: turnId, status: "completed" } });
-        break;
-      }
-
       const hasSkillInput = Array.isArray(params.input) && params.input.some((i) => i.type === "skill");
       if (process.env.REJECT_SKILL_INPUT && hasSkillInput) {
         fail(-32602, "unknown variant skill in UserInput");
@@ -137,8 +149,18 @@ for await (const line of createInterface({ input: process.stdin })) {
       const turnId = params.clientUserMessageId || ("main-turn-" + (++mainTurnCount));
       mainTurnCount++;
       const text = params.input?.[0]?.text ?? "";
+      running = turnId;
       reply({ turn: { id: turnId } });
       event(tid, "turn/started", { turn: { id: turnId } });
+      if (text.startsWith("ask")) {
+        const item = {
+          type: "agentMessage", id: "asked", text: "Which colour?\n- Red", delivery: "async",
+          questions: [{ title: "Which colour?", options: ["Red", "Blue"] }, { title: "Why?", options: null }],
+        };
+        event(tid, "item/started", { turnId, item });
+        event(tid, "item/completed", { turnId, item });
+        if (text === "ask and work") break;
+      }
 
       if (text.includes("trigger-skills-changed")) {
         skillsPhase++;
@@ -164,7 +186,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           text: "Worked iteration " + mainTurnCount,
         },
       });
-      event(tid, "turn/completed", { turn: { id: turnId, status: "completed" } });
+      over(tid);
       break;
     }
     default:
@@ -384,67 +406,33 @@ describe("Codex skills helpers", () => {
 });
 
 describe("Codex goal helpers", () => {
-  test("parses /goal subcommands and JSON verdicts cleanly", () => {
-    expect(parseGoalCommand("/goal")).toEqual({ action: "status" });
-    expect(parseGoalCommand("/goal clear")).toEqual({ action: "clear" });
-    expect(parseGoalCommand("/goal OFF")).toEqual({ action: "clear" });
-    expect(parseGoalCommand("/goal none")).toEqual({ action: "clear" });
-    expect(parseGoalCommand("/goal make all tests pass")).toEqual({
-      action: "set",
-      condition: "make all tests pass",
+  test("parses /goal and its words", () => {
+    for (const [text, action] of Object.entries({
+      "/goal": "status", "/goal edit": "status", "/goal clear": "clear", "/goal OFF": "clear",
+      "/goal none": "clear", "/goal pause": "pause", " /goal Resume ": "resume",
+    })) expect(parseGoalCommand(text)).toEqual({ action } as never);
+    expect(parseGoalCommand("/goal make all\ntests pass")).toEqual({
+      action: "set", objective: "make all\ntests pass",
     });
     expect(parseGoalCommand("/goalie foo")).toBeNull();
-
-    expect(parseGoalVerdict('{"ok": true, "reason": "All 5 tests passed"}')).toEqual({
-      ok: true,
-      reason: "All 5 tests passed",
-    });
-    expect(
-      parseGoalVerdict('Verdict:\n```json\n{"met": false, "reason": "lint failed"}\n```'),
-    ).toEqual({
-      ok: false,
-      reason: "lint failed",
-    });
-    expect(parseGoalVerdict("not json at all")).toMatchObject({
-      ok: false,
-      reason: "not json at all",
-    });
+    expect(parseGoalCommand("/goal edit Revised")).toEqual({ action: "set", objective: "Revised" });
+    expect(parseGoalCommand("/goal --budget 100 Check")).toEqual({ action: "set", objective: "Check", tokenBudget: 100 });
+    expect(parseGoalCommand("/goal budget off")).toEqual({ action: "budget", tokenBudget: null });
+    expect(parseGoalCommand("/goal budget -1")).toEqual({ action: "invalid" });
   });
 
-  test("restores only active goals from store chain", () => {
-    const restored = extractActiveGoalFromChain([
-      {
-        type: "attachment",
-        timestamp: "2026-01-01T00:00:00.000Z",
-        attachment: { type: "goal_status", condition: "Old", met: false, sentinel: true },
-      },
-      {
-        type: "attachment",
-        attachment: { type: "goal_status", condition: "Old", met: true, reason: "Done" },
-      },
-      {
-        type: "attachment",
-        timestamp: "2026-01-01T00:05:00.000Z",
-        attachment: { type: "goal_status", condition: "Keep going", met: false, sentinel: true },
-      },
-      {
-        type: "attachment",
-        attachment: { type: "goal_status", condition: "Keep going", met: false, reason: "Retry" },
-      },
-    ]);
-    expect(restored).toMatchObject({ condition: "Keep going", checks: 1 });
-
-    const cleared = extractActiveGoalFromChain([
-      {
-        type: "attachment",
-        attachment: { type: "goal_status", condition: "A", met: false, sentinel: true },
-      },
-      {
-        type: "attachment",
-        attachment: { type: "goal_status", condition: "A", met: true, sentinel: true },
-      },
-    ]);
-    expect(cleared).toBeNull();
+  test("the goal last on record counts, whichever agent wrote it", () => {
+    const note = (condition: string, more: object) => ({
+      type: "attachment", attachment: { type: "goal_status", condition, met: false, ...more },
+    });
+    const set = note("A", { sentinel: true });
+    const kept = (...chain: Record<string, unknown>[]) => keptGoal([...chain, { type: "user" }]);
+    expect(kept()).toBeNull();
+    expect(kept(set)).toEqual({ objective: "A", over: false });
+    expect(kept(set, note("A", { reason: "Not yet" }))).toEqual({ objective: "A", over: false });
+    expect(kept(set, note("A", { met: true }))).toEqual({ objective: "A", over: true });
+    expect(kept(set, note("A", { failed: true }))).toEqual({ objective: "A", over: true });
+    expect(kept(note("Old", { met: true }), set)).toEqual({ objective: "A", over: false });
   });
 });
 
@@ -515,7 +503,9 @@ describe("Codex session skills integration", () => {
 
     // Available synchronously on session/create before app-server even connects.
     const initialNames = env.latestCommands().map((c) => c.name);
-    expect(initialNames).toContain("goal");
+    expect(env.latestCommands().find((c) => c.name === "goal")).toMatchObject({
+      subcommands: ["pause", "resume", "edit", "clear", "budget"],
+    });
     expect(initialNames).toContain("skill");
     expect(initialNames).toContain("caasm-upgrade");
     expect(initialNames).toContain("my-user-skill");
@@ -674,161 +664,199 @@ describe("Codex session skills integration", () => {
   });
 });
 
-describe("Codex session /goal integration", () => {
-  test("runs autonomous /goal loop until verified, records goal_status entries, and declines check-thread tools", async () => {
-    const env = await setupFixture({
-      extraEnv: {
-        GOAL_VERDICTS: JSON.stringify([
-          { ok: false, reason: "Unit test B still fails" },
-          { ok: true, reason: "All tests passed" },
-        ]),
-        CHECK_REQUEST_TOOL: "1",
-      },
-    });
+const goalRecord = (condition: string, more: object) => ({
+  type: "attachment", attachment: { type: "goal_status", condition, met: false, ...more },
+});
+const kept = (env: Awaited<ReturnType<typeof setupFixture>>) => env.storedNotes.map((n) => n.note.attachment);
+const over = (env: Awaited<ReturnType<typeof setupFixture>>, id: string) =>
+  env.events.flatMap((e) => (e.type === "turnEnded" && e.turnId === id ? [e.interrupted] : []));
 
-    // Status before setting goal.
-    await env.session.send({ id: "t-status-0", text: "/goal" }, env.emit);
+describe("Codex's own goals", () => {
+  test("Codex goes on by itself, in one turn here, until the goal is met", async () => {
+    const env = await setupFixture();
+    await env.session.send({ id: "ask", text: "/goal" }, env.emit);
     expect(env.notices().at(-1)?.text).toBe("No goal set");
-    expect(env.requests("turn/start")).toHaveLength(0);
-
-    // Set goal and let it iterate twice until verified.
-    await env.session.send({ id: "t-goal", text: "/goal All unit tests pass" }, env.emit);
-
-    // Single outer BaoCode turnEnded for /goal even though 2 main Codex sub-turns ran.
-    const endedForGoal = env.events.filter(
-      (e) => e.type === "turnEnded" && e.turnId === "t-goal",
-    );
-    expect(endedForGoal).toHaveLength(1);
-    expect((endedForGoal[0] as { interrupted: boolean }).interrupted).toBe(false);
-
-    // Main thread ran twice (initial + continuation with reason), check thread ran twice.
-    const mainTurns = env
-      .requests("turn/start")
-      .filter((r) => !String(r.params.threadId).startsWith("aux-"));
-    const checkTurns = env
-      .requests("turn/start")
-      .filter((r) => String(r.params.threadId).startsWith("aux-"));
-    expect(mainTurns).toHaveLength(2);
-    expect(checkTurns).toHaveLength(2);
-    expect(mainTurns[0].params.input[0].text).toContain("All unit tests pass");
-    expect(mainTurns[1].params.input[1].text).toContain("Unit test B still fails");
-
-    // Check-thread tool approval requests were declined automatically without leaking interactions.
-    expect(env.events.some((e) => e.type === "interactionRequested")).toBe(false);
-    // The fixture logs approval replies asynchronously after sending turn/completed.
-    const approvals = () => env.requests().filter((r) => r.id === 901 || r.id === 902);
-    await waitUntil(() => approvals().length >= 2);
-    expect(approvals().map((r) => [r.id, r.result?.decision])).toEqual([
-      [901, "decline"], [902, "decline"],
+    await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
+    expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["All tests pass"]);
+    expect(env.requests("thread/goal/set").map((r) => r.params)).toEqual([
+      { threadId: "thread-1", origin: "user", objective: "All tests pass", status: "active" },
     ]);
-
-    // Persisted goal_status sequence matches BaoCode's GoalPanel contract.
-    const goalRecords = env.storedNotes
-      .filter((n) => n.op === "append" && (n.note.attachment as { type?: string })?.type === "goal_status")
-      .map((n) => n.note.attachment as Record<string, unknown>);
-    expect(goalRecords).toHaveLength(3);
-    expect(goalRecords[0]).toMatchObject({
-      condition: "All unit tests pass",
-      met: false,
-      sentinel: true,
-    });
-    expect(goalRecords[1]).toMatchObject({
-      condition: "All unit tests pass",
-      met: false,
-      reason: "Unit test B still fails",
-    });
-    expect(goalRecords[2]).toMatchObject({
-      condition: "All unit tests pass",
-      met: true,
-      reason: "All tests passed",
-      iterations: 2,
-    });
-    expect(typeof goalRecords[2]!.durationMs).toBe("number");
-    expect(typeof goalRecords[2]!.tokens).toBe("number");
-
-    // Synthetic command notices trigger BaoCode's _goalReply hook.
-    const noticeTexts = env.notices().map((n) => n.text);
-    expect(noticeTexts).toContain("Goal set: All unit tests pass");
-    expect(noticeTexts).toContain("Goal active: All unit tests pass");
-
-    // After goal is met, /goal reports no active goal.
-    await env.session.send({ id: "t-status-after", text: "/goal" }, env.emit);
-    expect(env.notices().at(-1)?.text).toBe("No goal set");
+    expect(over(env, "goal")).toEqual([false]);
+    expect(kept(env)).toMatchObject([
+      { condition: "All tests pass", met: false, sentinel: true },
+      { condition: "All tests pass", met: true, durationMs: 7000, tokens: 500 },
+    ]);
+    // The app's goal panel reads the record at these words.
+    expect(env.notices().map((n) => n.text)).toContain("Goal set: All tests pass");
+    // The next one begins its count anew.
+    await env.session.send({ id: "next", text: "/goal And the docs" }, env.emit);
+    expect(env.requests("thread/goal/clear")).toHaveLength(1);
+    expect(kept(env)[2]).toMatchObject({ condition: "And the docs", met: false, sentinel: true });
   });
 
-  test("falls back cleanly when older Codex CLI rejects isolatedDynamicTools on goal check thread", async () => {
-    const env = await setupFixture({
-      extraEnv: {
-        REJECT_ISOLATED: "1",
-        GOAL_VERDICTS: JSON.stringify([{ ok: true, reason: "Verified on older CLI" }]),
-      },
+  test("a stop holds, and it pauses, resumes and clears", async () => {
+    // Deliver the first stop acknowledgement after the resumed turn starts.
+    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1", DELAY_FIRST_INTERRUPT: "1" } });
+    const own = (n: number) => waitUntil(() => env.requests("turn/interrupt").length === n);
+    const goal = env.session.send({ id: "goal", text: "/goal Fly" }, env.emit);
+    await waitUntil(() => env.requests("thread/goal/set").length === 1);
+    await Bun.sleep(60);
+    expect(over(env, "goal")).toEqual([]);
+    // No message will bring it what is picked meanwhile.
+    await env.session.select!("permission", "bypassPermissions");
+    await waitUntil(() => env.requests("thread/settings/update").length === 1);
+    expect(env.requests("thread/settings/update")[0].params).toMatchObject({
+      threadId: "thread-1", sandboxPolicy: { type: "dangerFullAccess" },
     });
-    await env.session.send({ id: "t-old", text: "/goal Finish task" }, env.emit);
-    const goalRecords = env.storedNotes
-      .filter((n) => n.op === "append")
-      .map((n) => n.note.attachment as Record<string, unknown>);
-    expect(goalRecords.at(-1)).toMatchObject({
-      condition: "Finish task",
-      met: true,
-      reason: "Verified on older CLI",
-      iterations: 1,
-    });
+    await env.session.cancel!();
+    await goal;
+    await own(1);
+    expect(env.requests("turn/interrupt")[0].params.turnId).toBe("own-1");
+    expect(over(env, "goal")).toEqual([true]);
+    await env.session.send({ id: "pause", text: "/goal pause" }, env.emit);
+    expect(kept(env).at(-1)).toMatchObject({ met: false, paused: true });
+    await env.session.send({ id: "question", text: "Why not?" }, env.emit);
+    expect(over(env, "question")).toEqual([false]);
+    const again = env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
+    await waitUntil(() => kept(env).length === 3);
+    await Bun.sleep(60);
+    expect(over(env, "resume")).toEqual([]);
+    await env.session.cancel!();
+    await again;
+    await own(2);
+    expect(env.requests("turn/interrupt")[1].params.turnId).toBe("own-2");
+    expect(over(env, "resume")).toEqual([true]);
+    await env.session.send({ id: "clear", text: "/goal clear" }, env.emit);
+    expect(kept(env).at(-1)).toMatchObject({ condition: "Fly", met: true, sentinel: true });
+    expect(env.notices().at(-1)?.text).toBe("Goal cleared: Fly");
   });
 
-  test("restores active goal from store chain on resume and supports /goal clear and /new", async () => {
+  test("one another agent was at is handed over with the next message", async () => {
+    const initialChain = [goalRecord("Ship v1", { sentinel: true })];
+    const env = await setupFixture({ initialChain });
+    await env.session.send({ id: "ask", text: "/goal" }, env.emit);
+    expect(env.notices().at(-1)?.text).toBe("Goal active: Ship v1");
+    expect(env.requests("thread/goal/set")).toEqual([]);
+    await env.session.send({ id: "on", text: "Go on" }, env.emit);
+    expect(env.requests("turn/start")[0].params.input[0].text).toBe("Go on");
+    expect(env.requests("thread/goal/set")[0].params.objective).toBe("Ship v1");
+    expect(kept(env)).toMatchObject([{ met: true }]);
+
+    const other = await setupFixture({ initialChain });
+    await other.session.send({ id: "clear", text: "/goal clear" }, other.emit);
+    expect(kept(other)).toMatchObject([{ condition: "Ship v1", met: true, sentinel: true }]);
+    await other.session.send({ id: "on", text: "Go on" }, other.emit);
+    expect(other.requests("thread/goal/set")).toEqual([]);
+  });
+
+  test("a paused handoff waits for resume and a newer objective replaces the stale one", async () => {
+    const env = await setupFixture({ initialChain: [goalRecord("Wait", { paused: true })] });
+    await env.session.send({ id: "ask", text: "Why?" }, env.emit);
+    expect(env.requests("thread/goal/set")).toHaveLength(0);
+    await env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
+    expect(env.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Wait", status: "active" });
+    const fresh = await setupFixture({
+      initialChain: [goalRecord("Updated", { sentinel: true })],
+      sessionOverrides: { resume: { id: "kept", title: "Kept", cwd: "/repo", updatedAt: 0 } },
+      extraEnv: { THREAD_GOAL: JSON.stringify({ objective: "Old", status: "paused" }), LATE_GOAL_CLEAR: "1" },
+    });
+    await fresh.session.prepare!(fresh.emit);
+    await fresh.session.mcp!({ action: "refresh" });
+    await fresh.session.send({ id: "query", text: "/goal" }, fresh.emit);
+    expect(fresh.notices().at(-1)?.text).toBe("Goal active: Updated");
+    expect(fresh.requests("thread/goal/set")).toEqual([]);
+    expect(kept(fresh)).toEqual([]);
+    await fresh.session.send({ id: "follow", text: "Continue" }, fresh.emit);
+    expect(fresh.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Updated", status: "active" });
+  });
+
+  test("a conversation opened again does not go on unseen, nor toward what is over", async () => {
+    const resume = { id: "kept", title: "Kept", cwd: "/repo", updatedAt: 0 };
+    const THREAD_GOAL = JSON.stringify({ objective: "Fly", status: "active" });
+    const extraEnv = { THREAD_GOAL, STALL_OWN_TURNS: "1" };
     const env = await setupFixture({
-      sessionOverrides: { sessionId: "shared-sess-1" },
-      initialChain: [
-        {
-          type: "attachment",
-          timestamp: "2026-01-01T00:00:00.000Z",
-          attachment: {
-            type: "goal_status",
-            condition: "Ship v1 cleanly",
-            met: false,
-            sentinel: true,
-          },
-        },
+      extraEnv, sessionOverrides: { resume }, initialChain: [goalRecord("Fly", { sentinel: true })],
+    });
+    await env.session.prepare!(env.emit);
+    await waitUntil(() => env.requests("turn/interrupt").length === 1);
+    expect(env.requests("turn/interrupt")[0].params).toEqual({ threadId: "kept", turnId: "own-1" });
+    expect(kept(env)).toEqual([]);
+
+    const met = await setupFixture({
+      extraEnv, sessionOverrides: { resume }, initialChain: [goalRecord("Fly", { met: true })],
+    });
+    await met.session.send({ id: "hi", text: "Hi" }, met.emit);
+    expect(met.requests("thread/goal/clear")).toHaveLength(1);
+    expect(kept(met)).toEqual([]);
+  });
+});
+
+describe("questions the model does not wait on", () => {
+  const card = (env: Awaited<ReturnType<typeof setupFixture>>) =>
+    env.events.flatMap((e) => (e.type === "interactionRequested" ? [e.request] : []))[0]!;
+  const row = (env: Awaited<ReturnType<typeof setupFixture>>) =>
+    env.events.flatMap((e) => (e.type === "itemUpserted" && e.item.t === "tool" ? [e.item] : [])).at(-1)!;
+  const picks = [["Red"], ["It \"pops\""]];
+
+  test("answered while it works, it hears at once", async () => {
+    const env = await setupFixture();
+    const turn = env.session.send({ id: "t", text: "ask and work" }, env.emit);
+    await waitUntil(() => card(env) !== undefined);
+    expect(card(env)).toMatchObject({
+      type: "question",
+      questions: [
+        { prompt: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }], allowOther: true },
+        { prompt: "Why?", options: [], allowOther: true },
       ],
     });
-
-    await env.session.send({ id: "t-status", text: "/goal" }, env.emit);
-    expect(env.notices().at(-1)?.text).toBe("Goal active: Ship v1 cleanly");
-
-    await env.session.send({ id: "t-clear", text: "/goal clear" }, env.emit);
-    expect(env.notices().at(-1)?.text).toBe("Goal cleared: Ship v1 cleanly");
-    const lastRecord = env.storedNotes.at(-1)?.note.attachment as Record<string, unknown>;
-    expect(lastRecord).toMatchObject({
-      condition: "Ship v1 cleanly",
-      met: true,
-      sentinel: true,
+    await env.session.answer!(card(env).id, { type: "question", picks });
+    await turn;
+    expect(env.requests("turn/steer").map((r) => r.params.input[0].text)).toEqual([
+      'Which colour?\nRed\n\nWhy?\nIt "pops"',
+    ]);
+    expect(env.requests("turn/start")).toHaveLength(1);
+    // The app reads the answers from this, as from Claude Code's own.
+    expect(row(env)).toMatchObject({
+      tool: "AskUserQuestion", status: "succeeded",
+      output: 'User has answered your questions: "Which colour?"="Red", "Why?"="It \\"pops\\"".',
     });
+    expect(env.events.filter((e) => "item" in e && "id" in e && e.id === "asked" && e.item?.t !== "tool")).toEqual([]);
   });
 
-  test("cancel() aborts an in-flight goal verification and /goal clear with now:true interrupts an active turn", async () => {
-    const env = await setupFixture({
-      extraEnv: { STALL_GOAL_CHECK: "1" },
-    });
+  test("an explicitly rejected answer arrives once in the next turn", async () => {
+    const env = await setupFixture({ extraEnv: { REJECT_STEER: "1" } });
+    const run = env.session.send({ id: "ask", text: "ask and work" }, env.emit);
+    await waitUntil(() => card(env) !== undefined);
+    await env.session.answer!(card(env).id, { type: "question", picks: [["Blue"], []] });
+    await run;
+    expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["ask and work", "Which colour?\nBlue"]);
+  });
 
-    const goalTurn = env.session.send({ id: "t-stalled", text: "/goal Wait forever" }, env.emit);
-    await waitUntil(() =>
-      env.requests("turn/start").some((r) => String(r.params.threadId).startsWith("aux-")),
-    );
-    await env.session.cancel!();
-    await goalTurn;
-    const ended = env.events.find((e) => e.type === "turnEnded" && e.turnId === "t-stalled");
-    expect((ended as { interrupted: boolean } | undefined)?.interrupted).toBe(true);
+  test("answered once it is done, as its next message", async () => {
+    const env = await setupFixture();
+    const turn = env.session.send({ id: "t", text: "ask" }, env.emit);
+    await waitUntil(() => card(env) !== undefined);
+    await Bun.sleep(40);
+    expect(over(env, "t")).toEqual([]);
+    await env.session.answer!(card(env).id, { type: "question", picks: [["Red"], []] });
+    await turn;
+    expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["ask", "Which colour?\nRed"]);
+    expect(over(env, "t")).toEqual([false]);
+  });
 
-    // Goal is still active after user interrupted; now send /goal clear with now:true while a new turn is stalled.
-    const stalled = env.session.send({ id: "t-stall-main", text: "stall-main-turn" }, env.emit);
-    await waitUntil(() =>
-      env.requests("turn/start").some((r) => r.params.clientUserMessageId === "t-stall-main"),
-    );
-    const clearNow = env.session.send(
-      { id: "t-clear-now", text: "/goal clear", now: true },
-      env.emit,
-    );
-    await Promise.all([stalled, clearNow]);
-    expect(env.notices().at(-1)?.text).toBe("Goal cleared: Wait forever");
+  test("skipped or stopped, nothing is said", async () => {
+    for (const stop of [false, true]) {
+      const env = await setupFixture();
+      const turn = env.session.send({ id: "t", text: "ask" }, env.emit);
+      await waitUntil(() => card(env) !== undefined);
+      await Bun.sleep(40);
+      if (stop) await env.session.cancel!();
+      else await env.session.answer!(card(env).id, { type: "question", picks: [], skipped: true });
+      await turn;
+      expect(row(env).status).toBe("denied");
+      expect(over(env, "t")).toEqual([stop]);
+      await env.session.send({ id: "u", text: "Never mind" }, env.emit);
+      expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["ask", "Never mind"]);
+    }
   });
 });

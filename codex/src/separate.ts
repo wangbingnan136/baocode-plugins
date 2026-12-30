@@ -150,3 +150,12 @@ export function separateArgs(ctx: KernelHostContext, own: string | undefined): s
     return []; // No config.toml, or one Codex itself will complain of.
   }
 }
+
+/** The other way round: a hook's key in the own folder as the user's config.toml has it. */
+export function sharedHookKey(ctx: KernelHostContext, key: string): string {
+  const own = threadsHome(ctx);
+  const shared = own && resolveEffectiveCodexHome(ctx);
+  if (!shared) return key;
+  const root = [own, realpathSync(own)].map((dir) => dir + sep).find((dir) => key.startsWith(dir));
+  return root ? join(realpathSync(shared), key.slice(root.length)) : key;
+}

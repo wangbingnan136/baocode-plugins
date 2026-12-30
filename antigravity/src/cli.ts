@@ -9,6 +9,7 @@ import {
   readFile,
   rename,
   rm,
+  rmdir,
   symlink,
   unlink,
   writeFile,
@@ -330,6 +331,7 @@ async function execCli(opts: {
   environment: Record<string, string>;
   timeoutMs: number;
   timeoutMessage: string;
+  cwd?: string;
   /** Ends it early, as the timeout does. */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
@@ -337,6 +339,7 @@ async function execCli(opts: {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([opts.executable, ...opts.args], {
+      cwd: opts.cwd,
       detached: !isWindowsPlatform(),
       env: {
         ...opts.environment,
@@ -422,6 +425,58 @@ export async function installAgyPlugin(opts: {
       }
     },
   });
+}
+
+/**
+ * What agy's terminal answers to `command` (`/hooks`), as it does without one
+ * too (`-p`), in the project `cwd`. It has no words for where its files are:
+ * it is given a home whose `.gemini` leads to `configDir` and `dataDir`.
+ */
+export async function runAgyCommand(opts: {
+  executable: string;
+  command: string;
+  cwd: string;
+  environment: Record<string, string | undefined>;
+  configDir: string;
+  dataDir: string;
+  isWindows?: boolean;
+}): Promise<string> {
+  const links = [
+    ["config", opts.configDir],
+    ["antigravity-cli", opts.dataDir],
+  ] as const;
+  const gemini = await mkdtemp(path.join(tmpdir(), "baocode-agy-command-"));
+  try {
+    for (const [name, target] of links) {
+      await mkdir(target, { recursive: true });
+      await symlink(target, path.join(gemini, name), opts.isWindows ? "junction" : undefined);
+    }
+    return await withAgyGeminiHome({
+      environment: { ...opts.environment, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", GIT_TERMINAL_PROMPT: "0" },
+      geminiDir: gemini,
+      isWindows: opts.isWindows,
+      action: async (environment) => {
+        const { stdout, stderr, exitCode } = await execCli({
+          executable: opts.executable,
+          args: opts.command === "/agents" ? ["agents"]
+            : opts.command === "/resume" ? ["conversations", "list", "--limit", "30", "--sort", "age"]
+            : opts.command === "/remote-control" ? ["remote-control", "status"]
+            : ["--no-server", "-p", opts.command],
+          cwd: opts.cwd,
+          environment,
+          timeoutMs: 120_000,
+          timeoutMessage: `Antigravity did not answer ${opts.command} in time`,
+        });
+        if (exitCode === 0) return stdout;
+        const said = `${stderr}\n${stdout}`.trim().split("\n");
+        throw new AgyUnavailable((said.find((line) => /^error:/i.test(line)) ?? said[0] ?? "").replace(/^error:\s*/i, "") || `agy failed (${exitCode})`);
+      },
+    });
+  } finally {
+    // The links alone, never what they lead to.
+    for (const [name] of links) await unlink(path.join(gemini, name)).catch(() => {});
+    await rmdir(gemini).catch(() => {});
+  }
 }
 
 export interface RunAgyModelsResult {

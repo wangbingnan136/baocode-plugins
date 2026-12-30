@@ -39,6 +39,7 @@ import {
   stepOutputFilePath,
   subagentTranscriptFilePath,
 } from "../src/subagent_watcher.ts";
+import type { AgyMcpServer } from "../src/mcp_servers.ts";
 import { SwarmWatcher } from "../src/swarm_watcher.ts";
 import * as transportExports from "../src/transport.ts";
 import {
@@ -226,6 +227,10 @@ class FakeAcpTransport implements AgyAcpTransport {
   }
 }
 
+const ownServer = (name: string, more: Partial<AgyMcpServer> = {}): AgyMcpServer => ({
+  name, scope: "plugin", disabled: false, tools: null, switch: { file: "mcp_config.json", key: name }, ...more,
+});
+
 class FakeRuntime implements AgyTransportRuntime {
   readonly started: FakeAcpTransport[] = [];
   readonly deleted: string[] = [];
@@ -243,18 +248,30 @@ class FakeRuntime implements AgyTransportRuntime {
   }
 
   readonly withAddons: (boolean | undefined)[] = [];
-  addonServers: string[] = [];
+  readonly projectMcp: string[][] = [];
+  localNotes?: string[];
+  askAgy?: AgyTransportRuntime["askAgy"];
+  ownServers: AgyMcpServer[] = [];
+  mcpServers(): AgyMcpServer[] {
+    return this.ownServers;
+  }
+  async switchMcpServer(server: AgyMcpServer, enabled: boolean): Promise<void> {
+    server.disabled = !enabled;
+  }
   addonInstructions: string[] = [];
 
   readonly compactAt: (number | null | undefined)[] = [];
   quota?: AgyTransportRuntime["quota"];
   cachedModels?: AgyTransportRuntime["cachedModels"];
   failoverAccount?: AgyTransportRuntime["failoverAccount"];
+  terminalCommand?: AgyTransportRuntime["terminalCommand"];
+  setSetting?: AgyTransportRuntime["setSetting"];
 
   async start(
     _cwd: string,
-    opts?: { addons?: boolean; compactAt?: number | null },
+    opts?: { addons?: boolean; compactAt?: number | null; projectMcp?: string[] },
   ): Promise<AgyAcpTransport> {
+    this.projectMcp.push(opts?.projectMcp ?? []);
     this.withAddons.push(opts?.addons);
     this.compactAt.push(opts?.compactAt);
     const agent = this.makeAgent();
@@ -673,7 +690,6 @@ describe("AgyTransport & plugin integration", () => {
     brainDir = join(root, "brain");
     mkdirSync(cwd, { recursive: true });
     mkdirSync(brainDir, { recursive: true });
-    AgyTransport.resetCachedCommands();
     SwarmWatcher.clearDiskCache();
   });
 
@@ -979,7 +995,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           return { stopReason: "end_turn" };
         }),
     );
-    runtime.addonServers = ["agy-fast_fast"];
+    runtime.ownServers = [ownServer("agy-fast_fast")];
     const { ctx, stream, onStream } = createHostAndSessionCtx({
       root,
       cwd,
@@ -1220,6 +1236,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const init = (await kernel.control("initialize")).response as {
       commands: Array<{ name: string; builtin: boolean; description: string; argumentHint: string }>;
     };
+    expect(init.commands.find((c) => c.name === "goal")).toMatchObject({ subcommands: ["pause", "resume", "edit", "clear"] });
     const deployCmd = init.commands.find((c) => c.name === "deploy");
     expect(deployCmd).toEqual({
       name: "deploy",
@@ -1786,6 +1803,48 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await transport.end();
   });
 
+  test("duplicate host messages never repeat ACP work, but a withdrawn UUID can be sent again", async () => {
+    const wait = deferred<Record<string, unknown>>();
+    const t = terminal((agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("hold")) return wait.promise;
+      return defaultAgent("ok")(agent, method, params);
+    });
+    const write = (uuid: string, text: string, priority = "later") =>
+      t.transport.rawMessage({ type: "user", uuid, priority, message: { role: "user", content: text } });
+    const started = (uuid: string) =>
+      t.stream.filter((m) => m.type === "command_lifecycle" && m.state === "started" && m.command_uuid === uuid);
+    write("held", "hold");
+    write("held", "hold");
+    await waitFor(() => t.told().length > 0);
+    write("later", "withdraw");
+    write("later", "withdraw");
+    expect(await t.transport.rawControl("cancel_async_message", { message_uuid: "later" })).toEqual({ cancelled: true });
+    expect(await t.transport.rawControl("cancel_async_message", { message_uuid: "later" })).toEqual({ cancelled: false });
+    write("add", "join", "next");
+    write("add", "join", "next");
+    expect(started("add")).toHaveLength(1);
+    wait.resolve({ stopReason: "end_turn" });
+    await waitFor(() => t.h.results.length > 0);
+    const turn = { id: "later", text: "now send" };
+    await Promise.all([t.transport.send(turn), t.transport.send(turn)]);
+    write("add", "join");
+    await t.transport.send(turn);
+    expect(started("held")).toHaveLength(1);
+    expect(started("later")).toHaveLength(1);
+    expect(started("add")).toHaveLength(1);
+    expect(t.told()).toHaveLength(3);
+  });
+
+  test("after restart only a new ID can repeat an already recorded user message", async () => {
+    const t = terminal(undefined, {
+      initialChain: [{ type: "user", uuid: "saved", message: { role: "user", content: "again" } }],
+    });
+    await t.transport.send({ id: "saved", text: "again" });
+    expect(t.told()).toHaveLength(0);
+    await t.transport.send({ id: "another", text: "again" });
+    expect(t.told()).toHaveLength(1);
+  });
+
   test("steer, queue while foreground tool runs, cancel_async_message, and interrupt (no sync marker)", async () => {
     const firstPrompt = deferred<Record<string, unknown>>();
     const runtime = new FakeRuntime(
@@ -2246,6 +2305,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           m.input_tokens === 100,
       ),
     ).toBe(true);
+    // ACP cancellation is a notification. A worker can finish normally before it takes effect.
+    const stopChild = () => transport.rawControl("stop_task", { task_id: "toolu_agy_sub_1" });
+    expect(await stopChild()).toEqual({ stopped: true });
+    expect(stream.some((m) => m.subtype === "task_notification" && m.task_id === "toolu_agy_sub_1")).toBe(false);
     appendFileSync(
       subFile,
       `${JSON.stringify({
@@ -2268,6 +2331,9 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       ),
     ).toBe(true);
 
+    expect(await stopChild()).toEqual({ stopped: false });
+    expect(runtime.started[0].requests.filter((r) => r.method === "session/cancel" && r.params.sessionId === convId)).toHaveLength(1);
+
     // MainTranscriptState incremental read & truncation reset.
     const mt = new MainTranscriptState();
     const tmpLog = join(root, "mt.jsonl");
@@ -2284,7 +2350,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(mt.effectiveCheckpoints()).toEqual(["x"]);
   });
 
-  test("Swarm watcher emits swarm_update, stop_task stops worker, restoreSwarm & readSwarmTranscript work", async () => {
+  test("Swarm stop requests target only a working member and wait for its transcript", async () => {
     const swarmId = "agy-swarm-1";
     const workerConv = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
     const swarmDir = join(brainDir, swarmId, ".system_generated", "swarm");
@@ -2307,6 +2373,21 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     );
     const workerLog = join(brainDir, workerConv, ".system_generated", "logs", "transcript.jsonl");
     mkdirSync(dirname(workerLog), { recursive: true });
+    const runtime = new FakeRuntime(
+      () => new FakeAcpTransport(defaultAgent("started", { sessionId: swarmId })),
+      brainDir,
+    );
+    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream);
+    await kernel.send("/swarm build it");
+
+    const worker = () => (stream.findLast((m) => m.subtype === "swarm_update")?.swarm as
+      { members: { name: string; status: string }[] } | undefined)?.members.find((m) => m.name === "coder");
+    const stopWorker = () => transport.rawControl("stop_task", { task_id: "swarm-worker:coder" });
+    await waitFor(() => !!worker());
+    // Only a transcript updated since this ACP process started denotes a live worker.
+    expect(await stopWorker()).toEqual({ stopped: false });
     writeFileSync(
       workerLog,
       `${JSON.stringify({
@@ -2318,27 +2399,25 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       "utf8",
     );
 
-    const runtime = new FakeRuntime(
-      () => new FakeAcpTransport(defaultAgent("started", { sessionId: swarmId })),
-      brainDir,
-    );
-    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
-    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
-    const kernel = new KernelHarness(transport, stream, onStream);
-    await kernel.send("/swarm build it");
-
-    await waitFor(() =>
-      stream.some((m) => m.type === "system" && m.subtype === "swarm_update"),
-    );
+    await waitFor(() => worker()?.status === "working");
+    expect(await transport.rawControl("stop_task", { task_id: "swarm-worker:coordinator" })).toEqual({ stopped: false });
     const stopRes = (
       await kernel.control("stop_task", { task_id: "swarm-worker:coder" })
     ).response as { stopped: boolean };
     expect(stopRes.stopped).toBe(true);
+    expect(worker()?.status).toBe("working");
+    expect(runtime.started[0].requests.some((r) => r.method === "session/cancel" && r.params.sessionId === swarmId)).toBe(false);
     expect(
       runtime.started[0].requests.some(
         (r) => r.method === "session/cancel" && r.params.sessionId === workerConv,
       ),
     ).toBe(true);
+
+    appendFileSync(workerLog, JSON.stringify({
+      step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [], content: "Finished.",
+    }) + "\n");
+    await waitFor(() => worker()?.status === "waiting");
+    expect(await stopWorker()).toEqual({ stopped: false });
 
     const kernelDef = createAntigravityKernel({
       createRuntime: () =>
@@ -6832,6 +6911,13 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await h.send("/goal make pie");
     expect(answers.at(-1)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
     expect(who().slice(3)).toEqual(["claude-opus-5-5:high"]);
+    // So does all that is said until the goal is met or dropped: agy lets nobody hand over.
+    const planned = () => asked.at(-1)!.said.includes("You are the planning model");
+    await h.send("go on");
+    expect(planned()).toBe(false);
+    await h.send("/goal clear");
+    await h.send("make cake");
+    expect(planned()).toBe(true);
     await transport.end();
   });
 
@@ -6929,5 +7015,968 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(await left(OPUS, 200, [`${PLAN}\nBake.`, "work"])).toEqual([]); // The planner's cache is gone by then.
     expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(10); return "Done."; }])).toEqual(["gemini-pro-orchestrator-neon"]);
     expect(await left(own, 0, [async (agent) => { exits(agent); await Bun.sleep(200); return "Done."; }])).toEqual([]);
+  });
+
+  /**
+   * An agy that keeps at a goal as 1.6.5 does: told to go on until its model says
+   * it is over, ten times a turn at most, and rid of it in a fork alone. `replies`
+   * are what the model says; "(wait)" is to be stopped in the middle, "(quota)" has
+   * the account run out. A session taken up again was `left` with a goal.
+   */
+  function goalAgent(replies: string[], host: Parameters<typeof harnessOf>[1] = {}, { resumes = true, left = "" } = {}) {
+    const prompts: [string, string][] = [];
+    const asked: string[] = [];
+    const goals = new Map<string, string>();
+    let [step, sessions] = [0, 0];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      const id = String(params.sessionId);
+      if (/^session\/(new|fork|resume)$/.test(method)) {
+        asked.push(method.slice(8) + (params._meta && method === "session/fork" ? " back" : ""));
+        if (method !== "session/resume") return { sessionId: `agy-${++sessions}` };
+        if (!resumes) throw new Error("no such session");
+        if (left) goals.set(id, left);
+        return {};
+      }
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const said = (params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("");
+      prompts.push([id, said]);
+      const goal = /(?<!\S)\/goal(?!\S)\s*([^]*)/.exec(said);
+      if (goal) goals.set(id, goal[1]!);
+      for (let round = 0; ; round++) {
+        const text = replies.shift() ?? "Done.";
+        if (text === "(quota)") throw new AcpError(429, "RESOURCE_EXHAUSTED: quota hit");
+        agent.say(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++step}` });
+        if (text === "(wait)") {
+          const stops = () => agent.requests.filter((r) => r.method === "session/cancel").length;
+          const before = stops();
+          await waitFor(() => stops() > before);
+          return { stopReason: "cancelled" };
+        }
+        if (/<!-- GOAL_(COMPLETE|CANCELLED) -->/.test(text)) goals.delete(id);
+        if (!goals.has(id) || round === 10) return { stopReason: "end_turn" };
+        const log = join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+        mkdirSync(dirname(log), { recursive: true });
+        appendFileSync(log, `${JSON.stringify({
+          step_index: ++step, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE",
+          content: `<SYSTEM_MESSAGE>\nStop hook blocked termination: You are still working toward the user's goal. Do not stop.\n\nOriginal request: ${goals.get(id)}\n</SYSTEM_MESSAGE>`,
+        })}\n`);
+        await Bun.sleep(15);
+      }
+    }), brainDir);
+    const all = harnessOf(rt, host);
+    /** What the app's bar is told, in the order written. */
+    const told = () => all.storeNotes.filter((n) => n.op === "append" && n.entry.type === "attachment")
+      .map((n) => n.entry.attachment as Record<string, unknown>);
+    return { ...all, rt, prompts, asked, told };
+  }
+  const goalStatus = (condition: string, status: Record<string, unknown>) => ({ type: "goal_status", condition, ...status });
+  const SET = { met: false, sentinel: true };
+  const DROPPED = { met: true, sentinel: true };
+
+  test("a goal is told to the app's bar: set, gone on with, met", async () => {
+    const { h, stream, texts, transport, storeNotes, prompts, told } = goalAgent([
+      "Dough is made.", "In the oven.", "Baked. <!-- GOAL_COMPLETE -->", "You're welcome.",
+    ]);
+    // The app reads what is on record as it hears these words, which it does not show.
+    const read: number[] = [];
+    const emit = transport.ctx.emitStream!;
+    (transport.ctx as { emitStream: typeof emit }).emitStream = (m) => {
+      if ((m.message as { model?: string } | undefined)?.model === "<synthetic>") read.push(told().length);
+      emit(m);
+    };
+    await h.send("/Goal bake a pie");
+    expect(prompts).toEqual([["agy-1", "/goal bake a pie"]]);
+    expect(told()).toEqual([
+      goalStatus("bake a pie", SET),
+      goalStatus("bake a pie", { met: false }),
+      goalStatus("bake a pie", { met: false }),
+      goalStatus("bake a pie", { met: true, durationMs: expect.any(Number) }),
+    ]);
+    expect(read).toEqual([1, 2, 3, 4]);
+    // What the model tells agy by is not for a notification, or a copy.
+    const [ring, reply] = [texts().filter((t) => /^Goal (active|cleared): bake a pie$/.test(t ?? "")), texts().filter((t) => !/^Goal /.test(t ?? ""))];
+    expect(ring).toHaveLength(4);
+    expect(reply).toEqual(["Dough is made.In the oven.Baked."]);
+    // After the message that set it, and before the marker of the turn: a next start finds it over.
+    const order = storeNotes.map(({ entry }) => (entry.attachment as { type: string } | undefined)?.type ?? entry.type);
+    expect(order).toEqual(["user", "goal_status", "goal_status", "goal_status", "assistant", "goal_status", AGY_SYNC_TYPE]);
+
+    await h.send("thanks");
+    expect(prompts.at(-1)).toEqual(["agy-1", "thanks"]);
+    expect(told()).toHaveLength(4);
+    expect(stream.filter((m) => m.type === "result").every((m) => m.subtype === "success")).toBe(true);
+    await transport.end();
+  });
+
+  test("a paused goal is not re-armed until an explicit resume", async () => {
+    const entry = { type: "attachment", uuid: "g", attachment: goalStatus("Wait", { paused: true, met: false }) };
+    const t = goalAgent(["OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
+    await t.h.send("an unrelated question");
+    expect(t.prompts[0]![1]).not.toContain("/goal Wait");
+    await t.h.send("/goal pause");
+    expect(t.prompts).toHaveLength(1);
+    await t.h.send("/goal resume");
+    expect(t.prompts.at(-1)![1]).toContain("/goal Wait");
+    expect(t.told().at(-1)).toMatchObject({ condition: "Wait", met: true });
+  });
+
+  test("a goal stopped goes on with the next message; dropped, agy lets go of it in a fork", async () => {
+    const { h, transport, prompts, asked, told } = goalAgent(["(wait)", "Still at it.", "(wait)", "Hello."]);
+    const stopped = h.send("/goal bake a pie");
+    await waitFor(() => h.stream.some((m) => m.type === "stream_event"));
+    await h.control("interrupt");
+    await stopped;
+    const going = h.send("use apples");
+    await waitFor(() => told().length === 2);
+    expect(prompts.at(-1)![1]).toEndWith("use apples");
+    expect(prompts.at(-1)![1]).not.toContain("/goal");
+
+    // Asked for from the bar, at once: agy would take it for a goal of that name.
+    h.transport.write({ type: "user", uuid: "c", priority: "now", message: { role: "user", content: "/goal clear" } });
+    await going;
+    await waitFor(() => h.results.length === 3);
+    expect(told()).toEqual([goalStatus("bake a pie", SET), goalStatus("bake a pie", { met: false }), goalStatus("bake a pie", DROPPED)]);
+    await h.send("/goal");
+    await h.send("/goal off");
+    expect(prompts).toHaveLength(2);
+    expect(told()).toHaveLength(3);
+
+    expect(asked).toEqual(["new"]);
+    await h.send("hi");
+    expect(asked).toEqual(["new", "fork"]);
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]![0]).toBe("agy-2");
+    expect(prompts[2]![1]).toEndWith("hi");
+    expect(prompts[2]![1]).not.toContain("clear");
+    await transport.end();
+  });
+
+  test("a session without the goal is given it, and what only speaks of one sets none", async () => {
+    const said = (role: string, i: number, text: string) => ({
+      type: role, uuid: `${role}-${i}`, message: { role, id: `msg_claude_${i}`, content: [{ type: "text", text }] },
+    });
+    // Set with another model, or on another account.
+    const chain = [
+      said("user", 0, "/goal bake a pie"),
+      { type: "attachment", uuid: "g", timestamp: "2026-12-30T00:00:00.000Z", attachment: goalStatus("bake a pie", SET) },
+      ...Array.from({ length: 40 }, (_, i) => said(i % 2 ? "user" : "assistant", i + 1, `As /goal says. ${"说".repeat(1_000)}`)),
+    ];
+    const one = goalAgent(["No.", "Yes. <!-- GOAL_COMPLETE -->", "Well."], { initialChain: chain });
+    await one.h.send("go on, what does /goal do?");
+    const [first] = one.prompts;
+    expect(first![1]).toStartWith("/goal bake a pie\n\n");
+    expect(first![1]).toEndWith("go on, what does `/goal` do?");
+    expect(first![1]).toContain("As `/goal` says.");
+    // agy says all of it once more each time it has the model go on.
+    expect(Buffer.byteLength(first![1])).toBeLessThan(25_000);
+    expect(one.told().map(({ met }) => met)).toEqual([false, true]);
+    await one.h.send("why did src/goal.ts and /goal work?");
+    expect(one.prompts.at(-1)![1]).toBe("why did src/goal.ts and `/goal` work?");
+    expect(one.told()).toHaveLength(2);
+    await one.transport.end();
+
+    // An account runs out in the middle: the next one goes on toward it.
+    const two = goalAgent(["Dough.", "(quota)", "Oven.", "Baked. <!-- GOAL_COMPLETE -->"]);
+    two.rt.failoverAccount = async () => ({
+      switched: true, fromAccountId: "a", fromAccount: "a@b.c", toAccountId: "b", toAccount: "b@b.c", toFingerprint: "f2", reason: "quota",
+    }) as never;
+    await two.h.send("/goal bake a pie");
+    expect(two.prompts.map(([session]) => session)).toEqual(["agy-1", "agy-2"]);
+    expect(two.prompts[1]![1]).toMatch(/^\/goal bake a pie\n\n<system-reminder>[^]*Dough\.[^]*Continue\.$/);
+    expect(two.told().at(-1)).toMatchObject({ met: true });
+    await two.transport.end();
+
+    // The same for what is asked of agy on the side: a title, a commit message.
+    const aside: string[] = [];
+    const rt = new FakeRuntime(() => new FakeAcpTransport(agentSaying([["A pie"]], aside)));
+    await runAgyAuxiliaryPrompt(rt, { prompt: "Name this:\n/goal bake a pie" }, new AbortController().signal);
+    expect(aside).toEqual(["Name this:\n`/goal` bake a pie"]);
+  });
+
+  test("a next start knows what agy's session was left with", async () => {
+    const user = { type: "user", uuid: "u1", message: { role: "user", content: "/goal bake a pie" } };
+    const status = (uuid: string, s: Record<string, unknown>) => ({ type: "attachment", uuid, attachment: goalStatus("bake a pie", s) });
+    const reply = { type: "assistant", uuid: "a1", message: { id: "msg_agy_1", role: "assistant", content: [{ type: "text", text: "Hm." }] } };
+    const marker = (type: string, syncedUuid: string) => ({ type, agySessionId: "old", syncedUuid, step: "step-3" });
+    // agy's record of the session, from the goal's earlier rounds: they were told then.
+    const log = join(brainDir, "old", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    const round = { step_index: 2, type: "SYSTEM_MESSAGE", content: "Stop hook blocked termination: You are still working toward the user's goal." };
+    writeFileSync(log, `${JSON.stringify(round)}\n`);
+    const next = async (chain: Record<string, unknown>[], extras: Record<string, unknown>[], opts = {}, first = [] as string[]) => {
+      const { h, transport, prompts, asked, told } = goalAgent([...first, "Yes. <!-- GOAL_COMPLETE -->"], { initialChain: chain, initialExtras: extras }, { left: "bake a pie", ...opts });
+      await transport.prepare();
+      const before = told();
+      await h.send("go on");
+      await transport.end();
+      return { asked, armed: prompts[0]![1].startsWith("/goal bake a pie"), before, then: told().slice(before.length).map(({ met }) => met) };
+    };
+    const active = [user, status("g1", SET), reply];
+    const synced = [marker(AGY_SYNC_TYPE, "a1")];
+    expect(await next(active, synced, {}, ["Not yet."])).toEqual({ asked: ["resume"], armed: false, before: [], then: [false, true] });
+    // agy has it no more: gone, or another account's.
+    expect(await next(active, synced, { resumes: false })).toMatchObject({ asked: ["resume", "new"], armed: true });
+    // Dropped, or met with another model, since agy was last in it.
+    expect(await next([...active, status("g2", DROPPED)], synced)).toMatchObject({ asked: ["fork"], armed: false });
+    // The app went away in the middle of the turn that set it: agy may have it or not.
+    const cut = [{ ...reply, uuid: "a0" }, ...active];
+    expect(await next(cut, [marker(AGY_SYNC_TYPE, "a0")])).toMatchObject({ asked: ["resume"], armed: true });
+    expect(await next([...cut, status("g2", DROPPED)], [marker(AGY_SYNC_TYPE, "a0")])).toMatchObject({ asked: ["fork"], armed: false });
+    // Gone back in, agy's session is forked and the goal is the conversation's still...
+    expect(await next(active, [...synced, marker("antigravity-fork", "a1")])).toMatchObject({ asked: ["fork back"], armed: true, before: [] });
+    // ...but one forked in the app, to ask something beside it, leaves it to the first.
+    expect(await next(active, [marker("antigravity-fork", "a1")])).toEqual({
+      asked: ["fork back"], armed: false, before: [goalStatus("bake a pie", DROPPED)], then: [],
+    });
+  });
+
+  test("going back tells the app the goal as it stood there", async () => {
+    const { h, transport, prompts, told } = goalAgent(["Hi.", "Dough.", "(wait)", "(wait)", "Baked. <!-- GOAL_COMPLETE -->"]);
+    const back = (uuid: string) => h.control("rewind_conversation", { target_message_uuid: uuid });
+    await h.send("hello", { uuid: "u1" });
+    for (const [uuid, text] of [["u2", "/goal bake a pie"], ["u3", "go on"]] as const) {
+      const n = prompts.length;
+      const stopped = h.send(text, { uuid });
+      await waitFor(() => prompts.length > n && told().length === 2);
+      await h.control("interrupt");
+      await stopped;
+    }
+    // Back in the middle of it: agy goes on in a fork, which has no goal.
+    await back("u3");
+    await h.send("go on, with apples", { uuid: "u4" });
+    expect(prompts.at(-1)![1]).toStartWith("/goal bake a pie\n\n");
+    expect(told().at(-1)).toMatchObject({ met: true });
+
+    await back("u4");
+    expect(told().at(-1)).toEqual(goalStatus("bake a pie", SET));
+    await back("u2");
+    expect(told().at(-1)).toEqual(goalStatus("bake a pie", DROPPED));
+    await h.send("never mind", { uuid: "u5" });
+    expect(prompts.at(-1)![1]).toBe("never mind");
+    await transport.end();
+  });
+
+  test("a goal outlives a compaction, and nothing is asked of an idle conversation that has one", async () => {
+    const { h, transport, said, storeNotes, rested } = leftIdle({ ...WARM, keepWarmPings: 1, idleCompactTokens: 0 });
+    await h.send("/goal bake a pie");
+    await rested();
+    await h.send("/compact");
+    await rested();
+    expect(said).toEqual(["/goal bake a pie", "/compact"]);
+    await h.send("/goal clear");
+    expect(storeNotes.findLast((n) => n.entry.type === "attachment")!.entry.attachment).toEqual(goalStatus("bake a pie", DROPPED));
+    await h.send("and now?");
+    await rested();
+    expect(said.slice(2)).toEqual([expect.stringMatching(/and now\?$/), "(warm)"]);
+    await transport.end();
+  });
+
+  // --- What agy leaves running (see tasks.ts) ---------------------------------
+
+  /** A conversation whose agy starts `calls` when asked anything, each as the task of its number, and ends as told. */
+  const tasks = (calls: Record<string, unknown>[], onRequest: FakeAgentHandler = () => undefined) => {
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    writeFileSync(log, "");
+    const fileOf = (n: number) => join(root, `task-${n}.log`);
+    let step = 0;
+    const say = (agent: FakeAcpTransport, n: number, status: string) =>
+      agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: `c${n}`, status });
+    const runtime = new FakeRuntime(() => Object.assign(new FakeAcpTransport(async (agent, method, params) => {
+      const own = await onRequest(agent, method, params);
+      if (own !== undefined) return own;
+      if (method !== "session/prompt" || step > 0) return defaultAgent("ok")(agent, method, params);
+      const note = (entry: Record<string, unknown>) => appendFileSync(log, `${JSON.stringify({ step_index: step++, ...entry })}\n`);
+      note({ type: "PLANNER_RESPONSE", status: "DONE", tool_calls: calls.map(({ name, rawInput }) => ({ name, args: rawInput })) });
+      calls.forEach((call, n) => {
+        agent.say("agy-1", { sessionUpdate: "tool_call", toolCallId: `c${n}`, kind: call.name === "run_command" ? "execute" : "other", status: "in_progress", ...call });
+        note({ type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: agy-1/task-${n}\nTask logs are available at: ${pathToFileURL(fileOf(n)).href}\n` });
+      });
+      await Bun.sleep(60);
+      return defaultAgent("ok")(agent, method, params);
+    }), { pid: process.pid }), brainDir);
+    const { ctx, stream, store, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    const of = (subtype: string) => stream.filter((m) => m.subtype === subtype);
+    return {
+      runtime, stream, store, transport, fileOf, say, of,
+      h: new KernelHarness(transport, stream, onStream),
+      stop: async (n: number, h: KernelHarness) => {
+        const task_id = of("task_started").find((m) => m.tool_use_id === `toolu_agy_c${n}`)!.task_id;
+        return (await h.control("stop_task", { task_id })).response as { stopped: boolean };
+      },
+      asked: () => runtime.started[0].requests.filter((r) => r.method === "session/prompt").map((r) => JSON.stringify(r.params.prompt)),
+    };
+  };
+  const CRON = { name: "schedule", rawInput: { CronExpression: "*/5 * * * *", IsDaemon: true, Prompt: "ding" } };
+
+  test("a standing schedule is a task of the conversation, not a step that failed", async () => {
+    let calledOff = 0;
+    const t = tasks([CRON], (agent, method) => {
+      if (method !== "session/cancel") return undefined;
+      calledOff++;
+      t.say(agent, 0, "failed");
+      t.say(agent, 0, "completed");
+      return {};
+    });
+    await t.h.send("every five minutes");
+    // So the app keeps the process, whatever conversation it shows, and lists it.
+    expect(t.of("task_started")).toMatchObject([{ task_type: "local_schedule", description: "*/5 * * * * · ding", is_backgrounded: true }]);
+    expect(t.of("task_started")[0]).not.toHaveProperty("stoppable");
+    const results = t.store.chain.flatMap((e) => ((e.message as { content: { type: string }[] }).content ?? []).filter((b) => b.type === "tool_result"));
+    expect(results).toMatchObject([{ content: expect.stringMatching(/^Scheduled in the background with ID: /) }]);
+    expect(results[0]).not.toHaveProperty("is_error");
+    expect(t.of("task_notification")).toEqual([]);
+
+    // All there is: agy ends it when called off, which costs nothing. The model hears why with the next message.
+    expect(await t.stop(0, t.h)).toEqual({ stopped: true });
+    await waitFor(() => t.of("task_notification").length > 0);
+    expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c0", status: "stopped" }]);
+    expect(calledOff).toBe(1);
+    await t.h.send("go on");
+    await t.h.send("and on");
+    expect(t.asked().map((p) => p.includes("The user stopped your background task"))).toEqual([false, true, false]);
+    expect(await t.stop(0, t.h)).toEqual({ stopped: false });
+  });
+
+  test("of several tasks one is stopped alone: a timer by asking agy for it", async () => {
+    const t = tasks([CRON, { name: "schedule", rawInput: { DurationSeconds: 900, Prompt: "dong" } }], (agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("agy-1/task-1")) t.say(agent, 1, "completed");
+      return undefined;
+    });
+    await t.h.send("two timers");
+    expect(t.of("task_started")).toHaveLength(2);
+    expect(await t.stop(1, t.h)).toEqual({ stopped: true });
+    expect(t.asked()[1]).toContain('Action \\"kill\\"');
+    expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
+    expect(t.runtime.started[0].requests.some((r) => r.method === "session/cancel")).toBe(false);
+  });
+
+  test("a stop without a matching completion remains retryable, and a late reply is not enough", async () => {
+    let requests = 0;
+    const t = tasks([CRON, CRON], (agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("agy-1/task-1") && ++requests === 2) {
+        t.say(agent, 1, "completed");
+      }
+      return undefined;
+    });
+    await t.h.send("two timers");
+    expect(await t.stop(1, t.h)).toEqual({ stopped: false });
+    expect(t.of("task_notification")).toHaveLength(0);
+    expect(await t.stop(1, t.h)).toEqual({ stopped: true });
+    expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
+  });
+
+  test.skipIf(process.platform === "win32")("a single matching command stops by process, identical ones require a task ID", async () => {
+    const command = "sleep 31 && echo never";
+    const task = { name: "run_command", rawInput: { CommandLine: command, IsDaemon: true } };
+    const t = tasks([task]);
+    const spawn = () => Bun.spawn(["sh", "-c", command], { detached: true, stdout: "ignore" });
+    const p = spawn();
+    void p.exited.then(() => t.say(t.runtime.started[0], 0, "failed"));
+    try {
+      await t.h.send("start one");
+      await waitFor(() => t.of("task_started").length === 1);
+      expect(await t.stop(0, t.h)).toEqual({ stopped: true });
+      expect(p.signalCode).toBe("SIGTERM");
+      expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c0", status: "stopped" }]);
+    } finally {
+      if (p.exitCode === null && p.signalCode === null) process.kill(-p.pid, "SIGKILL");
+    }
+    const both = tasks([task, task], (agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("agy-1/task-1")) both.say(agent, 1, "completed");
+      return undefined;
+    });
+    await both.h.send("start both");
+    expect(await both.stop(1, both.h)).toEqual({ stopped: true });
+    expect(both.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
+  });
+
+  test("a workflow tells its phases and agents as it goes, and ends", async () => {
+    const [one, two] = ["516c08ca-9984-4307-afe6-d89b4d5446cd", "36d0290c-f7c8-47c7-af1c-4544c7e737ed"];
+    const t = tasks([{ name: "run_workflow", rawInput: { Description: "Review", Script: "phase('Read')" } }]);
+    await t.h.send("/run-workflow review");
+    expect(t.of("task_started")).toMatchObject([{ task_type: "local_workflow", description: "Review" }]);
+    const last = () => t.of("task_progress").at(-1) as { description: string; workflow_progress: Record<string, unknown>[] } | undefined;
+    writeFileSync(t.fileOf(0), `- [phase] Read\n- two files\n- [agent:self] left: running (${one})\n`);
+    await waitFor(() => last()?.workflow_progress.length === 1);
+    expect(last()).toMatchObject({ description: "Read · 0/1", workflow_progress: [{ type: "workflow_agent", label: "left", state: "running", phaseTitle: "Read" }] });
+    writeFileSync(t.fileOf(0), `- [phase] Read\n- two files\n- [agent:self] left: done (${one}): "fine"\n- [phase] Check\n- [agent:self] right: error (${two}): no answer\n`);
+    t.say(t.runtime.started[0], 0, "completed");
+    await waitFor(() => t.of("task_notification").length > 0);
+    expect(last()).toMatchObject({ description: "Check · 2/2", workflow_progress: [{ state: "done", resultPreview: '"fine"' }, { state: "error", error: "no answer", phaseTitle: "Check" }] });
+    expect(t.of("task_notification")).toMatchObject([{ status: "completed", summary: "[phase] Read\ntwo files\n[phase] Check" }]);
+    expect((t.of("task_notification")[0].usage as { duration_ms: number }).duration_ms).toBeGreaterThan(0);
+  });
+
+  test("a process that ends takes its tasks with it", async () => {
+    const t = tasks([CRON]);
+    await t.h.send("every five minutes");
+    t.runtime.started[0].close(1);
+    await waitFor(() => t.of("task_notification").length > 0);
+    expect(t.of("task_notification")).toMatchObject([{ status: "stopped" }]);
+  });
+
+  // --- The commands of agy's terminal (see terminal_commands.ts) --------------
+
+  const terminal = (handler: FakeAgentHandler = defaultAgent("ok"), opts: Partial<Parameters<typeof createHostAndSessionCtx>[0]> = {}) => {
+    let sessions = 0;
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) =>
+      method === "session/new" ? { sessionId: `agy-${++sessions}` } : handler(agent, method, params)), brainDir);
+    const asked: [string, string][] = [];
+    runtime.terminalCommand = async (command, at) => {
+      asked.push([command, at]);
+      if (command.endsWith("nothing")) throw new Error("no such plugin");
+      return "mine\tenabled\tPreToolUse\n";
+    };
+    const { ctx, stream, store, onStream } = createHostAndSessionCtx({ root, cwd, ...opts });
+    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    const texts = (m: { message?: unknown }) => ((m.message as { content?: { text?: string }[] })?.content ?? []).map((b) => b.text ?? "").join("");
+    return {
+      runtime, stream, store, transport, asked,
+      h: new KernelHarness(transport, stream, onStream),
+      said: () => texts(stream.findLast((m) => m.type === "assistant")!),
+      requests: (method: string) => runtime.started.flatMap((a) => a.requests).filter((r) => r.method === method).map((r) => r.params),
+      told: () => runtime.started.flatMap((a) => a.requests).filter((r) => r.method === "session/prompt").map((r) => JSON.stringify(r.params.prompt)),
+    };
+  };
+
+  function offlineAgy() {
+    const calls: string[][] = [], listed: boolean[] = [];
+    const endpoint = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("models")) return Response.json({ models: [{ name: "models/gemini-4-neon" }] });
+        if (!url.pathname.includes("enerateContent")) return Response.json({});
+        const params = await req.json() as { systemInstruction?: unknown; contents?: { parts?: { inlineData?: { mimeType: string } }[] }[] };
+        listed.push(JSON.stringify(params.systemInstruction)?.includes("fixture_slow_echo") ?? false);
+        calls.push((params.contents ?? []).flatMap((c) => (c.parts ?? []).flatMap((p) => p.inlineData?.mimeType ?? [])));
+        const reply = {
+          candidates: [{ content: { role: "model", parts: [{ text: "Local reply." }] }, finishReason: "STOP", index: 0 }],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 8, totalTokenCount: 23 },
+        };
+        return new Response("data: " + JSON.stringify(reply) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd, model: "gemini-4-neon" });
+    const off = "http://127.0.0.1:1";
+    Object.assign(host.env, { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", NO_PROXY: "127.0.0.1,localhost", HTTPS_PROXY: off, HTTP_PROXY: off });
+    const runtime = new AgyRuntimeManager(host, {
+      autoWarm: false, adoptLegacy: false, apiKey: crypto.randomUUID(), authMode: "apiKey",
+      apiBaseUrl: "http://127.0.0.1:" + endpoint.port, binaryPath: process.env.BAOCODE_AGY_TEST_BINARY,
+      release: { latest: async () => { throw new Error("Offline"); } } as never,
+    });
+    const transport = new AgyTransport(ctx, { runtime, brainDir: runtime.brainDir });
+    const h = new KernelHarness(transport, stream, onStream);
+    const close = async () => {
+      await transport.end();
+      await runtime.stopAll();
+      await endpoint.stop(true);
+    };
+    return { h, runtime, stream, calls, listed, close };
+  }
+
+  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: slow project MCP is present on the first prompt and first resume", async () => {
+    const { h, listed, close } = offlineAgy();
+    try {
+      const tool = join(root, "slow.ts"), starts = join(root, "starts");
+      writeFileSync(tool, `
+        for await (const line of console) {
+          const { id, method, params } = JSON.parse(line);
+          if (id == null) continue;
+          if (method === "initialize") {
+            require("node:fs").appendFileSync(${JSON.stringify(starts)}, "1");
+            await Bun.sleep(350);
+          }
+          const result = method === "initialize"
+            ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } }
+            : { tools: [{ name: "fixture_slow_echo", description: "Slow", inputSchema: { type: "object", properties: {} } }] };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }`);
+      const file = join(cwd, ".agents", "mcp_config.json");
+      mkdirSync(dirname(file), { recursive: true });
+      const original = JSON.stringify({ mcpServers: { slow: { command: process.execPath, args: [tool] } } });
+      writeFileSync(file, original);
+      await h.send("first");
+      expect(listed).toEqual([true]);
+      expect(readFileSync(starts, "utf8")).toBe("1");
+      const checkCatalog = async () => {
+        expect((await h.control("mcp_status")).response).toMatchObject({
+          mcpServers: [{ name: "slow", scope: "project", status: "connected", tools: [{ name: "fixture_slow_echo" }] }],
+        });
+      };
+      await checkCatalog();
+      for (const enabled of [false, true]) {
+        expect((await h.control("mcp_toggle", { serverName: "slow", enabled })).subtype).toBe("success");
+      }
+      await checkCatalog();
+      expect(listed).toEqual([true]);
+      await h.send("next");
+      expect(listed).toEqual([true, true]);
+      expect(readFileSync(starts, "utf8")).toBe("11");
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: local commands, personal plugin, target media and status", async () => {
+    const { h, runtime, stream, calls, close } = offlineAgy();
+    const plugin = join(root, "local-test");
+    mkdirSync(plugin);
+    writeFileSync(join(plugin, "plugin.json"), JSON.stringify({ name: "fixture-demo", description: "local test", version: "1.0.0" }));
+    const file = join(runtime.root, "addons", "config", "plugins", "fixture-demo", "plugin.json");
+    const agents = join(runtime.root, "addons", "config", "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "local-audit.md"), "---\nname: local-audit\ndescription: local test\n---\nAnswer briefly.");
+    try {
+      expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
+      writeFileSync(join(cwd, "工作.txt"), "not tracked");
+      await h.send("Hi");
+      expect(calls.length).toBeGreaterThan(0);
+      const n = calls.length;
+      for (const cmd of ["/help", "/diff", "/agents", "/resume", "/tasks", "/model", "/permissions", "/context", "/mcp", "/usage"]) {
+        expect((await h.send(cmd)).is_error).toBe(false);
+      }
+      expect(JSON.stringify(stream)).toContain("工作.txt");
+      expect(JSON.stringify(stream)).toContain("local-audit");
+      expect((await h.send("/config useG1Credits yes")).is_error).toBe(true);
+      expect((await h.send("/config showTips false")).is_error).toBe(false);
+      expect((await h.send("/plugin install " + plugin)).is_error).toBe(false);
+      await h.send("/plugin list");
+      expect(existsSync(file)).toBe(true);
+      expect(calls).toHaveLength(n);
+      writeFileSync(join(cwd, "clip.wav"), Buffer.alloc(64, 2));
+      writeFileSync(join(cwd, "录音.wav"), Buffer.alloc(64, 2));
+      await h.send("mail@clip.wav");
+      expect(calls.slice(n).flat()).toHaveLength(0);
+      await h.send("听 @录音.wav");
+      expect(calls.slice(n).flat()).toContain("audio/wav");
+    } finally {
+      await close();
+    }
+  }, 60_000);
+
+  test("unsupported terminal menus do not become messages or take over custom skills", async () => {
+    const t = terminal((agent, method, params) => {
+      if (method === "session/prompt") {
+        agent.say(String(params.sessionId), {
+          sessionUpdate: "available_commands_update",
+          availableCommands: ["usage", "swarm", "plan", "compact", "goal", "learn", "browser", "grill-me",
+            "agy-customizations", "antigravity-guide", "run-workflow"].map((name) => ({ name, description: name })),
+        });
+      }
+      return defaultAgent("ok")(agent, method, params);
+    });
+    await t.h.send("start");
+    const update = t.stream.findLast((m) => m.subtype === "commands_changed");
+    expect(update?.commands).toContainEqual(expect.objectContaining({ name: "goal", subcommands: ["pause", "resume", "edit", "clear"] }));
+    const words = "btw clear config diff effort exit fork help mcp model permissions plan plugin resume rewind add-dir agents artifact detach hooks open skills tasks boost credentials projects remote-control teamwork changelog context copy credits feedback keybindings logout migrate-agent-settings rename statusline theme thinking title voice new settings quit branch plugins switch conversation undo creds quota";
+    for (const word of words.split(" ")) await t.h.send("/" + word);
+    expect(t.told()).toHaveLength(1);
+    await t.h.send("/usage");
+    expect(t.told()).toHaveLength(2);
+  });
+
+  test("local menu commands never reach a model and model changes use the ACP session", async () => {
+    const t = terminal();
+    t.runtime.cachedModels = [{ id: "local", label: "Local", efforts: ["low", "high"] }];
+    await t.h.send("hello");
+    for (const command of ["/help", "/agents", "/tasks", "/model", "/model local", "/effort high", "/permissions",
+      "/mcp", "/context", "/voice", "/projects", "/diff", "/logout", "/usage", "/artifact"]) {
+      await t.h.send(command);
+    }
+    expect(t.told()).toHaveLength(1);
+    expect(t.requests("session/set_config_option")).toEqual(expect.arrayContaining([
+      expect.objectContaining({configId:"model",value:"local"}),
+      expect.objectContaining({configId:"thought_level",value:"high"}),
+    ]));
+    expect((await t.h.send("/effort unavailable")).is_error).toBe(true);
+    const bot = terminal(undefined, { approvesAll: true });
+    expect((await bot.h.send("/plugin install anything")).is_error).toBe(true);
+    expect(bot.asked).toEqual([]);
+    expect(bot.told()).toEqual([]);
+  });
+
+  test("agy's terminal commands are in the menu, and what it answers without a model shows in the chat alone", async () => {
+    const t = terminal();
+    const { commands } = (await t.h.control("initialize")).response as { commands: { name: string; builtin: boolean }[] };
+    expect(commands.filter((c) => c.builtin).map((c) => c.name)).toEqual(expect.arrayContaining(["clear", "add-dir", "hooks", "skills", "plugin", "credits"]));
+
+    const first = await t.h.send("/hooks");
+    expect(first).toMatchObject({ subtype: "success", usage: { input_tokens: 0 } });
+    expect(t.said()).toBe("- **mine** · enabled · PreToolUse");
+    await t.h.send("/plugins");
+    expect((await t.h.send("/plugin install nothing")).is_error).toBe(true);
+    expect(t.said()).toBe("`/plugin install nothing`: no such plugin");
+    expect(t.asked).toEqual([["/hooks", cwd], ["/plugin list", cwd], ["/plugin install nothing", cwd]]);
+    expect(t.runtime.started).toHaveLength(0);
+
+    // The app tells the model of a conversation so far what it has not seen: of these there is nothing to tell.
+    await t.h.send("hello", { _handoff: { syncedUuid: null, reminder: "<system-reminder>/hooks mine enabled</system-reminder>" } });
+    expect(t.told()).toEqual([JSON.stringify([{ type: "text", text: "hello" }])]);
+  });
+
+  test("/clear begins again with nothing, and nothing of before is told", async () => {
+    const t = terminal();
+    await t.h.send("/goal say the word RAMBUTAN");
+    await t.h.send("/new");
+    expect(t.store.chain.findLast((e) => e.type === "attachment")?.attachment).toMatchObject({ type: "goal_status", met: true });
+    expect(t.said()).toContain("The context is empty");
+    expect(t.stream.findLast((m) => m.subtype === "context_usage")).toMatchObject({ usage: { totalTokens: 0 } });
+    expect(t.store.chain.find((e) => e.subtype === "compact_boundary")).toMatchObject({ parentUuid: null, compactMetadata: { trigger: "clear" } });
+    await t.h.send("which word?");
+    await t.h.send("sure?");
+    expect(t.told().map((p) => p.includes("RAMBUTAN"))).toEqual([true, false, false]);
+    expect(t.requests("session/prompt").map((p) => p.sessionId)).toEqual(["agy-1", "agy-2", "agy-2"]);
+  });
+
+  test("/skills reload has agy read them anew", async () => {
+    const t = terminal();
+    await t.h.send("hi");
+    await t.h.send("/skills");
+    expect(t.runtime.started[0].ended).toBe(false);
+    await t.h.send("/skills reload");
+    expect(t.runtime.started[0].ended).toBe(true);
+    expect(t.asked).toEqual([["/skills", cwd], ["/skills", cwd]]);
+  });
+
+  test("/config changes a setting of agy's, for its next start", async () => {
+    const t = terminal();
+    const set: [string, unknown][] = [];
+    const values = new Map<string, unknown>([["agentMode", "auto"], ["colorScheme", "terminal"], ["useG1Credits", false]]);
+    t.runtime.terminalCommand = async () => Array.from(values, ([k, v]) => k + "\t" + v).join("\n");
+    t.runtime.setSetting = async (key, value) => {
+      set.push([key, value]);
+      values.set(key, value);
+    };
+    await t.h.send("hi");
+    await t.h.send("/config useG1Credits true");
+    expect(t.said()).toBe("- **useG1Credits** · true");
+    expect(t.runtime.started[0].ended).toBe(true);
+    await t.h.send("/settings colorScheme tokyo night");
+    await t.h.send("/config useG1Credits");
+    expect(t.said()).toBe("- **useG1Credits** · true");
+    expect((await t.h.send("/config useG1Credits yes")).is_error).toBe(true);
+    await t.h.send("/config useG2Credits true");
+    expect(t.said()).toContain("No such setting: `useG2Credits`");
+    expect(set).toEqual([["useG1Credits", true], ["colorScheme", "tokyo night"]]);
+  });
+
+  test("/add-dir gives the conversation another folder from its next message on", async () => {
+    const other = join(root, "other");
+    mkdirSync(other);
+    const t = terminal();
+    await t.h.send("hi");
+    await t.h.send("/add-dir ../nowhere");
+    expect(t.said()).toContain("No such folder");
+    await t.h.send('/add-dir "../other"');
+    expect(t.said()).toBe(`Added to the workspace: \`${other}\`.`);
+    await t.h.send("go on");
+    expect(t.requests("session/new")[0]).not.toHaveProperty("additionalDirectories");
+    expect(t.requests("session/resume")).toMatchObject([{ sessionId: "agy-1", additionalDirectories: [other] }]);
+  });
+
+  test("/rename and /artifact; and one typed while agy works waits for its turn", async () => {
+    const release = deferred<void>();
+    const t = terminal(async (agent, method, params) => {
+      if (method === "session/prompt") await release.promise;
+      return defaultAgent("ok")(agent, method, params);
+    });
+    const working = t.h.send("work");
+    await waitFor(() => t.told().length === 1);
+    t.transport.write({ type: "user", uuid: "q1", priority: "now", message: { role: "user", content: "/rename Pears" } });
+    await Bun.sleep(30);
+    expect(t.told()).toHaveLength(1);
+    release.resolve();
+    await working;
+    await waitFor(() => t.h.results.length === 2);
+    expect(t.stream.find((m) => m.subtype === "session_title_changed")).toMatchObject({ title: "Pears" });
+    expect(t.said()).toBe("Renamed to “Pears”.");
+
+    await t.h.send("/artifact");
+    expect(t.said()).toBe("Nothing here yet.");
+    for (const name of ["plan.md", "plan.md.metadata.json", "scratch/x.py", ".system_generated/logs/t.jsonl", "shots/a.png"]) {
+      mkdirSync(dirname(join(brainDir, "agy-1", name)), { recursive: true });
+      writeFileSync(join(brainDir, "agy-1", name), "x");
+    }
+    await t.h.send("/artifact");
+    expect(t.said().split("\n").sort()).toEqual([`- [a.png](<${join(brainDir, "agy-1", "shots/a.png")}>)`, `- [plan.md](<${join(brainDir, "agy-1", "plan.md")}>)`]);
+  });
+
+  test("agy's own word goes, once it takes one of them over ACP itself", async () => {
+    const t = terminal((agent, method, params) => {
+      if (method === "session/prompt") agent.say(String(params.sessionId), { sessionUpdate: "available_commands_update", availableCommands: [{ name: "hooks", description: "Its own" }] });
+      return defaultAgent("ok")(agent, method, params);
+    });
+    await t.h.send("hi");
+    await t.h.send("/hooks");
+    expect(t.asked).toEqual([]);
+    expect(t.told()[1]).toContain("/hooks");
+
+    // The next chat has not told us it handles /hooks via ACP.
+    const other = terminal(undefined, { sessionId: "87654321-1111-2222-3333-444444444444" });
+    await other.h.send("/hooks");
+    expect(other.asked).toEqual([["/hooks", cwd]]);
+    expect(other.told()).toHaveLength(0);
+
+    t.runtime.started[0].say("agy-1", { sessionUpdate: "available_commands_update", availableCommands: [] });
+    await t.h.send("/hooks");
+    expect(t.asked).toEqual([["/hooks", cwd]]);
+    expect(t.told()).toHaveLength(2);
+  });
+
+  // --- Videos and recordings (see media.ts) -----------------------------------
+
+  test("a video the message names goes with it for the model to watch, and is not kept on record", async () => {
+    writeFileSync(join(cwd, "clip.mp4"), "moving");
+    const t = terminal();
+    await t.h.send("what is in @clip.mp4?");
+    const [first] = t.requests("session/prompt").map((p) => p.prompt as Record<string, unknown>[]);
+    const blob = Buffer.from("moving").toString("base64");
+    expect(first).toEqual([
+      { type: "text", text: expect.stringContaining("@clip.mp4, attached by the user") },
+      { type: "resource", resource: { uri: pathToFileURL(join(cwd, "clip.mp4")).href, mimeType: "video/mp4", blob } },
+      { type: "text", text: "what is in @clip.mp4?" },
+    ]);
+    expect(JSON.stringify(t.store)).not.toContain(blob);
+    await t.h.send("and now?");
+    expect(t.told()[1]).not.toContain(blob); // agy has it.
+
+    for (const opts of [
+      { mcpServers: [{ name: "remote", type: "http" as const, url: "http://127.0.0.1:1" }] },
+      { brief: { files: [], skills: [], ownPrompt: true } },
+      { approvesAll: true },
+    ]) {
+      const other = terminal(undefined, opts);
+      await other.h.send("see @clip.mp4");
+      expect(other.told()[0]).not.toContain(blob);
+    }
+
+    // Claude cannot watch one, nor can a file of another machine be read here.
+    const claude = terminal(undefined, { model: "claude-sonnet-5-5" });
+    await claude.h.send("what is in @clip.mp4?");
+    expect(claude.told()[0]).not.toContain(blob);
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    ctx.workspace = { folders: [], tools: [] };
+    const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent("ok")));
+    await new KernelHarness(new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS }), stream, onStream).send("what is in @clip.mp4?");
+    expect(JSON.stringify(runtime.started[0].requests)).not.toContain(blob);
+  });
+
+  test("one sent while agy works waits for a turn of its own, as it has to be got ready", async () => {
+    writeFileSync(join(cwd, "memo.m4a"), "spoken");
+    const release = deferred<void>();
+    const t = terminal(async (agent, method, params) => {
+      if (method === "session/prompt") await release.promise;
+      return defaultAgent("ok")(agent, method, params);
+    });
+    const working = t.h.send("work");
+    await waitFor(() => t.told().length === 1);
+    t.transport.write({ type: "user", uuid: "q1", priority: "now", message: { role: "user", content: "listen: @memo.m4a" } });
+    await Bun.sleep(30);
+    expect(t.told()).toHaveLength(1);
+    release.resolve();
+    await working;
+    await waitFor(() => t.told().length === 2);
+    expect((t.requests("session/prompt")[1].prompt as Record<string, unknown>[])[1]).toEqual({ type: "audio", mimeType: "audio/mp4", data: Buffer.from("spoken").toString("base64") });
+  });
+
+  // --- MCP servers and Auto mode ---------------------------------------------
+
+  /** A conversation with agy's own servers `names`, whose agy answers for them as told. */
+  const mcp = (names: string[], opts: Parameters<typeof terminal>[1] = {}) => {
+    const t = terminal(undefined, opts);
+    t.runtime.ownServers = names.map((name) => ownServer(name));
+    const states: Record<string, Record<string, unknown>> = {};
+    const rpc: [string, object][] = [];
+    const makeAgent = (t.runtime as unknown as { makeAgent: () => FakeAcpTransport }).makeAgent;
+    (t.runtime as unknown as { makeAgent: () => FakeAcpTransport }).makeAgent = () => Object.assign(makeAgent(), { pid: 77 });
+    t.runtime.askAgy = async (pid, method, body) => {
+      expect(pid).toBe(77);
+      if (method === "GetMcpServerStates") return { states: Object.entries(states).map(([serverName, state]) => ({ spec: { serverName }, ...state })) };
+      rpc.push([method, body]);
+      if (method === "StartMcpOAuthSignIn") return { authUrl: "https://example.com/authorize", mode: "PLUGIN_AUTH_SIGN_IN_MODE_PASTE" };
+      if (JSON.stringify(body).includes("wrong")) throw new Error("no such code");
+      return {};
+    };
+    const status = async () => {
+      const { mcpServers } = (await t.h.control("mcp_status")).response as { mcpServers: { name: string; status: string; error?: string; tools: { name: string }[] }[] };
+      return Object.fromEntries(mcpServers.map((s) => [s.name, [s.status, s.error, ...s.tools.map((tool) => tool.name)].filter(Boolean).join(" ")]));
+    };
+    return { ...t, states, rpc, status };
+  };
+
+  test("agy's own MCP servers are listed as it has them, switched and started anew; the app's own are heard of again", async () => {
+    const mine = { name: "docs", type: "http" as const, url: "http://127.0.0.1:1/docs" };
+    const t = mcp(["pp_good", "pp_bad", "pp_late"], { mcpServers: [mine] });
+    t.runtime.ownServers[0].tools = ["ping"];
+    expect(await t.status()).toEqual({ pp_good: "connected ping", pp_bad: "pending", pp_late: "pending" }); // No agy yet: as last heard.
+    await t.h.send("hi");
+    Object.assign(t.states, { pp_good: { status: "MCP_SERVER_STATUS_READY" }, pp_bad: { status: "MCP_SERVER_STATUS_ERROR", error: "no such program" }, docs: {} });
+    expect(await t.status()).toEqual({ pp_good: "connected ping", pp_bad: "failed no such program", pp_late: "pending" });
+    expect((await t.h.control("mcp_reconnect", { serverName: "pp_bad" })).subtype).toBe("success");
+    expect(t.rpc).toEqual([["RefreshMcpServers", { serverName: "pp_bad" }]]);
+    expect(t.runtime.started[0].ended).toBe(false);
+
+    expect((await t.h.control("mcp_toggle", { serverName: "pp_good", enabled: false })).subtype).toBe("success");
+    expect(t.runtime.started[0].ended).toBe(true); // agy reads it as it starts.
+    expect(await t.status()).toMatchObject({ pp_good: "disabled" });
+    expect((await t.h.control("mcp_reconnect", { serverName: "pp_bad" })).subtype).toBe("success"); // It starts anew anyway.
+    expect(t.rpc).toHaveLength(1);
+    expect((await t.h.control("mcp_toggle", { serverName: "docs", enabled: false })).subtype).toBe("error");
+
+    await t.h.send("still there?");
+    await t.h.control("mcp_servers_changed", { mcpServers: [] });
+    await t.h.send("and now?");
+    const given = [...t.requests("session/new"), ...t.requests("session/resume")].map((r) => (r.mcpServers as { name: string }[]).map((s) => s.name));
+    expect(given).toEqual([["docs"], ["docs"], []]);
+  });
+
+  test("project MCP waits for the live catalog and ignores another project's same-named tools", async () => {
+    const t = mcp(["here", "broken"]);
+    for (const server of t.runtime.ownServers) Object.assign(server, { scope: "project", tools: ["stale"] });
+    expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
+    t.states.here = { status: "MCP_SERVER_STATUS_PENDING" };
+    t.states.broken = { status: "MCP_SERVER_STATUS_ERROR", error: "Failed to contact https://host/?token=secret" };
+    const ask = t.runtime.askAgy!;
+    let attempts = 0;
+    t.runtime.askAgy = async (...args) => {
+      if (args[1] === "GetMcpServerStates" && ++attempts === 1) throw new Error("daemon is starting");
+      return ask(...args);
+    };
+    const first = t.h.send("hi");
+    await waitFor(() => t.requests("session/new").length === 1);
+    await Bun.sleep(75);
+    expect(t.told()).toHaveLength(0);
+    t.states.here = { status: "MCP_SERVER_STATUS_READY", tools: [{ name: "ping", description: "private" }] };
+    await first;
+    expect(attempts).toBeGreaterThan(1);
+    expect(t.runtime.projectMcp).toEqual([["here", "broken"]]);
+    expect(t.told()).toHaveLength(1);
+    expect(await t.status()).toEqual({ here: "connected ping", broken: "failed Antigravity did not reach it." });
+    delete t.states.broken;
+    t.states.here.tools = [];
+    expect(await t.status()).toEqual({ here: "connected", broken: "failed Antigravity did not reach it." });
+    expect((await t.h.control("mcp_reconnect", { serverName: "broken" })).subtype).toBe("success");
+    expect(t.runtime.started[0].ended).toBe(true);
+    expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
+  });
+
+  test("project MCP startup excludes remote, unattended and host-owned servers", async () => {
+    const http = (name: string) => ({ name, type: "http" as const, url: "http://127.0.0.1:1" });
+    for (const opts of [{ approvesAll: true }, { brief: { files: [], skills: [], ownPrompt: true } },
+      { mcpServers: [http("remote")] }, { mcpServers: [http("here")] }, { sdkServers: ["here"] }]) {
+      const t = mcp(["here"], opts);
+      t.runtime.ownServers[0].scope = "project";
+      await t.h.send("hi");
+      expect(t.runtime.projectMcp).toEqual([[]]);
+      await t.transport.end();
+    }
+  });
+
+  test("re-enabling project MCP restores the session without sending a synthetic prompt", async () => {
+    const t = mcp(["here"]);
+    t.runtime.ownServers[0].scope = "project";
+    t.states.here = { status: "MCP_SERVER_STATUS_READY", tools: [{ name: "ping" }] };
+    await t.h.send("start");
+    const toggle = (enabled: boolean) => t.h.control("mcp_toggle", { serverName: "here", enabled });
+    expect((await toggle(false)).subtype).toBe("success");
+    expect(await t.status()).toEqual({ here: "disabled" });
+    await t.h.send("off");
+    expect((await toggle(true)).subtype).toBe("success");
+    expect(await t.status()).toEqual({ here: "connected ping" });
+    expect(t.told()).toHaveLength(2);
+    await t.h.send("first after enabling");
+    expect(t.runtime.projectMcp).toEqual([["here"], [], ["here"]]);
+    expect(t.told()).toHaveLength(3);
+  });
+
+  test("signing in brings an idle conversation's agy back, and keeps it until the code is there", async () => {
+    const t = mcp(["linear_linear"]);
+    await t.h.send("hi");
+    await t.h.control("mcp_servers_changed", { mcpServers: [] });
+    expect(t.runtime.started[0].ended).toBe(true);
+    let paste = (_: Record<string, unknown>) => {};
+    const pasted = new Promise<Record<string, unknown>>((resolve) => (paste = resolve));
+    const kernel = (t.transport as unknown as { kernel: { request: (subtype: string) => Promise<Record<string, unknown>> } }).kernel;
+    kernel.request = () => pasted;
+    expect((await t.h.control("mcp_authenticate", { serverName: "linear_linear" })).subtype).toBe("success");
+    expect(t.runtime.started).toHaveLength(2);
+    await t.h.control("mcp_servers_changed", { mcpServers: [] });
+    expect(t.runtime.started[1].ended).toBe(false);
+    paste({ action: "accept", content: { code: "c0de" } });
+    await waitFor(() => t.runtime.started[1].ended);
+    expect(t.rpc.map(([method]) => method)).toEqual(["StartMcpOAuthSignIn", "CompleteMcpOAuth", "RefreshMcpServers"]);
+  });
+
+  test("the user signs in to one of agy's own by a page, whose code they are asked for", async () => {
+    const t = mcp(["linear_linear"]);
+    await t.h.send("hi");
+    t.states.linear_linear = { status: "MCP_SERVER_STATUS_ERROR", error: "Unauthorized", authUrl: "https://example.com/authorize" };
+    expect(await t.status()).toEqual({ linear_linear: "needs-auth" });
+    const answers = [{ action: "cancel" }, { action: "accept", content: { code: "wrong" } }, { action: "accept", content: { code: " c0de\n" } }];
+    t.h.onControlRequest = (req) => (req.subtype === "elicitation" ? answers.shift() : undefined);
+    for (let n = 1; n <= 3; n++) {
+      expect((await t.h.control("mcp_authenticate", { serverName: "linear_linear" })).response).toEqual({ authUrl: "https://example.com/authorize" });
+      await waitFor(() => answers.length === 3 - n);
+      await Bun.sleep(5);
+    }
+    expect(t.h.asked.find((r) => r.subtype === "elicitation")).toMatchObject({ mcp_server_name: "linear_linear", mode: "form", requested_schema: { required: ["code"] } });
+    const start = ["StartMcpOAuthSignIn", { serverName: "linear_linear" }];
+    const complete = (authorizationCode: string) => ["CompleteMcpOAuth", { serverName: "linear_linear", authorizationCode }];
+    expect(t.rpc as unknown[]).toEqual([start, start, complete("wrong"), start, complete("c0de"), ["RefreshMcpServers", { serverName: "linear_linear" }]]);
+    expect(t.stream.filter((m) => m.subtype === "informational").map((m) => m.content)).toEqual(["Not signed in to linear_linear: no such code"]);
+  });
+
+  test("agy is told where its folder is here, but not of a project of another machine", async () => {
+    const prompts: string[] = [];
+    for (const tools of [undefined, []]) {
+      const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+      ctx.workspace = { folders: [], tools };
+      const runtime = new FakeRuntime(() => new FakeAcpTransport(defaultAgent("ok")));
+      runtime.localNotes = ["Your folder is /here."];
+      await new KernelHarness(new AgyTransport(ctx, { runtime, timings: FAST_TIMINGS }), stream, onStream).send("hi");
+      prompts.push(JSON.stringify(runtime.started[0].requests.find((r) => r.method === "session/new")));
+    }
+    expect(prompts.map((p) => p.includes("Your folder is /here."))).toEqual([true, false]);
+  });
+
+  test("Auto mode is agy's own: it reviews commands, and files of the project need no asking", async () => {
+    const outside = join(root, "elsewhere.txt");
+    const answers: unknown[] = [];
+    let refuses = false;
+    const t = terminal(async (agent, method, params) => {
+      if (method === "session/set_mode" && refuses && params.modeId === "auto") throw Object.assign(new Error("not here"), { code: -32602 });
+      if (method !== "session/prompt") return defaultAgent("ok")(agent, method, params);
+      const ask = async (toolCall: Record<string, unknown>, autoReview: Record<string, unknown>) =>
+        answers.push(((await agent.ask("session/request_permission", {
+          sessionId: "agy-1",
+          toolCall,
+          options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }],
+          _meta: { antigravity: { autoReview } },
+        })) as { outcome: { optionId?: string } }).outcome.optionId);
+      const rule = { trigger: { type: "effective_grant", detail: "write_file(*)" } };
+      const n = answers.length;
+      await ask({ toolCallId: `w${n}`, kind: "edit", name: "write_to_file", rawInput: { TargetFile: join(cwd, "new", "a.txt"), CodeContent: "a" } }, rule);
+      await ask({ toolCallId: `x${n}`, kind: "edit", name: "write_to_file", rawInput: { TargetFile: outside, CodeContent: "b" } }, rule);
+      await ask({ toolCallId: `c${n}`, kind: "execute", name: "run_command", rawInput: { CommandLine: "rm -rf ~" } }, { trigger: { type: "model_review", detail: "It deletes the home folder." } });
+      return { stopReason: "end_turn" };
+    }, { permissionMode: "auto" });
+    t.h.allow = false;
+    await t.h.send("write them");
+    expect(t.requests("session/set_mode")).toMatchObject([{ modeId: "auto" }]);
+    expect(answers).toEqual(["yes", "no", "no"]);
+    const asked = () => t.h.asked.filter((r) => r.subtype === "can_use_tool").map((r) => [r.tool_name, r.decision_reason]);
+    expect(asked()).toEqual([["Write", undefined], ["Bash", "It deletes the home folder."]]);
+
+    // An account agy has none for: said once, and it goes on as with edits approved.
+    refuses = true;
+    await t.h.control("set_permission_mode", { mode: "default" });
+    await t.h.control("set_permission_mode", { mode: "auto" });
+    await t.h.control("set_permission_mode", { mode: "plan" });
+    await t.h.control("set_permission_mode", { mode: "auto" });
+    expect(t.stream.filter((m) => JSON.stringify(m).includes("no Auto mode"))).toHaveLength(1);
   });
 });

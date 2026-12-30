@@ -32,6 +32,21 @@ function harness(
 }
 
 describe("Codex MCP status", () => {
+  test("only the local panel may switch an injected, non-reserved host server in this session", async () => {
+    const { status } = harness(() => ({ data: [
+      { name: "notes_svc", runtimeStatus: "connected" }, { name: "native", runtimeStatus: "connected" },
+      { name: "other", runtimeStatus: "connected", environmentId: "elsewhere" },
+      { name: "sdk_name", runtimeStatus: "connected" }, { name: "remote", runtimeStatus: "connected" },
+    ] }), [["notes:svc", "notes_svc"], ["remote", "remote"], ["sdk:name", "sdk_name"], ["other", "other"]]);
+    await status.refresh();
+    expect(status.localKey("native")).toBe("native");
+    expect(status.localKey("notes:svc")).toBeUndefined();
+    expect(status.localKey("notes:svc", true)).toBe("notes_svc");
+    for (const name of ["remote", "other", "sdk:name", "absent", "notes_svc"]) {
+      expect(status.localKey(name, true)).toBeUndefined();
+    }
+  });
+
   test("paginates with one deadline, maps bridge aliases and strips sensitive server metadata", async () => {
     const { calls, updates, status } = harness(({ params }) =>
       params?.cursor ? {

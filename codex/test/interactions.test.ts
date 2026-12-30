@@ -11,6 +11,7 @@ function setup(
   canGrant?: () => boolean,
   openUrl?: (url: string) => Promise<boolean>,
   autoApproveMcp?: () => boolean,
+  serverKeys?: Map<string, string>,
 ) {
   const requests: InteractionRequest[] = [];
   const resolved: string[] = [];
@@ -23,7 +24,7 @@ function setup(
   const rpc = new CodexInteractions({
     respond: (id, result) => responses.push([id, result]),
     respondError: (id, code) => errors.push([id, code]),
-  }, () => emit, canGrant, openUrl, autoApproveMcp);
+  }, () => emit, canGrant, openUrl, autoApproveMcp, serverKeys);
   const answer = (input: InteractionAnswer) => rpc.answer(requests.at(-1)!.id, input);
   return { rpc, requests, resolved, responses, errors, answer };
 }
@@ -101,6 +102,46 @@ describe("Codex server requests", () => {
     rpc.request(1, command, { command: "echo different" });
     rpc.answer(requests[0].id, once);
     expect(responses).toHaveLength(3);
+  });
+
+  test("a yes that lasts says what it lets through, and goes back as Codex offered it", () => {
+    const { rpc, requests, responses, answer } = setup();
+    const rule = (...words: string[]) => ({ acceptWithExecpolicyAmendment: { execpolicy_amendment: words } });
+    const host = (action: string) => ({ applyNetworkPolicyAmendment: { network_policy_amendment: { host: "example.org", action } } });
+    const long = "x".repeat(200);
+    for (const [offered, label, sent] of [
+      [[rule("git", "status")], "Always allow: git status …", rule("git", "status")],
+      [[rule("/bin/zsh", "-lc", "a &&\n  b")], "Always allow: a && b", rule("/bin/zsh", "-lc", "a &&\n  b")],
+      [[rule(long)], `Always allow: ${long.slice(0, 79)}…`, rule(long)],
+      [["acceptForSession", host("deny"), host("allow")], "Always allow: example.org", host("allow")],
+      [["acceptForSession"], "Approve for this session", "acceptForSession"],
+      [[rule(), host("deny")], undefined, "cancel"],
+    ] as const) {
+      rpc.request(responses.length, command, { command: "it", availableDecisions: ["accept", ...offered, "cancel"] });
+      expect((requests.at(-1) as { alwaysAllowLabel?: string }).alwaysAllowLabel).toBe(label);
+      answer(always);
+      expect(responses.at(-1)![1]).toEqual({ decision: sent });
+    }
+    rpc.request("once", command, { availableDecisions: ["accept", rule("ls"), "cancel"] });
+    answer(once);
+    expect(responses.at(-1)).toEqual(["once", { decision: "accept" }]);
+  });
+
+  test("a yes to an MCP tool lasts as long as Codex can keep it", () => {
+    const { rpc, requests, responses, answer } = setup(undefined, undefined, undefined, new Map([["App", "app"]]));
+    const ask = (serverName: string, persist?: unknown) => {
+      rpc.request(responses.length, elicitation, {
+        serverName, message: "Run it?", _meta: { tool_name: "wipe", persist }, requestedSchema: { type: "object", properties: {} },
+      });
+      const { alwaysAllowLabel } = requests.at(-1) as { alwaysAllowLabel?: string };
+      answer(always);
+      return [alwaysAllowLabel, (responses.at(-1)![1] as { _meta: unknown })._meta];
+    };
+    expect(ask("shop", ["session", "always"])).toEqual(["Always allow: shop/wipe", { persist: "always" }]);
+    expect(ask("shop", "session")).toEqual(["Approve for this session", { persist: "session" }]);
+    // The app's own is in no config.toml, where Codex keeps an "always".
+    expect(ask("app", ["session", "always"])).toEqual(["Approve for this session", { persist: "session" }]);
+    expect(ask("shop")).toEqual([undefined, null]);
   });
 
   test("honors server decision restrictions without applying policy amendments", () => {

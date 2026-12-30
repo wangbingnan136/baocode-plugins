@@ -67,8 +67,14 @@ export interface AgyStatusState {
   authMode?: "oauth" | "apiKey";
   apiKeyConfigured?: boolean;
   apiBaseUrl?: string | null;
-  /** The agy plugins the app has on: no version while one is being installed. */
-  addons?: readonly { name: string; version: string | null; error: string | null }[];
+  /** The agy plugins the app has on: no version while one is being installed, `latest` where a newer one is out. */
+  addons?: readonly {
+    name: string;
+    version: string | null;
+    latest?: string | null;
+    updating?: boolean;
+    error: string | null;
+  }[];
   now?: Date;
 }
 
@@ -401,20 +407,34 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
     });
   }
 
-  for (const { name, version: has, error } of state.addons ?? []) {
+  const addonActions: PluginActionSpec[] = [];
+  for (const { name, version: has, latest: newer, updating, error } of state.addons ?? []) {
     cliRows.push({
       label: name,
       value:
-        has ??
-        (error === null
-          ? t("Installing…", "正在安装…", "Đang cài…")
-          : t(
-              `Not installed, tried again in the next conversation: ${error}`,
-              `没装上，下次对话会再试：${error}`,
-              `Chưa cài được, sẽ thử lại ở cuộc trò chuyện sau: ${error}`,
-            )),
-      monospace: has !== null,
+        has !== null
+          ? newer
+            ? t(`${has}, version ${newer} is out`, `${has}，有新版本 ${newer}`, `${has}, đã có phiên bản ${newer}`)
+            : has
+          : error === null
+            ? t("Installing…", "正在安装…", "Đang cài…")
+            : t(
+                `Not installed, tried again in the next conversation: ${error}`,
+                `没装上，下次对话会再试：${error}`,
+                `Chưa cài được, sẽ thử lại ở cuộc trò chuyện sau: ${error}`,
+              ),
+      monospace: has !== null && !newer,
     });
+    if (newer) {
+      addonActions.push({
+        id: `updateAddon:${name}`,
+        label: t(`Update ${name}`, `更新 ${name}`, `Cập nhật ${name}`),
+        icon: "cloud-download",
+        style: "primary",
+        disabled: busy || Boolean(updating),
+        busyLabel: t("Updating…", "正在更新…", "Đang cập nhật…"),
+      });
+    }
   }
 
   const cliActions: PluginActionSpec[] = [];
@@ -506,7 +526,7 @@ export function buildAgyStatusPanel(state: AgyStatusState): PluginStatusPanel {
         }
       : {}),
     ...(cliBanner ? { banner: cliBanner } : {}),
-    actions: cliActions,
+    actions: [...cliActions, ...addonActions],
   };
 
   const cards: PluginStatusCard[] = [cliCard];

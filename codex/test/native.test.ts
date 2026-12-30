@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { fixture } from "./harness.ts";
+import { fixture, until } from "./harness.ts";
 import plugin from "../src/index.ts";
 
 // Opt in with BAOCODE_CODEX_TEST_BINARY=/absolute/path/to/codex. Real CLI,
@@ -233,3 +234,221 @@ args = [${JSON.stringify(tool)}]
   },
   45_000,
 );
+
+type Body = { model: string; text?: unknown; input: { type: string; name?: string; content?: { text?: string }[] }[] };
+const say = (text: string) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] });
+const call = (namespace: string, name: string, input: object) =>
+  ({ type: "function_call", name, namespace, arguments: JSON.stringify(input) });
+
+/** A chat on the real Codex with a home of its own. Its model is played here: `answer` has it reply. */
+async function played(answer: (body: Body) => object | Promise<object>) {
+  const { dir, create, emit, events, host } = fixture();
+  const home = join(dir, "home");
+  const cwd = join(dir, "project");
+  mkdirSync(home);
+  mkdirSync(cwd);
+  let asked = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (req.method !== "POST") return new Response(null, { status: 404 });
+      const id = ++asked;
+      const item = { id: `item_${id}`, call_id: `call_${id}`, status: "completed", ...(await answer((await req.json()) as Body)) };
+      const usage = { input_tokens: 9, output_tokens: 1, total_tokens: 10 };
+      const said = [
+        { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
+        { type: "response.output_item.done", output_index: 0, item },
+        { type: "response.completed", response: { id: `resp_${id}`, status: "completed", output: [item], usage } },
+      ];
+      return new Response(said.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  host.locale = "en";
+  host.config = { binaryPath: binary };
+  host.env = { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home, NO_PROXY: "127.0.0.1", RUST_LOG: "error" };
+  writeFileSync(
+    join(home, "config.toml"),
+    `model_provider = "local_fixture"
+model = "gpt-6.3-astra"
+[model_providers.local_fixture]
+name = "Fixture"
+base_url = "http://127.0.0.1:${server.port}/v1"
+wire_api = "responses"
+[analytics]
+enabled = false
+`,
+  );
+  const cards = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request] : []));
+  const texts = () => events.flatMap((e) => (e.type === "itemCompleted" && e.item?.t === "text" ? [e.item.text] : []));
+  const notices = () => events.flatMap((e) => (e.type === "itemUpserted" && e.item.t === "notice" ? [e.item.text] : []));
+  const session = await create({ cwd, settings: { model: "gpt-6.3-astra" } });
+  return { dir, home, host, emit, events, session, cards, texts, notices, stop: () => server.stop(true) };
+}
+
+
+test.skipIf(!binary)("native local commands change modes, inspect files and use the right thread without extra inference", async () => {
+  const sent: string[] = [];
+  const { dir, session, emit, notices, stop, events } = await played((body) => {
+    const text = body.input.flatMap((i) => i.content ?? []).map((b) => b.text).filter(Boolean).at(-1);
+    sent.push(text ?? "");
+    return say("A local test reply.");
+  });
+  const cwd = join(dir, "project");
+  const git = (...args: string[]) => {
+    const ran = Bun.spawnSync(["git", ...args], { cwd, env: { PATH: process.env.PATH, HOME: dir } });
+    expect(ran.exitCode).toBe(0);
+  };
+  const run = async (text: string) => {
+    const before = notices().length;
+    await session.send({ id: crypto.randomUUID(), text }, emit);
+    const result = notices().slice(before).join("\n");
+    if (process.env.BAOCODE_COMMAND_TRACE) console.log("CHECK", text, JSON.stringify(result.slice(0, 180)));
+    expect(result).not.toMatch(/Invalid request|missing field|method not found|unknown variant/i);
+    return result;
+  };
+  try {
+    git("init", "-q");
+    git("-c", "user.name=Local Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "Fixture");
+    writeFileSync(join(cwd, "演示.txt"), "staged\n");
+    git("add", "--", "演示.txt");
+    writeFileSync(join(cwd, "演示.txt"), "unstaged\n");
+    writeFileSync(join(cwd, "another.md"), "not for display");
+    mkdirSync(join(cwd, "sub"));
+    await run("Hello");
+    const diff = await run("/diff");
+    expect(diff).toContain("+staged");
+    expect(diff).toContain("+unstaged");
+    expect(diff).toContain("another.md");
+    expect(diff).not.toContain("not for display");
+    expect(await run("/plan")).toContain("plan");
+    await run("/plan Review the fixture");
+    expect(sent).toHaveLength(2);
+    await run("/plan off");
+    await run("/presets set 2 Repeat this exact sentence.");
+    expect(await run("/presets")).toContain("Repeat this exact sentence.");
+    await run("/presets run 2");
+    expect(sent).toHaveLength(3);
+    await run("/presets remove 2");
+    const count = sent.length;
+    for (const command of ["/usage daily", "/usage weekly", "/usage", "/mcp", "/apps", "/apps installed", "/model", "/plugins", "/permissions", "/debug-config", "/agents", "/subagents", "/voice", "/experimental", "/pwd", "/warnings", "/memories show", "/export", "/mention 演示", "/cd sub", "/pwd", "/cd ..", "/fork Probe", "/worktree list", "/worktree new confirm", "/import", "/help"]) {
+      const reply = await run(command);
+      if (command === "/export") {
+        const file = reply.match(/\(<(.+)>\)/)?.[1];
+        expect(file).toBeTruthy();
+        const saved = await Bun.file(file!).text();
+        expect(saved).toContain("A local test reply.");
+        expect(saved).not.toContain("not for display");
+      }
+      if (command === "/worktree list") {
+        // Git uses forward slashes and Windows can give the temp directory an 8.3 alias.
+        const roots = await Promise.all(reply.split("\n").map((line) => realpath(line.slice(2))));
+        expect(roots).toContain(await realpath(cwd));
+      }
+      if (command === "/worktree new confirm") {
+        const path = reply.split("`")[1];
+        expect(path && existsSync(join(path, ".git"))).toBe(true);
+      }
+      if (command === "/cd sub") expect(reply).toContain(await realpath(join(cwd, "sub")));
+      if (command === "/fork Probe") expect(reply).toContain("Fork created");
+      if (command === "/mention 演示") expect(reply).toContain("演示.txt");
+    }
+    expect(sent).toHaveLength(count);
+    expect(events.filter(e => e.type === "turnStarted")).toHaveLength(events.filter(e => e.type === "turnEnded").length);
+    expect(await run("/pwd")).toContain(await realpath(cwd));
+  } finally {
+    await stop();
+  }
+}, 90_000);
+
+test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and hears the answer", async () => {
+  const asks = call("functions", "request_user_input_async", { questions: [{ title: "Which colour?", options: ["Red", "Blue"] }] });
+  const { host, emit, events, session, cards, texts, stop } = await played(async ({ input }) => {
+    const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
+    const did = (tool: string) => input.some((item) => item.name === tool);
+    if (did("update_goal")) return say("All of it");
+    if (text.includes("Which colour?\nRed")) return call("goals", "update_goal", { status: "complete" });
+    if (did("request_user_input_async")) // At work as the answer comes.
+      await until(() => events.some((e) => e.type === "interactionResolved"), 9000);
+    else if (text.includes('source="goal"')) return asks;
+    return say("Half of it"); // Of the user's own turn. The next is Codex's.
+  });
+  try {
+    const goal: unknown[] = [];
+    host.storeNote = (_id: string, note: Record<string, unknown>) => void goal.push(note.attachment);
+    const turn = session.send({ id: "goal", text: "/goal Do all of it" }, emit);
+    await until(() => cards().length > 0, 9000);
+    await session.answer!(cards()[0]!.id, { type: "question", picks: [["Red"]] });
+    await turn;
+    expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([{ turnId: "goal", interrupted: false }]);
+    expect(goal).toMatchObject([
+      { condition: "Do all of it", met: false, sentinel: true },
+      { condition: "Do all of it", met: true },
+    ]);
+    expect([texts()[0], texts().at(-1)]).toEqual(["Half of it", "All of it"]);
+  } finally {
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native approvals: a yes that lasts, and Codex's own review with the last word the user's", async () => {
+  const verdicts = ["deny", "allow"];
+  const ran = (input: Body["input"]) => input.at(-1)!.type === "custom_tool_call_output";
+  const { dir, home, emit, session, cards, notices, stop } = await played(({ input, text }) => {
+    if (JSON.stringify(text ?? "").includes("codex_output_schema")) {
+      const outcome = verdicts.shift();
+      return say(JSON.stringify({ risk_level: "low", user_authorization: "low", outcome, rationale: `I ${outcome}.` }));
+    }
+    if (ran(input)) return say("Done");
+    const wanted = JSON.stringify(input).match(/make \w+/g)!.at(-1)!.slice(5);
+    const args = { cmd: `touch ${join(dir, wanted)}`, sandbox_permissions: "require_escalated", justification: "Outside", ...(wanted === "one" ? { prefix_rule: ["touch"] } : {}) };
+    return { type: "custom_tool_call", name: "exec", input: `text(await tools.exec_command(${JSON.stringify(args)}))` };
+  });
+  const made = (name: string) => existsSync(join(dir, name));
+  try {
+    // Reviewed by Codex: turned down, told, and let through by the user.
+    await session.select!("permission", "auto");
+    await session.send({ id: "t1", text: "make first" }, emit);
+    expect([made("first"), notices().at(-1)]).toEqual([
+      false, `The automatic review did not allow \`touch ${join(dir, "first")}\`. I deny.\n\nSend \`/approve 1\` to allow it.`,
+    ]);
+    await session.send({ id: "t2", text: "/approve" }, emit);
+    expect([made("first"), notices().length, cards().length]).toEqual([true, 1, 0]);
+
+    // Back to asking: the thread does not stay with Codex's reviewer.
+    await session.select!("permission", "default");
+    const turn = session.send({ id: "t3", text: "make one" }, emit);
+    await until(() => cards().length > 0, 9000);
+    expect(cards()[0]).toMatchObject({ type: "approval", alwaysAllowLabel: "Always allow: touch …" });
+    await session.answer!(cards()[0]!.id, { type: "approval", decision: "allowAlways" });
+    await turn;
+    await session.send({ id: "t4", text: "make two" }, emit);
+    expect([made("one"), made("two"), cards().length]).toEqual([true, true, 1]);
+    expect(await Bun.file(join(home, "rules/default.rules")).text()).toContain('prefix_rule(pattern=["touch"], decision="allow")');
+  } finally {
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native subagents: one is stopped, and the conversation goes on", async () => {
+  const { emit, events, session, texts, stop } = await played(({ input }) => {
+    const did = (tool: string) => input.some((item) => item.name === tool);
+    if (did("wait_agent")) return say("Went on");
+    if (did("spawn_agent")) return call("collaboration", "wait_agent", { timeout_ms: 10_000 });
+    if (JSON.stringify(input).includes("Have it helped")) return call("collaboration", "spawn_agent", { task_name: "helper", message: "Wait", fork_turns: "none" });
+    return { type: "custom_tool_call", name: "exec", input: 'text(await tools.exec_command({ cmd: "sleep 30", yield_time_ms: 25000 }))' };
+  });
+  try {
+    const tasks = () => events.flatMap((e) => (e.type === "tasks" ? [e.tasks] : [])).at(-1) ?? [];
+    const turn = session.send({ id: "t1", text: "Have it helped" }, emit);
+    await until(() => !!tasks()[0]?.stoppable, 9000);
+    await session.stopTask!(tasks()[0]!.id);
+    await until(() => tasks()[0]?.status === "failed", 3000);
+    await turn;
+    expect([texts().at(-1), events.findLast((e) => e.type === "turnEnded")]).toMatchObject(["Went on", { interrupted: false }]);
+  } finally {
+    await stop();
+  }
+}, 45_000);

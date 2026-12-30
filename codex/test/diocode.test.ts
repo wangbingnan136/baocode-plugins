@@ -338,8 +338,9 @@ describe("a Codex the plugin does not fit", () => {
     // Not compared: the app never gets to these, or does without. A new one of
     // upstream's belongs in NEEDS, or here.
     expect([...asked].filter((name) => !needed.includes(name)).sort()).toEqual([
-      "fuzzyFileSearch", "hooks/list", "initialize", "thread/archive", "thread/fork", "thread/name/set", "thread/revert",
-      "thread/rollback", "thread/turns/list", "thread/unsubscribe", "turn/steer",
+      "externalAgentConfig/detect", "externalAgentConfig/import", "fuzzyFileSearch", "hooks/list", "initialize", "thread/approveGuardianDeniedAction", "thread/archive", "thread/fork", "thread/goal/get", "thread/name/set",
+      "thread/realtime/appendAudio", "thread/realtime/appendText", "thread/realtime/start", "thread/realtime/stop",
+      "thread/revert", "thread/rollback", "thread/settings/update", "thread/shellCommand", "thread/turns/list", "thread/unsubscribe", "turn/steer",
     ]);
   });
 

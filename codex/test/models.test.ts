@@ -193,6 +193,7 @@ describe("Codex model discovery", () => {
           displayName: "Modern Fast",
           serviceTiers: [
             { id: "priority", name: "Fast", description: "2x speed, increased usage" },
+            { id: "ultrafast", name: "Ultrafast", description: "Ultrafast coding tier" },
           ],
           additionalSpeedTiers: ["fast"],
         },
@@ -226,6 +227,7 @@ describe("Codex model discovery", () => {
         description: "2x speed, increased usage",
         icon: "fast",
       },
+      { id: "ultrafast", label: "Ultrafast", description: "Ultrafast coding tier", icon: "fast" },
     ]);
     expect(result.fastWireTierByModel["modern-fast"]).toBe("priority");
     expect(result.fastByModel["modern-no-fast"]).toEqual([]);

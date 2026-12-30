@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
-  readdir,
   rename,
   rm,
   unlink,
@@ -49,6 +49,7 @@ import {
   AgyQuotaCache,
   AgySignInBrowserShim,
   installAgyPlugin,
+  runAgyCommand,
   isAgyQuotaEmpty,
   isAgyWebSocketOnboardingRegression,
   killProcessBestEffort,
@@ -78,6 +79,8 @@ import {
   usesFileTokenStorage,
   tokenExpiryMs,
 } from "./credentials.ts";
+import { editConfig, writeConfig } from "./config_file.ts";
+import { type AgyMcpServer, agyMcpServers, askAgy, projectMcpHome, switchAgyMcpServer } from "./mcp_servers.ts";
 import {
   AGY_HELLO,
   AGY_VERSION_PATTERN,
@@ -196,14 +199,16 @@ export class AgyProcessTransport {
   private resolveExited!: (exit: AcpExit) => void;
 
   readonly exited: Promise<AcpExit>;
+  readonly mcpDir?: string;
   lastUsed: number = Date.now();
   idle = false;
 
   constructor(
     proc: ReturnType<typeof Bun.spawn>,
-    opts?: { onExit?: (code: number) => void },
+    opts?: { onExit?: (code: number) => void; mcpDir?: string },
   ) {
     this.proc = proc;
+    this.mcpDir = opts?.mcpDir;
     if (!proc.stdin || typeof proc.stdin === "number") {
       throw new Error("Failed to open piped stdin for Antigravity process");
     }
@@ -786,6 +791,7 @@ export interface AgyRuntimeOptions {
     | Promise<Record<string, string | undefined>>
     | Record<string, string | undefined>;
   release?: AgyRelease;
+  fetchFn?: typeof fetch;
   feed?: string;
   downloadsPrefix?: string;
   remoteProbeTimeoutMs?: number;
@@ -887,6 +893,9 @@ export class AgyRuntimeManager {
   private installInFlight: Promise<AgyBuild> | null = null;
   /** Add-ons agy is installing (null), or could not (why). */
   private readonly addonInstalls = new Map<string, string | null>();
+  /** The version each one's repository has, once it was asked. */
+  private readonly addonLatest = new Map<string, string>();
+  private managedAddons = new Set<string>();
   private addonSync = Promise.resolve("");
   /** Settles once agy is installing none; [addonStop] makes it stop. */
   private addonsDone: Promise<unknown> = Promise.resolve();
@@ -1171,52 +1180,51 @@ export class AgyRuntimeManager {
     return `apikey:${digest}`;
   }
 
+  /** Changes agy's own settings, which it reads as it starts. */
+  private async editSettings(change: (settings: Record<string, any>) => Record<string, any>): Promise<void> {
+    const file = path.join(this.home, "antigravity-cli", "settings.json");
+    await editConfig(file, change);
+  }
+
+  /** As the editor `/config` opens in agy's terminal; from the next start on. */
+  async setSetting(key: string, value: unknown): Promise<void> {
+    await this.editSettings((settings) => ({ ...settings, [key]: value }));
+    this.dropSpare();
+  }
+
+  /**
+   * Has agy ask before each file it writes, in Auto mode too, where it would
+   * not: the app keeps the file first, for the user to undo it, and the plugin
+   * answers as the mode says.
+   */
+  private async askBeforeEdits(): Promise<void> {
+    const rule = "write_file(*)";
+    try {
+      await this.editSettings((settings) => {
+        const ask = settings.permissions?.ask ?? [];
+        return ask.includes(rule) ? settings : { ...settings, permissions: { ...settings.permissions, ask: [...ask, rule] } };
+      });
+    } catch (error) {
+      this.ctx.log("warn", `agy's settings not read: ${String(error)}`); // Not ours to mend.
+    }
+  }
+
   /**
    * Synchronizes `<geminiDir>/antigravity-cli/settings.json` so `agy acp` and
    * `agy models` select `gemini-api` mode when `authMode === "apiKey"` and
    * revert to Google OAuth (`ccpa`) when switched back to `"oauth"`.
    */
   private async syncProviderSettings(geminiDir: string): Promise<void> {
-    const settingsDir = path.join(geminiDir, "antigravity-cli");
-    const settingsPath = path.join(settingsDir, "settings.json");
-    let existing: Record<string, unknown> | null = null;
-    if (existsSync(settingsPath)) {
-      try {
-        const parsed = JSON.parse(await readFile(settingsPath, "utf8")) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return;
-        }
-        existing = parsed as Record<string, unknown>;
-      } catch {
-        return;
-      }
-    }
-
-    if (this.isApiKeyMode) {
-      if (existing?.modelProvider === "gemini") return;
-      const next: Record<string, unknown> = {
-        ...(existing ?? {}),
-        modelProvider: "gemini",
-      };
-      await mkdir(settingsDir, { recursive: true });
-      const tmp = `${settingsPath}.tmp.${randomUUID()}`;
-      await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-      if (!this.isWindows) {
-        await chmod(tmp, 0o600).catch(() => {});
-      }
-      await rename(tmp, settingsPath);
-      return;
-    }
-
-    if (!existing || existing.modelProvider !== "gemini") return;
-    const next: Record<string, unknown> = { ...existing };
-    delete next.modelProvider;
-    const tmp = `${settingsPath}.tmp.${randomUUID()}`;
-    await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    if (!this.isWindows) {
-      await chmod(tmp, 0o600).catch(() => {});
-    }
-    await rename(tmp, settingsPath);
+    const file = path.join(geminiDir, "antigravity-cli", "settings.json");
+    await editConfig<Record<string, unknown>>(file, (current) => {
+      if (this.isApiKeyMode) return current.modelProvider === "gemini" ? current : { ...current, modelProvider: "gemini" };
+      if (current.modelProvider !== "gemini") return current;
+      const { modelProvider, ...rest } = current;
+      return rest;
+    }).catch((error) => {
+      if (error instanceof SyntaxError) return;
+      throw error;
+    });
   }
 
   /** The add-ons the app has on for this agent, by name. */
@@ -1258,6 +1266,19 @@ export class AgyRuntimeManager {
     );
   }
 
+  /** What agy's own guides have wrong here, for a project of this machine. */
+  get localNotes(): string[] {
+    const plugins = path.dirname(this.addonAt("x"));
+    const signsIn = existsSync(plugins) && readdirSync(plugins).some((name) => existsSync(path.join(plugins, name, "auth.json")));
+    return [
+      // `/learn` wrote its rules into the user's own Antigravity, and had none of them here.
+      `Your guides call your own folder \`~/.gemini\`. In this app it is \`${this.addonsDir}\`: global rules, skills, hooks and \`mcp_config.json\` go into its \`config/\`, \`GEMINI.md\` beside that; your \`antigravity-cli/\` is \`${path.join(this.home, "antigravity-cli")}\`. The \`~/.gemini\` of this machine is another program's: leave it alone unless the user asks for it by name.`,
+      ...(signsIn
+        ? ["This app cannot show a `<plugin-card>`. Where a tool has you show one for a sign-in, give the user its sign-in link instead, as a Markdown link."]
+        : []),
+    ];
+  }
+
   /** `environment` with the add-ons' programs first on its `PATH`. */
   private withAddonPaths(environment: Record<string, string>): Record<string, string> {
     const folders = [...this.wantedAddons.values()].flatMap((addon) =>
@@ -1290,22 +1311,30 @@ export class AgyRuntimeManager {
     });
   }
 
-  /** The MCP servers the add-ons bring, by the names agy gives them. */
-  get addonServers(): string[] {
-    return this.addonFiles("mcp_config.json").flatMap(([name, json]) =>
-      Object.keys(json?.mcpServers ?? {}).map((server) => `${name}_${server}`),
-    );
+  /** agy's own MCP servers for the project `cwd`, those of its plugins among them. */
+  mcpServers(cwd: string): AgyMcpServer[] {
+    return agyMcpServers(path.join(this.addonsDir, "config"), path.join(this.home, "antigravity-cli"), cwd);
+  }
+
+  /** Asks the agy process `pid` what it tells its own web page alone. */
+  askAgy(pid: number, method: string, body: object): Promise<Record<string, any>> {
+    return askAgy(path.join(this.home, "antigravity-cli"), pid, method, body);
+  }
+
+  /** Switches one of them off or on, as agy is started next. */
+  async switchMcpServer(server: AgyMcpServer, enabled: boolean): Promise<void> {
+    await switchAgyMcpServer(server.switch, enabled);
+    this.dropSpare();
   }
 
   /**
    * Puts the wanted add-ons into [addonsDir], and what is not wanted any more
    * out of it. A repository's is installed there by agy, in the background;
-   * the app's own is written out as agy has them. The plugins in `~/.gemini`
-   * are those of the user's Antigravity, which is kept apart from this one:
-   * not looked at. Returns the names ready to load, for matching a spare.
-   *
-   * shortcut: a copy installed here stays at its version until switched off
-   * and on; install again once in a while if people ask.
+   * the app's own is written out as agy has them. What else is there the user
+   * made in this app (`/plugin install`, `/learn`), and stays. The plugins in
+   * `~/.gemini` are those of the user's Antigravity, which is kept apart from
+   * this one: not looked at. Returns the names ready to load, for matching a
+   * spare. A copy installed here stays at its version until [updateAddon].
    */
   syncAddons(): Promise<string> {
     // One after the other: a conversation and a warm-up begin at once.
@@ -1315,17 +1344,28 @@ export class AgyRuntimeManager {
   private async putAddons(): Promise<string> {
     const wanted = this.wantedAddons;
     const dir = path.dirname(this.addonAt("x"));
-    if (wanted.size === 0 && !existsSync(dir)) return "";
     try {
       await mkdir(dir, { recursive: true });
       const remove = (at: string) => rm(at, { recursive: true, force: true });
-      const installing = [...this.addonInstalls.values()].includes(null);
-      for (const name of await readdir(dir)) {
-        // agy makes one in a folder `.install-…` here, then renames that.
-        if (installing && name.startsWith(".")) continue;
-        if (!wanted.has(name)) await remove(this.addonAt(name));
+      const record = path.join(this.addonsDir, "addons.json");
+      let kept: string[] | undefined;
+      if (!existsSync(record)) {
+        const legacy = path.join(this.home, "config");
+        if (existsSync(legacy)) await cp(legacy, path.dirname(dir), { recursive: true, force: false });
+      } else {
+        const saved = JSON.parse(await readFile(record, "utf8"));
+        if (!Array.isArray(saved) || !saved.every((name) => typeof name === "string" && /^[a-z0-9][\w.-]*$/i.test(name))) {
+          throw new Error("Invalid add-on inventory");
+        }
+        kept = saved;
       }
+      // Only this inventory proves ownership. A missing inventory must also be written when empty.
+      for (const name of kept ?? []) if (!wanted.has(name)) await remove(this.addonAt(name));
+      const names = [...wanted.keys()].filter((name) => kept?.includes(name) || !existsSync(this.addonAt(name))).sort();
+      if (JSON.stringify(kept) !== JSON.stringify(names)) await writeConfig(record, names);
+      this.managedAddons = new Set(names);
       for (const [name, source] of wanted) {
+        if (!this.managedAddons.has(name)) continue;
         const at = this.addonAt(name);
         if (typeof source === "object") {
           const files = [
@@ -1344,14 +1384,36 @@ export class AgyRuntimeManager {
           continue;
         }
         if (this.addonInstalls.get(name) !== null && !existsSync(path.join(at, "plugin.json"))) {
-          await remove(at);
           this.addonsDone = Promise.all([this.addonsDone, this.installAddon(name, source)]);
         }
       }
     } catch (error) {
+      this.managedAddons.clear();
       this.ctx.log("warn", `Add-ons for agy: ${String(error)}`);
     }
     return this.addonFiles("plugin.json").map(([name]) => name).sort().join(",");
+  }
+
+  /**
+   * What agy's terminal answers to `command` (`/hooks`) in `cwd`, with what
+   * its conversations there have (see terminal_commands.ts).
+   */
+  async terminalCommand(command: string, cwd: string): Promise<string> {
+    // agy would wait a minute for it.
+    if (this._signedIn === false) throw new AgyUnavailable("Sign in to Antigravity in Plugins → Antigravity.");
+    await this.syncAddons();
+    const environment = await this.runEnvironment();
+    const said = await runAgyCommand({
+      executable: await this.resolveExecutable(environment),
+      command,
+      cwd: existsSync(cwd) ? cwd : this.home, // One of another machine is not here.
+      environment,
+      configDir: path.join(this.addonsDir, "config"),
+      dataDir: path.join(this.home, "antigravity-cli"),
+      isWindows: this.isWindows,
+    });
+    if (command.startsWith("/plugin")) this.dropSpare();
+    return said;
   }
 
   private async installAddon(name: string, source: string): Promise<void> {
@@ -1359,18 +1421,42 @@ export class AgyRuntimeManager {
     this.emitStatus();
     try {
       const environment = await this.runEnvironment();
-      await installAgyPlugin({
-        executable: await this.resolveExecutable(environment),
-        source,
-        environment,
-        geminiDir: this.addonsDir,
-        isWindows: this.isWindows,
-        signal: this.addonStop.signal,
-      });
-      // Takes it out again if it was switched off meanwhile, or is another.
-      await this.syncAddons();
-      if (this.wantedAddons.has(name) && !existsSync(path.join(this.addonAt(name), "plugin.json"))) {
-        throw new Error(`${source} is not the plugin ${name}`);
+      const destination = this.addonAt(name);
+      const updating = existsSync(destination);
+      const stage = updating ? await mkdtemp(path.join(this.addonsDir, ".update-")) : null;
+      try {
+        if (!stage && source.split("/").at(-1)?.replace(/\.git$/, "") !== name) {
+          throw new Error(`${source} does not match add-on ${name}`);
+        }
+        await installAgyPlugin({
+          executable: await this.resolveExecutable(environment),
+          source, environment,
+          geminiDir: stage ?? this.addonsDir,
+          isWindows: this.isWindows,
+          signal: this.addonStop.signal,
+        });
+        const installed = stage ? path.join(stage, "config", "plugins", name) : destination;
+        const manifest = JSON.parse(await readFile(path.join(installed, "plugin.json"), "utf8"));
+        if (manifest.name !== name || !manifest.version || typeof manifest.version !== "string") {
+          throw new Error(`${source} is not the plugin ${name}`);
+        }
+        if (this.wantedAddons.get(name) !== source || !this.managedAddons.has(name)) {
+          if (!stage) await rm(destination, { force: true, recursive: true });
+          throw new Error(`Add-on ${name} is no longer enabled`);
+        }
+        if (stage) {
+          const backup = path.join(this.addonsDir, `.previous-${name}-${randomUUID()}`);
+          await rename(destination, backup);
+          try {
+            await rename(installed, destination);
+          } catch (error) {
+            await rename(backup, destination);
+            throw error;
+          }
+          await rm(backup, { recursive: true, force: true });
+        }
+      } finally {
+        if (stage) await rm(stage, { recursive: true, force: true });
       }
       this.addonInstalls.delete(name);
       this.dropSpare();
@@ -1379,6 +1465,61 @@ export class AgyRuntimeManager {
       this.ctx.log("warn", `Add-on ${name} not installed: ${String(error)}`);
     }
     this.emitStatus();
+  }
+
+  private addonVersion(name: string): string | null {
+    const version = this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version;
+    return typeof version === "string" ? version : null;
+  }
+
+  private newerAddon(name: string, installed: string | null): string | null {
+    const latest = this.addonLatest.get(name);
+    try {
+      return installed && latest && Bun.semver.order(latest, installed) > 0 ? latest : null;
+    } catch {
+      return null; // A development label must not prevent the rest of the panel loading.
+    }
+  }
+
+  /** Asks the repositories of the add-ons here for their version, past those that fail. */
+  async checkAddons(): Promise<void> {
+    await Promise.all(
+      this.addons.map(async ([name, source]) => {
+        if (typeof source !== "string" || !this.managedAddons.has(name) || !this.addonVersion(name)) return;
+        const url = `${source.replace("//github.com/", "//raw.githubusercontent.com/")}/HEAD/plugin.json`;
+        try {
+          const response = await (this.options.fetchFn ?? fetch)(url, {
+            proxy: resolveProxyUrl(this.ctx.proxyEnv, url),
+            signal: AbortSignal.timeout(10_000),
+          } as RequestInit);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const { version } = (await response.json()) as { version?: unknown };
+          if (typeof version === "string") this.addonLatest.set(name, version);
+          else this.addonLatest.delete(name);
+        } catch (error) {
+          this.ctx.log("warn", `No version of add-on ${name} to compare: ${String(error)}`);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Has agy install the add-on `name` over the one here: agy swaps it in
+   * whole, or leaves the old one there. New conversations have it.
+   */
+  async updateAddon(name: string): Promise<string> {
+    await this.syncAddons();
+    const source = this.wantedAddons.get(name);
+    if (typeof source !== "string" || !this.managedAddons.has(name)) throw new AgyUnavailable(`No managed add-on ${name} is on`);
+    if (this.addonInstalls.get(name) !== null) {
+      this.addonsDone = Promise.all([this.addonsDone, this.installAddon(name, source)]);
+    }
+    await this.addonsDone;
+    const failed = this.addonInstalls.get(name);
+    if (failed) throw new AgyUnavailable(failed);
+    const version = this.addonVersion(name);
+    if (!version) throw new AgyUnavailable("No installed add-on version found.");
+    return version;
   }
 
   /** The app switched an add-on on or off: the next conversation has it so. */
@@ -1436,14 +1577,22 @@ export class AgyRuntimeManager {
   }
 
   /**
-   * With `addons`, agy takes its plugins from [addonsDir] and all else (login,
-   * conversations) from `geminiDir` still, by a path agy wants relative.
+   * With `addons`, agy takes what it is customized by (plugins, skills, hooks)
+   * from [addonsDir] and all else (login, conversations) from `geminiDir`
+   * still, by a path agy wants relative.
    */
-  acpArgumentsFor(geminiDir: string, addons = false): string[] {
-    const args = ["acp", "--disable-telemetry", "--gemini-dir"];
+  acpArgumentsFor(geminiDir: string, addons = false, addonsDir = this.addonsDir): string[] {
+    const args = ["acp", "--disable-telemetry"];
+    if (this.ctx.config.terminalSandbox === true) args.push("--sandbox");
+    const agent = this.ctx.config.agent;
+    if (addons && typeof agent === "string" && agent.trim()) {
+      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.:@-]*$/u.test(agent.trim())) throw new AgyUnavailable("Invalid agy agent name.");
+      args.push("--agent", agent.trim());
+    }
+    args.push("--gemini-dir");
     if (!addons) return [...args, geminiDir];
     const data = path.join(geminiDir, "antigravity-cli");
-    return [...args, this.addonsDir, "--app-data-dir", path.relative(this.addonsDir, data)];
+    return [...args, addonsDir, "--app-data-dir", path.relative(addonsDir, data)];
   }
 
   get liveCount(): number {
@@ -1947,7 +2096,7 @@ export class AgyRuntimeManager {
    */
   async start(
     cwd: string,
-    opts?: { addons?: boolean; compactAt?: number | null },
+    opts?: { addons?: boolean; compactAt?: number | null; projectMcp?: string[] },
   ): Promise<AgyProcessTransport> {
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
       throw new AgyUnavailable(`The folder ${cwd} is gone`);
@@ -1964,27 +2113,31 @@ export class AgyRuntimeManager {
     }
     this.evictIfNeeded();
     const available = await this.syncAddons();
-    const addons = opts?.addons === false ? "" : available;
+    const addons = opts?.addons !== false;
     // agy takes it from its environment: a spare for another one is of no use,
     // but for a question by the way (a title), which says none.
     const compactAt = opts?.compactAt === undefined ? this.compactAt : opts.compactAt;
     const asBefore = compactAt === this.compactAt;
     if (!asBefore) this.dropSpare();
     this.compactAt = compactAt;
+    // A spare already read its startup config and must never carry another project's servers.
+    if (addons && !this.isRemote && opts?.projectMcp?.length) {
+      return this.launch(cwd, { env, addons, compactAt, projectMcp: opts.projectMcp });
+    }
     // One still warming up is ahead of any started now: Google is asked already.
-    if (asBefore && addons === available && this.warmInFlight) {
+    if (asBefore && addons && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
     }
     // Local tools can appear or disappear without a settings change.
     if (this.spare && this.spareAddons !== available) this.dropSpare();
-    const spare = addons === this.spareAddons ? this.takeSpare() : null;
+    const spare = addons ? this.takeSpare() : null;
     if (spare) {
       spare.idle = false;
       spare.touch();
       if (this.autoWarm) this.warm();
       return spare;
     }
-    const transport = await this.launch(cwd, { env, sync: false, addons: !!addons, compactAt });
+    const transport = await this.launch(cwd, { env, sync: false, addons, compactAt });
     if (this.autoWarm) this.warm();
     return transport;
   }
@@ -2072,6 +2225,7 @@ export class AgyRuntimeManager {
       extraArguments?: string[];
       sync?: boolean;
       geminiDir?: string;
+      projectMcp?: string[];
       addons?: boolean;
       compactAt?: number | null;
     },
@@ -2093,18 +2247,25 @@ export class AgyRuntimeManager {
       const geminiDir = opts?.geminiDir ?? this.home;
       await mkdir(geminiDir, { recursive: true });
       await this.syncProviderSettings(geminiDir);
+      if (geminiDir === this.home) await this.askBeforeEdits();
       const given = { ...(opts?.processEnvironment ?? resolvedEnv) };
       if (opts?.compactAt) given.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(opts.compactAt);
       const processEnv = opts?.addons ? this.withAddonPaths(given) : given;
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
       }
+      const dataDir = process.platform === "linux" ? path.join(geminiDir, "antigravity-cli") : undefined;
+      const projectHome = opts?.projectMcp && await projectMcpHome(this.addonsDir, cwd, opts.projectMcp, dataDir);
+      const isolated = dataDir && projectHome;
+      const cleanup = () => {
+        if (projectHome) void rm(projectHome, { recursive: true, force: true }).catch(() => {});
+      };
       let proc: ReturnType<typeof Bun.spawn>;
       try {
         proc = Bun.spawn(
           [
             executable,
-            ...this.acpArgumentsFor(geminiDir, opts?.addons),
+            ...this.acpArgumentsFor(isolated ?? geminiDir, opts?.addons, projectHome),
             ...(opts?.extraArguments ?? []),
           ],
           {
@@ -2118,13 +2279,16 @@ export class AgyRuntimeManager {
           },
         );
       } catch (error) {
+        cleanup();
         throw new AgyUnavailable("Antigravity could not start", {
           detail: `${executable}\n${error instanceof Error ? error.message : String(error)}`,
           cause: error,
         });
       }
       const transport = new AgyProcessTransport(proc, {
+        mcpDir: isolated && path.join(isolated, "antigravity-cli", "mcp"),
         onExit: () => {
+          cleanup();
           this.live.delete(transport);
           const exitedVersion = this.liveVersions.get(transport) ?? null;
           this.liveVersions.delete(transport);
@@ -2224,7 +2388,7 @@ export class AgyRuntimeManager {
         if (generation !== this.spareGeneration) return;
         const transport = await this.launch(this.home, {
           sync: false,
-          addons: !!addons,
+          addons: true,
           compactAt: this.compactAt,
         });
         const connection = this.queryConnection(transport);
@@ -4112,11 +4276,16 @@ export class AgyRuntimeManager {
       apiBaseUrl: this.apiBaseUrl,
       addons: this.addons
         .filter(([, addon]) => typeof addon === "string")
-        .map(([name]) => ({
-          name,
-          version: this.addonFiles("plugin.json").find(([n]) => n === name)?.[1]?.version ?? null,
-          error: this.addonInstalls.get(name) ?? null,
-        })),
+        .map(([name]) => {
+          const version = this.addonVersion(name);
+          return {
+            name,
+            version,
+            latest: this.newerAddon(name, version),
+            updating: version !== null && this.addonInstalls.get(name) === null,
+            error: this.addonInstalls.get(name) ?? null,
+          };
+        }),
       now: this.now(),
     };
   }
@@ -4145,11 +4314,11 @@ export class AgyRuntimeManager {
         }
       }
       if (opts?.refresh) {
-        try {
-          await this.latestVersion(undefined, { silent: true });
-        } catch {
+        await Promise.all([
           // Offline: keep installed version only.
-        }
+          this.latestVersion(undefined, { silent: true }).catch(() => {}),
+          this.checkAddons(),
+        ]);
       }
     }
     return buildAgyStatusPanel(this.statusState);

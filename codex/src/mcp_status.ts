@@ -91,17 +91,17 @@ export class CodexMcpStatus {
     };
   }
 
-  localKey(name: string): string | undefined {
+  hostName(key: string): string | undefined {
+    return this.names.get(key);
+  }
+
+  localKey(name: string, allowHost = false): string | undefined {
     const server = [...this.servers.values()].find((s) => s.info.name === name);
     // A remote bridge or another environment must not become a local config key.
-    if (
-      !server ||
-      server.environmentId ||
-      server.info.scope !== "codex" ||
-      !/^[a-zA-Z0-9_-]+$/.test(server.key)
-    )
-      return;
-    return server.key;
+    if (!server || server.environmentId || !/^[a-zA-Z0-9_-]+$/.test(server.key)) return;
+    if (server.info.scope === "codex") return server.key;
+    if (allowHost && server.info.scope === "host" && name !== "remote" &&
+        this.config.serverKeys.get(name) === server.key) return server.key;
   }
 
   private snapshot(): McpServer[] {

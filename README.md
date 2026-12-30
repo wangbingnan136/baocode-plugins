@@ -2,6 +2,8 @@
 
 The plugins of the app, all of them: `catalog.json` lists every plugin the app's Plugins page offers, and each folder here is one plugin's. The agent kernels (Codex, Gemini CLI, Cursor, OpenCode, Kimi, …) were split out of the app's `kernels/plugins/`, so the app no longer ships them; each is a standalone package as described in BaoCode's `kernels/README.md`.
 
+See the [AGY and Codex upgrade plan (中文)](docs/CLI内核升级方案.md) for command behavior, deployment requirements and verification steps.
+
 ## How the app uses this repository
 
 - **List**: on startup, and from the Plugins page's refresh button, the app downloads `catalog.json` from the `main` branch here, and each entry's icon from `<id>/`, and keeps the last copy for when it is offline. The sidebar's Plugins → Discover lists those entries; the page is the only place plugins are found and managed.
@@ -49,10 +51,12 @@ A `tool` entry:
 
 An `addon` entry's `addon` object is one of two:
 
-- `kernel` and `source`: a plugin of the agent of that `id`, from `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest.
+- `kernel` and `source`: a plugin of the agent of that `id`, from `https://github.com/<owner>/<repo>`. The entry's `id` is the name in the plugin's own manifest. `installed` says where the agent's plugin keeps its `package.json`, from the app's data folder: that is the version here.
 - `agents` and `instructions`: words each of those agents is told, `claude-code` or a kernel's `id`. Claude Code is told by the app, but for a user whose own Claude Code runs a plugin of that `id` already.
 
 It is off until the user turns it on. A DioCode that does not know the type does not list it.
+
+**A newer version** (DioCode after 0.11.0). While an add-on is on, the app compares the version here with the `package.json` of its repository, as it does for the plugins themselves, and offers the newer one on its card and page. A plugin of an agent's own is updated by that agent's plugin, asked with the action `updateAddon:<id>`. Words with a `source` and their own `version` are taken from that repository's release (the tag `v<version>`): each command that names a `file` there gets its text, without the front matter, and the entry's `note` under it. One without a `file` stays the catalog's, and so does all where a file cannot be had. The catalog's own words are used again once its `version` is as new. A tool takes up each release by itself; its page can look at once.
 
 **What an agent's plugin is given.** The app keeps what is on for an agent in its plugin's setting `addons`, by the entry's `id`, and the plugin does the rest:
 
