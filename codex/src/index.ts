@@ -2079,9 +2079,10 @@ class CodexSession implements KernelSession {
         const settlePending = this.pendingCancelResolvers.get(id);
         this.pendingCancelResolvers.delete(id);
         settlePending?.();
-        this.sendInterrupt(serverId);
+        // A late turn/started notification may already have stopped this same turn.
+        if (!this.finishedIds.has(serverId)) this.sendInterrupt(serverId);
       }
-      this.finishedIds.add(serverId);
+      this.recordFinishedServerTurn(serverId);
       return;
     }
     if (this.ctx.persist !== false && !this.turnIds.has(id)) {
@@ -3563,9 +3564,8 @@ class CodexSession implements KernelSession {
     }
   }
 
-  private sendInterrupt(turnId = this.serverTurnId): void {
+  private sendInterrupt(turnId = this.serverTurnId, threadId = this.threadId): void {
     const client = this.client;
-    const threadId = this.threadId;
     if (!turnId || !threadId || !client) return;
     const graceMs = activeCodexSessionTimings.cancelGraceMs;
     const task = client
@@ -3699,10 +3699,9 @@ class CodexSession implements KernelSession {
     )
       return;
     if (starts && !this.activeTurnId && serverId) {
-      // Of Codex's own toward a goal, with nothing in the chat to show it or stop it by.
-      void this.client
-        ?.request("turn/interrupt", { threadId: eventThreadId, turnId: serverId })
-        .catch(() => {});
+      // A goal can start unattended, or the user can cancel before turn/start replies.
+      this.recordFinishedServerTurn(serverId);
+      this.sendInterrupt(serverId, eventThreadId ?? this.threadId ?? this.resumeId);
       return;
     }
     if (!this.activeTurnId && method !== "thread/name/updated") return;
@@ -4258,12 +4257,6 @@ class CodexSession implements KernelSession {
   }
 
   private flushSubTurnItems(interrupted: boolean): void {
-    if (this.serverTurnId) {
-      this.finishedIds.add(this.serverTurnId);
-      if (this.finishedIds.size > 128)
-        this.finishedIds.delete(this.finishedIds.values().next().value!);
-    }
-    this.serverTurnId = null;
     this.edits.clear();
     this.activity.endTurn(interrupted);
     if (this.threadId) void this.terminals?.refresh();
@@ -4309,10 +4302,9 @@ class CodexSession implements KernelSession {
     }
   }
 
-  private recordFinishedServerTurn(): void {
-    const serverId = this.serverTurnId;
-    this.serverTurnId = null;
+  private recordFinishedServerTurn(serverId = this.serverTurnId): void {
     if (!serverId) return;
+    if (this.serverTurnId === serverId) this.serverTurnId = null;
     this.finishedIds.add(serverId);
     if (this.finishedIds.size > 128) {
       this.finishedIds.delete(this.finishedIds.values().next().value!);

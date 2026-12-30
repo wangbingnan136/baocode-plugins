@@ -116,6 +116,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       active = params.clientUserMessageId;
       const input = params.input[0].text;
+      if (input === "wait" && process.env.HOLD_START) {
+        while (!await Bun.file(process.env.TEST_LOG + ".ready").exists()) await Bun.sleep(5);
+      }
       event("turn/started",{turn:{id:active}});
       reply({turn:{id:active}});
       if (input === "wait") break;
@@ -299,19 +302,20 @@ describe("Codex integrated session", () => {
   });
 
   test("supports queued cancellation, move, stale completion filtering and concurrent input", async () => {
-    const { session, send, requests, events, ended } = await make();
+    const { session, send, requests, events, ended, host } = await make({}, false, { HOLD_START: "1" });
     const first = send("wait");
     await until(() => requests("turn/start").length === 1);
     const rest = [send("second"), send("drop"), send("late")];
     expect(await session.cancelQueued!("drop")).toBe(true);
     await session.moveQueued!("late", 0);
     await session.cancel!();
+    writeFileSync(host.env.TEST_LOG + ".ready", "");
     await Promise.all([first, ...rest]);
     expect(ended().map((e) => e.turnId)).toEqual(["wait", "late", "second"]);
     expect(ended()[0].interrupted).toBe(true);
     expect(events.some((e) => e.type === "itemCompleted" && e.id === "msg")).toBe(true);
     expect(events.some((e) => e.type === "textDelta" && e.id === "x")).toBe(false);
-    expect(requests("turn/interrupt")).toHaveLength(1);
+    expect(requests("turn/interrupt").map((r) => r.params.turnId)).toEqual(["wait"]);
   });
 
   test("steers an active turn without starting a second one", async () => {

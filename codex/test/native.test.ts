@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, until } from "./harness.ts";
 import plugin from "../src/index.ts";
@@ -341,18 +342,22 @@ test.skipIf(!binary)("native local commands change modes, inspect files and use 
         expect(saved).toContain("A local test reply.");
         expect(saved).not.toContain("not for display");
       }
-      if (command === "/worktree list") expect(reply).toContain(cwd);
+      if (command === "/worktree list") {
+        // Git uses forward slashes and Windows can give the temp directory an 8.3 alias.
+        const roots = await Promise.all(reply.split("\n").map((line) => realpath(line.slice(2))));
+        expect(roots).toContain(await realpath(cwd));
+      }
       if (command === "/worktree new confirm") {
         const path = reply.split("`")[1];
         expect(path && existsSync(join(path, ".git"))).toBe(true);
       }
-      if (command === "/cd sub") expect(reply).toContain(join(cwd, "sub"));
+      if (command === "/cd sub") expect(reply).toContain(await realpath(join(cwd, "sub")));
       if (command === "/fork Probe") expect(reply).toContain("Fork created");
       if (command === "/mention 演示") expect(reply).toContain("演示.txt");
     }
     expect(sent).toHaveLength(count);
     expect(events.filter(e => e.type === "turnStarted")).toHaveLength(events.filter(e => e.type === "turnEnded").length);
-    expect((await run("/pwd"))).toContain(cwd);
+    expect(await run("/pwd")).toContain(await realpath(cwd));
   } finally {
     await stop();
   }
