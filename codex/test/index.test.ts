@@ -812,6 +812,7 @@ while (true) {
     if (msg.method === "initialize") send({ id: msg.id, result: {} });
     else if (msg.method === "model/list") send({ id: msg.id, result: { data: [] } });
     else if (msg.method === "thread/resume") send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
+    else if (msg.method === "thread/goal/get") send({ id: msg.id, result: { goal: null } });
     else if (msg.method === "turn/start") {
       const n = ++turnIdx;
       const tid = "srv-" + n;

@@ -110,32 +110,38 @@ function effortOptions(entries: unknown[]): KernelOption[] {
   return [...result.values()];
 }
 
+/** The speed picked, by the ids of [fastTierOf]'s options; "standard" is none of them. */
+export function normalizeSpeed(value: string | undefined): string {
+  const lower = value?.trim().toLowerCase();
+  if (!lower || lower === "default") return "standard";
+  return lower === "priority" ? "fast" : lower;
+}
+
 function fastTierOf(row: Record<string, unknown>):
   | { options: KernelOption[]; wireTier?: string }
   | undefined {
   const rawServiceTiers = row.serviceTiers ?? row.service_tiers;
   if (Array.isArray(rawServiceTiers)) {
+    const options = new Map<string, KernelOption>();
+    let wireTier: string | undefined;
     for (const entry of rawServiceTiers) {
       const tier = record(entry);
-      const id = field(entry) ?? field(tier.id ?? tier.tier);
       const name = field(tier.name ?? tier.label);
-      const lowerId = id?.toLowerCase();
-      const lowerName = name?.toLowerCase();
-      if (lowerId === "priority" || lowerId === "fast" || lowerName === "fast") {
-        const description = field(tier.description);
-        return {
-          options: [
-            {
-              id: "fast",
-              label: name ?? "Fast",
-              description: description ?? DEFAULT_FAST[0]!.description,
-              icon: "fast",
-            },
-          ],
-          wireTier: id ?? "fast",
-        };
-      }
+      const id = field(entry) ?? field(tier.id ?? tier.tier) ?? name;
+      if (!id) continue;
+      // Fast has another name on the wire; the others (ultrafast, say) go by their own.
+      const fast = normalizeSpeed(id) === "fast" || name?.toLowerCase() === "fast";
+      if (fast) wireTier ??= id;
+      const key = fast ? "fast" : id;
+      if (options.has(key)) continue;
+      options.set(key, {
+        id: key,
+        label: name ?? id[0]!.toUpperCase() + id.slice(1),
+        description: field(tier.description) ?? (fast ? DEFAULT_FAST[0]!.description : ""),
+        icon: "fast",
+      });
     }
+    if (options.size) return { options: [...options.values()], wireTier };
   }
   const rawSpeedTiers = row.additionalSpeedTiers ?? row.additional_speed_tiers;
   if (Array.isArray(rawSpeedTiers)) {

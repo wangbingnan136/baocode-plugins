@@ -8,6 +8,7 @@ import type {
 } from "@baocode/kernel-sdk";
 
 import {
+  agentName,
   allocateSwarmSeq,
   assignUniqueWorkerName,
   snapshot,
@@ -155,6 +156,8 @@ interface AgentRun {
  */
 export class CodexActivity {
   private sequence = 0;
+  /** The review of this turn: Codex says it once more, as a message. */
+  review?: string;
   private previousPlan?: string;
   private readonly runs = new Map<string, AgentRun>();
   private readonly workerNicknames = new Map<string, string>();
@@ -178,11 +181,14 @@ export class CodexActivity {
       const parent = text(thread?.parentThreadId ?? spawned?.parent_thread_id);
       const id = text(thread?.id);
       if (!thread || !id || id === main || !parent || (main && parent !== main)) return false;
-      const nickname = text(thread.agentNickname ?? spawned?.agent_nickname);
+      const nickname = agentName(
+        spawned?.agent_path,
+        thread.agentNickname ?? spawned?.agent_nickname,
+      );
       this.updateAgent(
         id,
         {
-          description: nickname ?? text(spawned?.agent_path),
+          description: nickname,
           agentType: text(thread.agentRole ?? spawned?.agent_role),
           prompt: text(thread.preview),
           model: text(thread.model),
@@ -234,6 +240,8 @@ export class CodexActivity {
     }
     if (method === "warning" || method === "guardianWarning") {
       const message = text(params.message);
+      // Said of every review, and told by its own event (see reviews.ts).
+      if (/^Automatic approval review (?:approved|denied)\b/.test(message ?? "")) return true;
       if (message) this.emit().notice(`warning:${++this.sequence}`, "warning", message);
       return true;
     }
@@ -257,6 +265,7 @@ export class CodexActivity {
               status: agentStatus(item.kind),
             },
             item.kind === "started" ? id : undefined,
+            agentName(item.agentPath),
           );
         }
         return true;
@@ -266,7 +275,10 @@ export class CodexActivity {
         const review = text(item.review);
         if (done && review) {
           if (item.type === "enteredReviewMode") this.emit().notice(id, "info", review);
-          else this.emit().assistantDone(id, review, { final: true });
+          else {
+            this.review = review;
+            this.emit().assistantDone(id, review, { final: true });
+          }
         }
         return true;
       }
@@ -409,6 +421,7 @@ export class CodexActivity {
     const turn = record(params.turn);
     const turnId = text(params.turnId ?? turn?.id);
     if (run.card.status !== "running" || (turnId && run.turnId && turnId !== run.turnId)) return;
+    const stoppable = !!run.turnId;
     if (turnId) run.turnId = turnId;
     const item = record(params.item);
     if (method === "turn/completed") {
@@ -441,7 +454,7 @@ export class CodexActivity {
       const tokens = record(record(params.tokenUsage)?.total)?.totalTokens;
       if (typeof tokens !== "number" || tokens < 0) return;
       run.card.tokens = tokens;
-    } else return;
+    } else if (stoppable || !turnId) return;
     this.publish(run);
   }
 
@@ -455,24 +468,35 @@ export class CodexActivity {
     if (this.streamingItems.size === 0) this.flushAgents();
   }
 
+  private tasks(): KernelTask[] {
+    return [...this.runs.values()].map(({ card, id, childId, turnId }) => ({
+      id,
+      // What shows it: its worker in the swarm, or a card of its own.
+      toolUseId: this.mainThread() ? childId : id,
+      kind: "agent",
+      description: card.description,
+      status: card.status ?? "running",
+      startedAt: card.startedAt!,
+      stoppable: card.status === "running" && !!turnId,
+      summary: card.activity ?? card.result?.slice(0, 200),
+    }));
+  }
+
+  /** The running turn behind one of the tasks, to interrupt it by. */
+  turnOf(taskId: string): { threadId: string; turnId: string } | undefined {
+    const run = [...this.runs.values()].find(({ id }) => id === taskId);
+    return run?.turnId && run.card.status === "running"
+      ? { threadId: run.childId, turnId: run.turnId }
+      : undefined;
+  }
+
   private flushAgents(): void {
     if (!this.deferred.size) return;
     const parent = this.mainThread();
     this.deferred.clear();
     if (!parent) {
       for (const run of this.runs.values()) this.emit().agent(run.id, { ...run.card });
-      this.publishTasks(
-        [...this.runs.values()].map(({ card, id }) => ({
-          id,
-          toolUseId: id,
-          kind: "agent",
-          description: card.description,
-          status: card.status ?? "running",
-          startedAt: card.startedAt!,
-          stoppable: false,
-          summary: card.activity ?? card.result?.slice(0, 200),
-        })),
-      );
+      this.publishTasks(this.tasks());
       return;
     }
     const usedNames = new Set<string>();
@@ -515,21 +539,11 @@ export class CodexActivity {
       });
     }
     this.emit().swarmReported(snapshot(parent, workers, messages));
-    this.publishTasks(
-      [...this.runs.values()].map(({ card, id }) => ({
-        id,
-        toolUseId: id,
-        kind: "agent",
-        description: card.description,
-        status: card.status ?? "running",
-        startedAt: card.startedAt!,
-        stoppable: false,
-        summary: card.activity ?? card.result?.slice(0, 200),
-      })),
-    );
+    this.publishTasks(this.tasks());
   }
 
   endTurn(interrupted: boolean): void {
+    this.review = undefined;
     this.streamingItems.clear();
     this.flushAgents();
     for (const [id, tool] of this.openTools) {

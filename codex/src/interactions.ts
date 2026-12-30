@@ -1,26 +1,30 @@
 import {
   parseUnifiedDiff,
+  resolveLocalized,
   type ApprovalPreview,
   type ApprovalRequest,
   type InteractionAnswer,
+  type LocalizedText,
   type Question,
   type QuestionRequest,
   type RpcId,
   type SessionEmitter,
 } from "@baocode/kernel-sdk";
 import type { CodexClient } from "./client.ts";
+import { codexServerName } from "./mcp.ts";
 
 type Params = Record<string, unknown>;
 type Prompt = Omit<ApprovalRequest, "id"> | Omit<QuestionRequest, "id">;
 type Reply = (answer?: InteractionAnswer) => Params;
 interface Pending {
-  rpcId: RpcId;
-  reply: Reply;
+  /** None for questions the model does not wait on. */
+  rpcId?: RpcId;
+  settle(answer?: InteractionAnswer): void;
   url?: string;
   opening?: boolean;
 }
 
-const ALWAYS = "Approve for this session";
+const SESSION: LocalizedText = { en: "Approve for this session", zh: "本次对话里都允许" };
 const TYPE_HERE = "Type here";
 const BLANK = "Leave blank";
 const CANCEL = { action: "cancel", content: null, _meta: null };
@@ -36,6 +40,28 @@ function text(value: unknown): string | undefined {
 
 function show(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
+function always(what: string): LocalizedText {
+  const line = what.replace(/\s+/g, " ").trim();
+  const short = line.length > 80 ? `${line.slice(0, 79)}…` : line;
+  return { en: `Always allow: ${short}`, zh: `以后都允许：${short}` };
+}
+
+/** The yes that lasts longest of those Codex offers, to send back as it came, and what it lets through. */
+function lastingYes(choices: unknown): { decision: unknown; label: LocalizedText } | undefined {
+  const offered: unknown[] = Array.isArray(choices) ? choices : ["acceptForSession"];
+  for (const decision of offered) {
+    const rule = record(record(decision)?.acceptWithExecpolicyAmendment)?.execpolicy_amendment;
+    if (Array.isArray(rule) && rule.length) {
+      // What a shell is handed is one whole command; anything else, how a command starts.
+      const script = rule.length === 3 && /^-l?c$/.test(rule[1]) ? rule[2] : undefined;
+      return { decision, label: always(script ?? `${rule.join(" ")} …`) };
+    }
+    const host = record(record(record(decision)?.applyNetworkPolicyAmendment)?.network_policy_amendment);
+    if (host?.action === "allow") return { decision, label: always(String(host.host)) };
+  }
+  return offered.includes("acceptForSession") ? { decision: "acceptForSession", label: SESSION } : undefined;
 }
 
 function filePreview(params: Params, changes: unknown): ApprovalPreview | undefined {
@@ -72,12 +98,26 @@ function filePreview(params: Params, changes: unknown): ApprovalPreview | undefi
   return details ? { type: "text", text: details } : undefined;
 }
 
+/** What `request_user_input_async` asks: Codex sends it as a message of the model's. None for any other. */
+export function asyncQuestions(item: Params): Question[] {
+  if (item.delivery !== "async" || !Array.isArray(item.questions)) return [];
+  return item.questions.flatMap((entry) => {
+    const prompt = text(record(entry)?.title);
+    if (!prompt) return [];
+    const options = Array.isArray(entry.options) ? entry.options.filter(text) : [];
+    return [{
+      prompt, options: options.map((label: string) => ({ label })),
+      allowOther: true, otherLabel: TYPE_HERE,
+    }];
+  });
+}
+
 function approved(answer?: InteractionAnswer): boolean {
   return answer?.type === "approval" &&
     (answer.decision === "allowOnce" || answer.decision === "allowAlways");
 }
 
-function sessionGrant(answer?: InteractionAnswer): boolean {
+function lastingGrant(answer?: InteractionAnswer): boolean {
   return answer?.type === "approval" && answer.decision === "allowAlways";
 }
 
@@ -192,7 +232,9 @@ export class CodexInteractions {
     private readonly canGrantPermissions: () => boolean = () => true,
     private readonly openUrl?: (url: string) => Promise<boolean>,
     private readonly autoApproveMcp: () => boolean = () => false,
-    private readonly serverName: (key: string) => string = (key) => key,
+    /** The app's MCP servers, by the key each has in Codex. */
+    private readonly serverKeys?: ReadonlyMap<string, string>,
+    private readonly locale = "en",
   ) {}
 
   /** Whether any approval or question interaction is currently awaiting the user. */
@@ -205,22 +247,38 @@ export class CodexInteractions {
     if (Array.isArray(changes)) this.patches.set(itemId, changes);
   }
 
+  /** Asks what the model goes on without; `done` gets an answer to each, nothing once they are skipped. */
+  ask(questions: Question[], done: (answers?: string[]) => void): void {
+    const id = `question:${++nextInteraction}`;
+    this.pending.set(id, {
+      settle(answer) {
+        const said = questions.map((_, i) =>
+          picksFor(answer, i).filter((pick) => pick !== TYPE_HERE && text(pick)).join(", "));
+        done(said.some(Boolean) ? said : undefined);
+      },
+    });
+    this.emit().interactionRequested({ id, type: "question", title: "Codex", questions });
+  }
+
   request(rpcId: RpcId, method: string, params: Params): void {
     for (const pending of this.pending.values()) {
       if (pending.rpcId === rpcId) return;
     }
     const ask = (prompt: Prompt, reply: Reply, url?: string) => {
       const id = `${prompt.type}:${++nextInteraction}`;
-      this.pending.set(id, { rpcId, reply, url });
+      this.pending.set(id, {
+        rpcId, url, settle: (answer) => this.client.respond(rpcId, reply(answer)),
+      });
       this.emit().interactionRequested({ ...prompt, id });
     };
+    const say = (label: LocalizedText) => resolveLocalized(label, this.locale);
     const unsupported = () => this.client.respondError(
       rpcId, -32601, `Unsupported server request: ${method}`,
     );
     const invalid = () => this.client.respondError(rpcId, -32602, `Invalid params for ${method}`);
     const reason = text(params.reason);
     const serverKey = text(params.serverName ?? params.server);
-    const server = serverKey && this.serverName(serverKey);
+    const server = serverKey && codexServerName(this.serverKeys, serverKey);
 
     if (method === "item/tool/requestUserInput" || method === "tool/requestUserInput") {
       if (!Array.isArray(params.questions) || !params.questions.length) return invalid();
@@ -303,12 +361,21 @@ export class CodexInteractions {
       const title = isUrl ? `Open URL from ${server ?? "MCP"}` :
         server && tool ? `Allow MCP tool ${server}/${tool}` :
         server ? `Allow MCP request from ${server}` : "Allow MCP request";
-      return ask({ type: "approval", title, toolName, reason: message, preview }, (answer) => {
+      // How long Codex can remember a yes to this tool. The app's servers are not in
+      // its config.toml: there "always" is this session, without a word.
+      const kept = [meta?.persist].flat();
+      const apps = [...(this.serverKeys?.values() ?? [])].some((key) => key === serverKey);
+      const persist = (apps ? ["session"] : ["always", "session"]).find((how) => kept.includes(how));
+      const lasts = persist && say(persist === "session" ? SESSION : always(`${server ?? "MCP"}/${tool ?? "*"}`));
+      return ask({
+        type: "approval", title, toolName, reason: message, preview,
+        ...(lasts ? { alwaysAllowLabel: lasts } : {}),
+      }, (answer) => {
         if (!answer) return CANCEL;
         return {
           action: approved(answer) ? "accept" : "decline",
           content: approved(answer) && !isUrl ? {} : null,
-          _meta: null,
+          _meta: lasts && lastingGrant(answer) ? { persist } : null,
         };
       }, url);
     }
@@ -326,9 +393,9 @@ export class CodexInteractions {
       return ask({
         type: "approval", title: "Grant additional permissions", toolName: "permissions", reason,
         preview: { type: "text", text: show({ cwd: params.cwd, ...permissions }) },
-        alwaysAllowLabel: ALWAYS,
+        alwaysAllowLabel: say(SESSION),
       }, (answer) => approved(answer) && this.canGrantPermissions()
-        ? { permissions, scope: sessionGrant(answer) ? "session" : "turn" } : deny);
+        ? { permissions, scope: lastingGrant(answer) ? "session" : "turn" } : deny);
     }
 
     const legacy = method === "execCommandApproval" || method === "applyPatchApproval";
@@ -374,14 +441,14 @@ export class CodexInteractions {
     if (isMcpApproval && this.autoApproveMcp()) {
       return this.client.respond(rpcId, { decision: "accept" });
     }
+    const lasting = lastingYes(choices);
     return ask({
       type: "approval", title, toolName, reason, preview,
-      ...(offered("acceptForSession") ? { alwaysAllowLabel: ALWAYS } : {}),
+      ...(lasting ? { alwaysAllowLabel: say(lasting.label) } : {}),
     }, (answer) => {
       if (!approved(answer) || (requiresGrant && !this.canGrantPermissions())) return denied;
-      if (sessionGrant(answer)) {
-        if (!offered("acceptForSession")) return denied;
-        return { decision: legacy ? "approved_for_session" : "acceptForSession" };
+      if (lastingGrant(answer)) {
+        return lasting ? { decision: legacy ? "approved_for_session" : lasting.decision } : denied;
       }
       return { decision: legacy ? "approved" : "accept" };
     });
@@ -401,7 +468,7 @@ export class CodexInteractions {
     }
     // Cancellation or a server-side resolution can race the URL callback.
     if (!this.pending.delete(requestId)) return;
-    this.client.respond(pending.rpcId, pending.reply(answer));
+    pending.settle(answer);
     this.emit().interactionResolved(requestId);
   }
 
@@ -414,8 +481,11 @@ export class CodexInteractions {
     }
   }
 
-  clear(): void {
+  /** Gives up on what is open, but with `keepAsked` for the questions the model does not wait on. */
+  clear(keepAsked = false): void {
     this.patches.clear();
-    for (const id of [...this.pending.keys()]) void this.answer(id);
+    for (const [id, { rpcId }] of [...this.pending]) {
+      if (!keepAsked || rpcId !== undefined) void this.answer(id);
+    }
   }
 }

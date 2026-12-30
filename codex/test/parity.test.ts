@@ -102,6 +102,24 @@ test("Codex workers publish a single swarm representation with monotonic seq and
   expect(nextSwarm.messages[0]!.seq).toBeGreaterThan(firstSeq);
 });
 
+test("a subagent goes by the name the model gave it, live and reopened", async () => {
+  // As Codex 0.180 tells of one: its path alone while it runs, a nickname too once listed.
+  const { host, create, emit, events } = fixture(`
+    if(method==="turn/start") {
+      start();
+      event("item/completed",{threadId,turnId,item:{type:"subAgentActivity",id:"c",kind:"started",agentThreadId:"child",agentPath:"/root/check_tests"}});
+      finish();continue;
+    }
+    if(method==="thread/list") {ok({data:[{id:"child",parentThreadId:"primary",agentNickname:"Anscombe",source:{subAgent:{thread_spawn:{agent_path:"/root/check_tests"}}},status:{type:"idle"}}]});continue;}
+  `);
+  await (await create()).send({ id: "root", text: "use one" }, emit);
+  const live = events.flatMap((e) => (e.type === "swarmReported" ? [e.swarm] : [])).at(-1);
+  const reopened = await plugin.restoreSwarm!(host, { sessionId: "local", remoteSessionId: "primary" });
+  for (const swarm of [live, reopened]) {
+    expect(swarm).toMatchObject({ members: [{ role: "coordinator" }, { name: "check_tests", conversationId: "child" }] });
+  }
+});
+
 test("remote command paths cannot cause reads from the desktop even without empty workspace.tools", async () => {
   const { dir, create, frames, states, emit } = fixture();
   const path = dir + "/SKILL.md";

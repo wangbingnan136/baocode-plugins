@@ -48,7 +48,8 @@ function harness() {
     swarms()
       .at(-1)
       ?.members.filter((m) => m.role === "worker") ?? [];
-  return { events, activity, notify, item, cards, agents, tools, swarms, workers };
+  const tasks = () => events.flatMap((e) => (e.type === "tasks" ? [e.tasks] : [])).at(-1) ?? [];
+  return { events, activity, notify, item, cards, agents, tools, swarms, workers, tasks };
 }
 
 describe("Codex activity", () => {
@@ -283,11 +284,11 @@ describe("Codex activity", () => {
     item(launch);
     expect(agents()).toBeEmpty();
     expect(workers()).toMatchObject([{ conversationId: "child", status: "stopped" }]);
-    expect(swarms().at(-1)?.messages).toMatchObject([{ agent: "worker-child", text: "Finished" }]);
+    expect(swarms().at(-1)?.messages).toMatchObject([{ agent: "worker", text: "Finished" }]);
   });
 
   test("modern lifecycle items and child notifications never terminate or bill the main turn", () => {
-    const { notify, item, events, agents, workers, swarms, tools } = harness();
+    const { notify, item, events, agents, workers, swarms, tools, tasks, activity } = harness();
     const child = { threadId: "child", turnId: "child-turn" };
     item({
       type: "subAgentActivity",
@@ -297,7 +298,11 @@ describe("Codex activity", () => {
       kind: "started",
       model: "codex",
     });
+    const [{ id: task }] = tasks();
+    expect([tasks()[0]!.stoppable, activity.turnOf(task)]).toEqual([false, undefined]);
     expect(notify("turn/started", { ...child, turn: { id: child.turnId } })).toBeTrue();
+    // Its own turn is what stops it, not the main one.
+    expect([tasks()[0]!.stoppable, activity.turnOf(task)]).toEqual([true, child]);
     expect(
       notify("item/started", {
         ...child,
@@ -352,7 +357,7 @@ describe("Codex activity", () => {
       }),
     ).toBeTrue();
     expect(workers()[0]).toMatchObject({ status: "stopped", postsCount: 1 });
-    expect(swarms().at(-1)?.messages).toMatchObject([{ agent: "worker-child", text: "Clean tree" }]);
+    expect(swarms().at(-1)?.messages).toMatchObject([{ agent: "review", text: "Clean tree" }]);
     expect(tools()).toBeEmpty();
     expect(
       events.every(

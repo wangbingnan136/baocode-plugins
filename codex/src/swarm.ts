@@ -32,6 +32,7 @@ interface ChildThread {
   parentThreadId?: string;
   status?: { type?: string };
   model?: string;
+  source?: { subAgent?: { thread_spawn?: { agent_path?: string | null } } };
 }
 
 const nextSeqBySwarm = new Map<string, number>();
@@ -41,6 +42,15 @@ export function allocateSwarmSeq(swarmId: string): number {
   const next = (nextSeqBySwarm.get(swarmId) ?? 0) + 1;
   nextSeqBySwarm.set(swarmId, next);
   return next;
+}
+
+/**
+ * What a subagent goes by: the end of its path (`/root/helper`), which the
+ * models know it by too; from an older Codex, the nickname it gives it.
+ */
+export function agentName(path: unknown, nickname?: unknown): string | undefined {
+  const name = (typeof path === "string" && path.split("/").at(-1)) || nickname;
+  return typeof name === "string" && name ? name : undefined;
 }
 
 /** Shared canonical worker name used by both live events and history restore. */
@@ -121,7 +131,11 @@ export async function restoreSwarm(
         (t): Worker => ({
           conversationId: t.id,
           role: "worker",
-          name: assignUniqueWorkerName(t.id, t.agentNickname, used),
+          name: assignUniqueWorkerName(
+            t.id,
+            agentName(t.source?.subAgent?.thread_spawn?.agent_path, t.agentNickname),
+            used,
+          ),
           model: t.model,
           startedAt: 0,
           status: t.status?.type === "active" ? "working" : "stopped",

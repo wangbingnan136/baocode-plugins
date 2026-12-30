@@ -28,9 +28,9 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
 
 ## Supported workflows
 
-- Discover models, per-model reasoning effort, per-model Fast mode (`serviceTier`
-  priority tier), and context window presets (`Default`, `272K`, `400K`, `872K`,
-  `1M`). Changing context size mid-session reloads persisted threads with the new
+- Discover models, per-model reasoning effort, the speeds each model lists
+  (`serviceTier`: Fast, Ultrafast), and context window presets (`Default`, `272K`,
+  `400K`, `872K`, `1M`). Changing context size mid-session reloads persisted threads with the new
   `model_context_window` override. Send text, notes and images. Stream replies,
   reasoning summaries, terminal output, file changes and tool results.
 - Queue, reorder or cancel follow-ups. Send a queued message to the active turn
@@ -42,12 +42,33 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
 - Run explicitly listed skill and command prompts with quoted arguments, numbered
   placeholders and skill directories. The original slash command stays in the chat.
   A remote workspace resolves its own paths through its MCP bridge.
-- Use `/review [instructions]` in Agent mode or `/compact` for native operations.
-  Use `/diff` and `/init` for guided prompts. `/new` switches to a fresh thread.
+- Use `/review` in Agent mode for what is uncommitted, or with `--base <branch>`,
+  `--commit <sha>` or instructions of your own, and `/compact` for native operations.
+  Use `/diff` and `/init` for guided prompts. `/new [name]` (`/clear`) switches to a
+  fresh thread.
+- The CLI's commands that need no turn of the model's are answered as in its terminal
+  (`src/commands.ts`): `/status`, `/recap`, `/ps`, `/stop`, `/hooks`, `/plugins`,
+  `/memories`, `/rename`. `/hooks`, `/plugins` and `/memories` change `config.toml`, for
+  new conversations. Those only a terminal has a use for, or that have a place of their
+  own in the app, say so instead of going to the model as a message.
+- `!command` runs a command and tells the model what it printed.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
+- Set Codex's own goal with `/goal <objective>`; `/goal`, `/goal pause`, `/goal resume`
+  and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
+  is complete or blocked, or a usage limit is reached; in the chat that is one turn.
+- Approve a command, a host or an MCP tool for good where Codex offers that: it keeps
+  the rule itself (`rules/default.rules`, `config.toml`). With `Approve for me` Codex
+  reviews what it would ask. What it turns down is told with its reason, and `/approve`
+  lets it through.
+- Stop one Codex subagent alone; the conversation goes on. Each goes by the name the
+  model gave it (`helper` for `/root/helper`), so the agent knows whom you mean by it.
+- A message can join the turn under way (`steer`) where the app offers that. A command
+  that still runs goes on in the background.
 - Show approvals, structured questions, MCP elicitation, plan steps, Codex
-  subagents, and background terminal tasks. Stop only terminals reported by the
+  subagents, and background terminal tasks. Questions Codex asks while it works on
+  (`request_user_input_async`) are cards too: it hears the answer at once, or as its
+  next message once it is done. Stop only terminals reported by the
   current thread. The UI depends on the host adapter in the matching BaoCode build.
 - Discover MCP tools, refresh, reconnect and initiate authentication. Reconnect
   reloads MCP registrations in the current app-server. Toggle a Codex-configured
@@ -71,6 +92,9 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 
 - **No accounts.** BaoCode copies the login and `config.toml` into the plugin's folder as the first session starts, and runs Codex there: without the user's threads and later settings, and with two copies of one login, which can sign each other out. Here `~/.codex` (or `CODEX_HOME`) stays the one in use. `src/accounts.ts` is kept as upstream has it, and not offered.
 - **The user's own `remote` MCP server is not the app's.** Where `config.toml` has one, upstream gives the app's an alias (`remote_baocode`). Here the app also shows the user's as `codex:remote`, so that it is never approved as its own, and the agent is told the alias.
+- **Goals are Codex's own** (`src/goal.ts`). BaoCode's plugin plays them itself, as Claude Code does, with a request of its own to check each stop, which Codex 0.180 refuses. What the app keeps of a goal beside the conversation and what Codex keeps are made one as the conversation opens: one set while another agent had it is handed to Codex with the next message, one met or cleared meanwhile is cleared there. Codex takes an active goal up again as soon as a conversation is opened; here it waits for your next message, as nothing would show it.
+- **`!command` only where the user alone writes.** Codex runs it outside the sandbox, without asking. In a bot's chat it is a message like any other.
+- **The app says who approves, in every turn.** Codex keeps the reviewer to a thread, and takes `auto_review` by itself with some accounts: what is picked in the app holds, not `approvals_reviewer` in `config.toml`.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
 - **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
 - **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills and plugins are links to the user's:
