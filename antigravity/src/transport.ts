@@ -1268,12 +1268,13 @@ export class AgyTransportConnection {
     return deferred.promise;
   }
 
-  notify(method: string, params: Record<string, unknown> = {}): void {
-    if (this._done) return;
+  notify(method: string, params: Record<string, unknown> = {}): boolean {
+    if (this._done) return false;
     try {
       this.transport.write({ jsonrpc: "2.0", method, params });
+      return true;
     } catch {
-      // Transport closed while notifying.
+      return false;
     }
   }
 
@@ -1843,13 +1844,6 @@ export class AgyTransport implements KernelSession {
     AgyTransport.quota = null;
   }
 
-  /** Last command catalog reported by any Antigravity ACP session in this process. */
-  private static cachedCommands: Record<string, unknown>[] = [];
-
-  static resetCachedCommands(): void {
-    AgyTransport.cachedCommands = [];
-  }
-
   /**
    * Ends any live transport for `sessionId` and deletes associated Antigravity
    * sessions via `runtime.deleteSession`.
@@ -2171,8 +2165,13 @@ export class AgyTransport implements KernelSession {
     await this.hydrateStore();
   }
 
+  // A withdrawn item leaves the queue without entering history, so it can be sent again.
+  private hasMessage(uuid: string): boolean {
+    return this.turn?.uuid === uuid || this.queue.some((m) => m.uuid === uuid) || this.onChain(uuid);
+  }
+
   async send(turn: KernelTurn, _emit?: SessionEmitter): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.hasMessage(turn.id)) return;
     const content: Record<string, unknown>[] = [];
     for (const img of turn.images ?? []) {
       content.push({
@@ -2237,6 +2236,7 @@ export class AgyTransport implements KernelSession {
   /** Accepts a Claude Code stream-json message from the host/kernel. */
   write(message: Record<string, unknown>): void {
     if (this.closed) return;
+    if (message.type === "user" && typeof message.uuid === "string" && this.hasMessage(message.uuid)) return;
     if (isRecord(message._brief)) {
       const beforeCommands = JSON.stringify(this.commandList);
       this.currentBrief = message._brief as unknown as ExtendedForeignBrief;
@@ -2264,7 +2264,7 @@ export class AgyTransport implements KernelSession {
       case "user":
         if (
           (message.priority === "now" || this.queue.length === 0) &&
-          this.steer(message)
+          this.steerMessage(message)
         ) {
           return;
         }
@@ -2733,14 +2733,9 @@ export class AgyTransport implements KernelSession {
         }
         const bg = [...this.bgCommands.values()].find((t) => t.taskId === taskId || t.agyTaskId === taskId);
         if (bg) return ok({ stopped: await this.endTask(bg) });
-        const convId = this.subagentConvIds.get(taskId);
-        if (convId) {
-          this.connection?.notify("session/cancel", { sessionId: convId });
-          this.subagentWatches.get(taskId)?.markStopped();
-          this.settleSubagentTask(taskId, "stopped");
-          return ok({ stopped: true });
-        }
-        return ok({ stopped: false });
+        // The host treats this as acceptance. Only the transcript can confirm the outcome.
+        const child = this.activeSubagentTasks.get(taskId);
+        return ok({ stopped: this.requestChildStop(child?.convId) });
       }
       case "rename_session": {
         const title = String(request.title ?? "").trim();
@@ -2904,7 +2899,7 @@ export class AgyTransport implements KernelSession {
     return turn.bgReplyCompleted && this.block === null;
   }
 
-  private steer(message: Record<string, unknown>): boolean {
+  private steerMessage(message: Record<string, unknown>): boolean {
     const turn = this.turn;
     const connection = this.connection;
     const session = this.agySession;
@@ -2978,7 +2973,7 @@ export class AgyTransport implements KernelSession {
   private drainSteerableQueued(): void {
     if (this.queue.length === 0) return;
     const next = this.queue[0];
-    if (this.steer(next)) {
+    if (this.steerMessage(next)) {
       this.queue.shift();
     }
   }
@@ -3019,7 +3014,7 @@ export class AgyTransport implements KernelSession {
     };
 
     await this.hydrateStore(/* forceRefresh */ true);
-    if (this.closed || turn.cancelled) return abortEarly();
+    if (this.closed || turn.cancelled || this.onChain(uuid)) return abortEarly();
 
     this.lastUsed = new Date();
     touchedIdle = true;
@@ -5368,36 +5363,21 @@ export class AgyTransport implements KernelSession {
 
   // --- Swarm worker control & watcher ----------------------------------------
 
+  private requestChildStop(sessionId?: string | null): boolean {
+    if (!sessionId || sessionId === this.agySession || !this.connection) return false;
+    return this.connection.notify("session/cancel", { sessionId });
+  }
+
   private stopSwarmWorker(name: string): boolean {
-    const swarm = this.swarm;
-    if (!swarm) return false;
-    const member = swarm.members.find((m) => m.name === name);
-    if (!member) return false;
-    if (member.conversationId) {
-      this.connection?.notify("session/cancel", {
-        sessionId: member.conversationId,
-      });
-    }
-    this.swarmWatcher?.markStopped(name);
-    this.swarmWatcher?.checkNow();
-    return true;
+    const member = this.swarm?.members.find((m) => m.name === name);
+    if (!member?.isWorking || member.role === "coordinator") return false;
+    return this.requestChildStop(member.conversationId);
   }
 
   private stopAllActiveSwarmWorkers(): void {
-    const swarm = this.swarm;
-    if (!swarm) return;
-    let any = false;
-    for (const m of swarm.members) {
-      if (m.role === "coordinator" || !m.isWorking) continue;
-      if (m.conversationId) {
-        this.connection?.notify("session/cancel", {
-          sessionId: m.conversationId,
-        });
-      }
-      this.swarmWatcher?.markStopped(m.name);
-      any = true;
+    for (const m of this.swarm?.members ?? []) {
+      if (m.role !== "coordinator" && m.isWorking) this.requestChildStop(m.conversationId);
     }
-    if (any) this.swarmWatcher?.checkNow();
   }
 
   private watchSwarm(opts: { asyncInit?: boolean } = {}): void {
@@ -7441,12 +7421,7 @@ export class AgyTransport implements KernelSession {
   }
 
   private builtinCommandNames(): Set<string> {
-    const base =
-      this.commands.length > 0
-        ? this.commands
-        : AgyTransport.cachedCommands.length > 0
-          ? AgyTransport.cachedCommands
-          : DEFAULT_BUILTIN_COMMANDS;
+    const base = this.commands.length > 0 ? this.commands : DEFAULT_BUILTIN_COMMANDS;
     const names = new Set<string>();
     for (const command of base) {
       const rawName = String(command.name ?? "").trim();
@@ -7520,12 +7495,7 @@ export class AgyTransport implements KernelSession {
   }
 
   private get commandList(): Record<string, unknown>[] {
-    const base =
-      this.commands.length > 0
-        ? this.commands
-        : AgyTransport.cachedCommands.length > 0
-          ? AgyTransport.cachedCommands
-          : DEFAULT_BUILTIN_COMMANDS;
+    const base = this.commands.length > 0 ? this.commands : DEFAULT_BUILTIN_COMMANDS;
     const seen = new Set<string>();
     const out: Record<string, unknown>[] = [];
     for (const command of base) {
@@ -7542,6 +7512,7 @@ export class AgyTransport implements KernelSession {
         description: String(command.description ?? ""),
         builtin: true,
         argumentHint: hint,
+        ...(name === "goal" ? { subcommands: ["pause", "resume", "edit", "clear"] } : {}),
       });
     }
     for (const { name, description, hint = "" } of this.ownPrompt ? [] : TERMINAL_COMMANDS) {
@@ -7601,10 +7572,9 @@ export class AgyTransport implements KernelSession {
     const parsed = raw.filter(
       (c): c is Record<string, unknown> => isRecord(c) && typeof c.name === "string",
     );
-    if (parsed.length === 0) return;
+    if (raw.length && !parsed.length) return;
     const before = JSON.stringify(this.commandList);
     this.commands = parsed;
-    AgyTransport.cachedCommands = parsed;
     const after = this.commandList;
     if (JSON.stringify(after) === before) return;
     this.emitStream({

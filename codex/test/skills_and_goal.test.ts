@@ -496,7 +496,9 @@ describe("Codex session skills integration", () => {
 
     // Available synchronously on session/create before app-server even connects.
     const initialNames = env.latestCommands().map((c) => c.name);
-    expect(initialNames).toContain("goal");
+    expect(env.latestCommands().find((c) => c.name === "goal")).toMatchObject({
+      subcommands: ["pause", "resume", "edit", "clear", "budget"],
+    });
     expect(initialNames).toContain("skill");
     expect(initialNames).toContain("caasm-upgrade");
     expect(initialNames).toContain("my-user-skill");

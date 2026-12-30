@@ -98,6 +98,7 @@ export const sessionCommands = (locale: string): KernelCommand[] =>
     name,
     description: resolveLocalized(description, locale),
     ...(argumentHint ? { argumentHint } : {}),
+    ...(name === "goal" ? { subcommands: ["pause", "resume", "edit", "clear", "budget"] } : {}),
   }));
 
 /** What the CLI has a command for and the app a place of its own, or only a terminal needs. */

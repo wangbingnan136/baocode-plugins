@@ -688,7 +688,6 @@ describe("AgyTransport & plugin integration", () => {
     brainDir = join(root, "brain");
     mkdirSync(cwd, { recursive: true });
     mkdirSync(brainDir, { recursive: true });
-    AgyTransport.resetCachedCommands();
     SwarmWatcher.clearDiskCache();
   });
 
@@ -1235,6 +1234,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const init = (await kernel.control("initialize")).response as {
       commands: Array<{ name: string; builtin: boolean; description: string; argumentHint: string }>;
     };
+    expect(init.commands.find((c) => c.name === "goal")).toMatchObject({ subcommands: ["pause", "resume", "edit", "clear"] });
     const deployCmd = init.commands.find((c) => c.name === "deploy");
     expect(deployCmd).toEqual({
       name: "deploy",
@@ -1801,6 +1801,48 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await transport.end();
   });
 
+  test("duplicate host messages never repeat ACP work, but a withdrawn UUID can be sent again", async () => {
+    const wait = deferred<Record<string, unknown>>();
+    const t = terminal((agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("hold")) return wait.promise;
+      return defaultAgent("ok")(agent, method, params);
+    });
+    const write = (uuid: string, text: string, priority = "later") =>
+      t.transport.rawMessage({ type: "user", uuid, priority, message: { role: "user", content: text } });
+    const started = (uuid: string) =>
+      t.stream.filter((m) => m.type === "command_lifecycle" && m.state === "started" && m.command_uuid === uuid);
+    write("held", "hold");
+    write("held", "hold");
+    await waitFor(() => t.told().length > 0);
+    write("later", "withdraw");
+    write("later", "withdraw");
+    expect(await t.transport.rawControl("cancel_async_message", { message_uuid: "later" })).toEqual({ cancelled: true });
+    expect(await t.transport.rawControl("cancel_async_message", { message_uuid: "later" })).toEqual({ cancelled: false });
+    write("add", "join", "next");
+    write("add", "join", "next");
+    expect(started("add")).toHaveLength(1);
+    wait.resolve({ stopReason: "end_turn" });
+    await waitFor(() => t.h.results.length > 0);
+    const turn = { id: "later", text: "now send" };
+    await Promise.all([t.transport.send(turn), t.transport.send(turn)]);
+    write("add", "join");
+    await t.transport.send(turn);
+    expect(started("held")).toHaveLength(1);
+    expect(started("later")).toHaveLength(1);
+    expect(started("add")).toHaveLength(1);
+    expect(t.told()).toHaveLength(3);
+  });
+
+  test("after restart only a new ID can repeat an already recorded user message", async () => {
+    const t = terminal(undefined, {
+      initialChain: [{ type: "user", uuid: "saved", message: { role: "user", content: "again" } }],
+    });
+    await t.transport.send({ id: "saved", text: "again" });
+    expect(t.told()).toHaveLength(0);
+    await t.transport.send({ id: "another", text: "again" });
+    expect(t.told()).toHaveLength(1);
+  });
+
   test("steer, queue while foreground tool runs, cancel_async_message, and interrupt (no sync marker)", async () => {
     const firstPrompt = deferred<Record<string, unknown>>();
     const runtime = new FakeRuntime(
@@ -2261,6 +2303,10 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
           m.input_tokens === 100,
       ),
     ).toBe(true);
+    // ACP cancellation is a notification. A worker can finish normally before it takes effect.
+    const stopChild = () => transport.rawControl("stop_task", { task_id: "toolu_agy_sub_1" });
+    expect(await stopChild()).toEqual({ stopped: true });
+    expect(stream.some((m) => m.subtype === "task_notification" && m.task_id === "toolu_agy_sub_1")).toBe(false);
     appendFileSync(
       subFile,
       `${JSON.stringify({
@@ -2283,6 +2329,9 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       ),
     ).toBe(true);
 
+    expect(await stopChild()).toEqual({ stopped: false });
+    expect(runtime.started[0].requests.filter((r) => r.method === "session/cancel" && r.params.sessionId === convId)).toHaveLength(1);
+
     // MainTranscriptState incremental read & truncation reset.
     const mt = new MainTranscriptState();
     const tmpLog = join(root, "mt.jsonl");
@@ -2299,7 +2348,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(mt.effectiveCheckpoints()).toEqual(["x"]);
   });
 
-  test("Swarm watcher emits swarm_update, stop_task stops worker, restoreSwarm & readSwarmTranscript work", async () => {
+  test("Swarm stop requests target only a working member and wait for its transcript", async () => {
     const swarmId = "agy-swarm-1";
     const workerConv = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
     const swarmDir = join(brainDir, swarmId, ".system_generated", "swarm");
@@ -2322,6 +2371,21 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     );
     const workerLog = join(brainDir, workerConv, ".system_generated", "logs", "transcript.jsonl");
     mkdirSync(dirname(workerLog), { recursive: true });
+    const runtime = new FakeRuntime(
+      () => new FakeAcpTransport(defaultAgent("started", { sessionId: swarmId })),
+      brainDir,
+    );
+    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream);
+    await kernel.send("/swarm build it");
+
+    const worker = () => (stream.findLast((m) => m.subtype === "swarm_update")?.swarm as
+      { members: { name: string; status: string }[] } | undefined)?.members.find((m) => m.name === "coder");
+    const stopWorker = () => transport.rawControl("stop_task", { task_id: "swarm-worker:coder" });
+    await waitFor(() => !!worker());
+    // Only a transcript updated since this ACP process started denotes a live worker.
+    expect(await stopWorker()).toEqual({ stopped: false });
     writeFileSync(
       workerLog,
       `${JSON.stringify({
@@ -2333,27 +2397,25 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       "utf8",
     );
 
-    const runtime = new FakeRuntime(
-      () => new FakeAcpTransport(defaultAgent("started", { sessionId: swarmId })),
-      brainDir,
-    );
-    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
-    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
-    const kernel = new KernelHarness(transport, stream, onStream);
-    await kernel.send("/swarm build it");
-
-    await waitFor(() =>
-      stream.some((m) => m.type === "system" && m.subtype === "swarm_update"),
-    );
+    await waitFor(() => worker()?.status === "working");
+    expect(await transport.rawControl("stop_task", { task_id: "swarm-worker:coordinator" })).toEqual({ stopped: false });
     const stopRes = (
       await kernel.control("stop_task", { task_id: "swarm-worker:coder" })
     ).response as { stopped: boolean };
     expect(stopRes.stopped).toBe(true);
+    expect(worker()?.status).toBe("working");
+    expect(runtime.started[0].requests.some((r) => r.method === "session/cancel" && r.params.sessionId === swarmId)).toBe(false);
     expect(
       runtime.started[0].requests.some(
         (r) => r.method === "session/cancel" && r.params.sessionId === workerConv,
       ),
     ).toBe(true);
+
+    appendFileSync(workerLog, JSON.stringify({
+      step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [], content: "Finished.",
+    }) + "\n");
+    await waitFor(() => worker()?.status === "waiting");
+    expect(await stopWorker()).toEqual({ stopped: false });
 
     const kernelDef = createAntigravityKernel({
       createRuntime: () =>
@@ -7453,6 +7515,8 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       return defaultAgent("ok")(agent, method, params);
     });
     await t.h.send("start");
+    const update = t.stream.findLast((m) => m.subtype === "commands_changed");
+    expect(update?.commands).toContainEqual(expect.objectContaining({ name: "goal", subcommands: ["pause", "resume", "edit", "clear"] }));
     const words = "btw clear config diff effort exit fork help mcp model permissions plan plugin resume rewind add-dir agents artifact detach hooks open skills tasks boost credentials projects remote-control teamwork changelog context copy credits feedback keybindings logout migrate-agent-settings rename statusline theme thinking title voice new settings quit branch plugins switch conversation undo creds quota";
     for (const word of words.split(" ")) await t.h.send("/" + word);
     expect(t.told()).toHaveLength(1);
@@ -7595,6 +7659,17 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await t.h.send("/hooks");
     expect(t.asked).toEqual([]);
     expect(t.told()[1]).toContain("/hooks");
+
+    // The next chat has not told us it handles /hooks via ACP.
+    const other = terminal(undefined, { sessionId: "87654321-1111-2222-3333-444444444444" });
+    await other.h.send("/hooks");
+    expect(other.asked).toEqual([["/hooks", cwd]]);
+    expect(other.told()).toHaveLength(0);
+
+    t.runtime.started[0].say("agy-1", { sessionUpdate: "available_commands_update", availableCommands: [] });
+    await t.h.send("/hooks");
+    expect(t.asked).toEqual([["/hooks", cwd]]);
+    expect(t.told()).toHaveLength(2);
   });
 
   // --- Videos and recordings (see media.ts) -----------------------------------
