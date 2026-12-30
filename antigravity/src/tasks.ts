@@ -82,19 +82,21 @@ export function processesOf(ps: string, agy: number, tool: string, command: stri
       const [, pid, parent, what] = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line) ?? [];
       if (Number(parent) !== agy) return [];
       if (tool === "Workflow") return / -I -X utf8 -c\b/.test(what) ? [Number(pid)] : [];
-      const [program = "", ...rest] = plain(what).split(" ");
-      const args = rest.join(" ");
-      return wanted !== "" && (args ? args.includes(wanted) || wanted.includes(args) : wanted.endsWith(program.split("/").at(-1)!))
-        ? [Number(pid)]
-        : [];
+      const actual = plain(what).trim();
+      const shell = /^(?:\S*\/)?(?:ba|z|da|k)?sh -l?c (.+)$/.exec(actual);
+      if (shell) return shell[1] === wanted ? [Number(pid)] : [];
+      // A shell can exec the final command. Match the complete program and argument list.
+      const final = wanted.split(/\s+&&\s+/).at(-1)!.replace(/^exec\s+/, "");
+      const basename = (cmd: string) => cmd.replace(/^(?:\S*\/)(?=\S)/, "");
+      return final && basename(actual) === basename(final) ? [Number(pid)] : [];
     })
     .sort((a, b) => a - b);
 }
 
-/** Asks agy to end a task there is no process to end of: `manage_task` is the one way it has. */
-export const askToStop = (taskId: string, what: string, atWork: boolean): string => `<system-reminder>
-The user pressed Stop on your background task "${what}" (TaskId ${taskId}). End it now with manage_task, Action "kill", and do not start it again. ${
-  atWork ? "Then go on with what you were doing." : "Then say in one short sentence, in the user's language, that it has stopped."
+/** Only a verified task ID goes to the model. The description may have come from a tool. */
+export const askToStop = (taskId: string, atWork: boolean): string => `<system-reminder>
+The user pressed Stop on the background task with TaskId ${taskId}. End just this task with manage_task, Action "kill", and do not start it again. ${
+  atWork ? "Then go on with what you were doing." : "Report the result in one short sentence."
 }
 </system-reminder>`;
 

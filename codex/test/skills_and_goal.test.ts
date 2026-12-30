@@ -116,6 +116,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       tellGoal(params.threadId);
       break;
     case "turn/steer":
+      if (process.env.REJECT_STEER) {
+        fail(-32600, "turn closing");
+        setTimeout(() => over(params.threadId), 70);
+        break;
+      }
       if (!running) { fail(-32600, "no active turn to steer"); break; }
       reply({ turnId: running });
       over(params.threadId);
@@ -403,6 +408,10 @@ describe("Codex goal helpers", () => {
       action: "set", objective: "make all\ntests pass",
     });
     expect(parseGoalCommand("/goalie foo")).toBeNull();
+    expect(parseGoalCommand("/goal edit Revised")).toEqual({ action: "set", objective: "Revised" });
+    expect(parseGoalCommand("/goal --budget 100 Check")).toEqual({ action: "set", objective: "Check", tokenBudget: 100 });
+    expect(parseGoalCommand("/goal budget off")).toEqual({ action: "budget", tokenBudget: null });
+    expect(parseGoalCommand("/goal budget -1")).toEqual({ action: "invalid" });
   });
 
   test("the goal last on record counts, whichever agent wrote it", () => {
@@ -727,6 +736,22 @@ describe("Codex's own goals", () => {
     expect(other.requests("thread/goal/set")).toEqual([]);
   });
 
+  test("a paused handoff waits for resume and a newer objective replaces the stale one", async () => {
+    const env = await setupFixture({ initialChain: [goalRecord("Wait", { paused: true })] });
+    await env.session.send({ id: "ask", text: "Why?" }, env.emit);
+    expect(env.requests("thread/goal/set")).toHaveLength(0);
+    await env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
+    expect(env.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Wait", status: "active" });
+    const fresh = await setupFixture({
+      initialChain: [goalRecord("Updated", { sentinel: true })],
+      sessionOverrides: { resume: { id: "kept", title: "Kept", cwd: "/repo", updatedAt: 0 } },
+      extraEnv: { THREAD_GOAL: JSON.stringify({ objective: "Old", status: "paused" }) },
+    });
+    await fresh.session.send({ id: "query", text: "/goal" }, fresh.emit);
+    expect(fresh.notices().at(-1)?.text).toBe("Goal active: Updated");
+    expect(fresh.requests("thread/goal/set")).toEqual([]);
+  });
+
   test("a conversation opened again does not go on unseen, nor toward what is over", async () => {
     const resume = { id: "kept", title: "Kept", cwd: "/repo", updatedAt: 0 };
     const THREAD_GOAL = JSON.stringify({ objective: "Fly", status: "active" });
@@ -778,6 +803,15 @@ describe("questions the model does not wait on", () => {
       output: 'User has answered your questions: "Which colour?"="Red", "Why?"="It \\"pops\\"".',
     });
     expect(env.events.filter((e) => "item" in e && "id" in e && e.id === "asked" && e.item?.t !== "tool")).toEqual([]);
+  });
+
+  test("an explicitly rejected answer arrives once in the next turn", async () => {
+    const env = await setupFixture({ extraEnv: { REJECT_STEER: "1" } });
+    const run = env.session.send({ id: "ask", text: "ask and work" }, env.emit);
+    await waitUntil(() => card(env) !== undefined);
+    await env.session.answer!(card(env).id, { type: "question", picks: [["Blue"], []] });
+    await run;
+    expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["ask and work", "Which colour?\nBlue"]);
   });
 
   test("answered once it is done, as its next message", async () => {

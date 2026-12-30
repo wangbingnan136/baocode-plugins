@@ -458,7 +458,10 @@ export async function runAgyCommand(opts: {
       action: async (environment) => {
         const { stdout, stderr, exitCode } = await execCli({
           executable: opts.executable,
-          args: ["--no-server", "-p", opts.command],
+          args: opts.command === "/agents" ? ["agents"]
+            : opts.command === "/resume" ? ["conversations", "list", "--limit", "30", "--sort", "age"]
+            : opts.command === "/remote-control" ? ["remote-control", "status"]
+            : ["--no-server", "-p", opts.command],
           cwd: opts.cwd,
           environment,
           timeoutMs: 120_000,

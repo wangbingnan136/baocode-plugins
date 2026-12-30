@@ -43,6 +43,16 @@ test("lists those of its settings, its plugins and the project, with the tools a
   expect(settings().mcpServers).toEqual({ web: { serverUrl: "https://example.com/mcp" }, here: { disabled: true } });
 });
 
+test("project switches override explicit defaults without rewriting the project or losing other switches", async () => {
+  const file = at("project", ".agents", "mcp_config.json");
+  const original = JSON.stringify({ mcpServers: { off: { command: "x", disabled: true }, on: { command: "y", disabled: false } } });
+  write(file, original);
+  await Promise.all(servers().map((s) => switchAgyMcpServer(s.switch, s.disabled)));
+  expect(settings().mcpServers).toEqual({ off: { disabled: false }, on: { disabled: true } });
+  expect(servers().map((s) => s.disabled)).toEqual([false, true]);
+  expect(readFileSync(file, "utf8")).toBe(original);
+});
+
 test("the empty file agy begins with takes a switch", async () => {
   write(at("config", "mcp_config.json"), "");
   await switchAgyMcpServer({ file: at("config", "mcp_config.json"), key: "here" }, false);

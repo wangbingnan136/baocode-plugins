@@ -44,17 +44,25 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   A remote workspace resolves its own paths through its MCP bridge.
 - Use `/review` in Agent mode for what is uncommitted, or with `--base <branch>`,
   `--commit <sha>` or instructions of your own, and `/compact` for native operations.
-  Use `/diff` and `/init` for guided prompts. `/new [name]` (`/clear`) switches to a
-  fresh thread.
-- The CLI's commands that need no turn of the model's are answered as in its terminal
-  (`src/commands.ts`): `/status`, `/recap`, `/ps`, `/stop`, `/hooks`, `/plugins`,
-  `/memories`, `/rename`. `/hooks`, `/plugins` and `/memories` change `config.toml`, for
-  new conversations. Those only a terminal has a use for, or that have a place of their
-  own in the app, say so instead of going to the model as a message.
+  `/diff` reads staged and unstaged Git changes and lists untracked names locally.
+  `/init` prompts the model. `/new [name]` (`/clear`) switches to a fresh thread.
+- `/help` lists commands. `/plan [task]` sets plan mode. `/plan off` returns to
+  the previous mode. `/model`, `/effort`, `/fast`, `/permissions`, `/usage`,
+  `/apps`, `/mcp`, `/hooks`, `/plugins` and `/memories` query the current session
+  or the CLI. Some app, marketplace and account operations require a signed-in
+  account. `/usage reset` can consume a credit only after explicit confirmation.
+- `/agents` lists project threads. `/subagents <id>` shows replies from a direct child.
+  `/fork` creates a copy. `/export` saves conversation text under the plugin's
+  private data folder. `/cd` stays inside the original project. `/worktree` lists
+  existing trees and `/worktree new confirm` creates a detached checkout of HEAD.
+- `/btw` and `/recap` use a separate model sample. `/presets` manages numbered
+  plain-text prompts. `/voice` lists voices. Live capture and playback require
+  a compatible host with explicit microphone consent.
 - `!command` runs a command and tells the model what it printed.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
-- Set Codex's own goal with `/goal <objective>`; `/goal`, `/goal pause`, `/goal resume`
+- Set a goal with `/goal <objective>` or `/goal --budget <tokens> <objective>`.
+  Use `/goal edit` to revise and pause it. Use `/goal`, `/goal pause`, `/goal resume`
   and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
   is complete or blocked, or a usage limit is reached; in the chat that is one turn.
 - Approve a command, a host or an MCP tool for good where Codex offers that: it keeps

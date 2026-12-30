@@ -40,7 +40,7 @@ export const ANTIGRAVITY_CAPABILITIES: readonly KernelCapability[] = [
   "model",
   "mode",
   "permission",
-  "autoApprove",
+  "autoApprove" as KernelCapability, // Optional capability added after the 0.11 SDK.
   "effort",
   "contextSize",
   "commands",
@@ -168,6 +168,7 @@ export function createAntigravityKernel(
   let unsubConfig: (() => void) | null = null;
   let lastBinaryPath: string | null = null;
   let lastPreferSystemCli = false;
+  let lastAcpOptions = "";
   let lastProxyKey = "";
   let lastAuthKey = "";
   let lastAddons = "";
@@ -196,13 +197,16 @@ export function createAntigravityKernel(
     lastBinaryPath =
       typeof ctx.config.binaryPath === "string" ? ctx.config.binaryPath : null;
     lastPreferSystemCli = Boolean(ctx.config.preferSystemCli);
+    lastAcpOptions = JSON.stringify([ctx.config.agent, ctx.config.terminalSandbox]);
     lastProxyKey = JSON.stringify(ctx.proxyEnv ?? {});
     lastAuthKey = authConfigKey(ctx.config ?? {}, ctx.secrets ?? {});
     lastAddons = JSON.stringify(ctx.config.addons ?? {});
     lastWindow = defaultWindow(ctx.config);
     if (typeof ctx.onConfigUpdated === "function") {
       unsubConfig = ctx.onConfigUpdated((update) => {
-        if (update.config.autoWarm === false) runtime?.dropSpare();
+        const acpOptions = JSON.stringify([update.config.agent, update.config.terminalSandbox]);
+        if (update.config.autoWarm === false || acpOptions !== lastAcpOptions) runtime?.dropSpare();
+        lastAcpOptions = acpOptions;
         const nextAddons = JSON.stringify(update.config.addons ?? {});
         if (nextAddons !== lastAddons) {
           lastAddons = nextAddons;

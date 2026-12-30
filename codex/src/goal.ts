@@ -8,23 +8,34 @@ import { resolveLocalized, type LocalizedText } from "@baocode/kernel-sdk";
 export interface CodexGoal {
   objective: string;
   status: "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete";
+  tokenBudget?: number | null;
+  updatedAt?: number;
   tokensUsed?: number;
   timeUsedSeconds?: number;
 }
 
 export type GoalCommand =
   | { action: "status" | "clear" | "pause" | "resume" }
-  | { action: "set"; objective: string };
+  | { action: "budget"; tokenBudget: number | null }
+  | { action: "invalid" }
+  | { action: "set"; objective: string; tokenBudget?: number };
 
 export function parseGoalCommand(text: string): GoalCommand | null {
-  const match = /^\/goal(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const match = /^\/goal(?:\s+([\s\S]*))?$/i.exec(text.trim());
   if (!match) return null;
   const objective = (match[1] ?? "").trim();
   const word = objective.toLowerCase();
   if (!word || word === "edit") return { action: "status" };
   if (word === "clear" || word === "off" || word === "none") return { action: "clear" };
   if (word === "pause" || word === "resume") return { action: word };
-  return { action: "set", objective };
+  if (word === "budget off") return { action: "budget", tokenBudget: null };
+  if (/^(?:--budget|budget)(?:\s|$)/i.test(objective)) {
+    const [, raw, task] = /^(?:--budget|budget)\s+(\d+)(?:\s+([^]+))?$/i.exec(objective) ?? [];
+    const tokenBudget = Number(raw);
+    if (!Number.isSafeInteger(tokenBudget) || tokenBudget < 1) return { action: "invalid" };
+    return task ? { action: "set", objective: task, tokenBudget } : { action: "budget", tokenBudget };
+  }
+  return { action: "set", objective: objective.replace(/^edit\s+/i, "") };
 }
 
 /** Why Codex does not go on, for the panel. */
@@ -54,6 +65,7 @@ export function goalNote(
     attachment: {
       type: "goal_status",
       condition: objective,
+      ...(goal?.tokenBudget != null ? { tokenBudget: goal.tokenBudget } : {}),
       met: !goal || status === "complete",
       ...(!goal || status === "active" ? { sentinel: true } : {}),
       ...(why
@@ -69,12 +81,20 @@ export function goalNote(
 /** The goal last on record, whichever agent had it; `over` once met, given up on or cleared. */
 export function keptGoal(
   chain: readonly Record<string, unknown>[],
-): { objective: string; over: boolean } | null {
+): { objective: string; over: boolean; paused?: true; tokenBudget?: number; at?: number } | null {
   for (const entry of [...chain].reverse()) {
     const record = entry.attachment as Record<string, unknown> | undefined;
     if (record?.type !== "goal_status" || typeof record.condition !== "string") continue;
     const objective = record.condition.trim();
-    if (objective) return { objective, over: record.met === true || record.failed === true };
+    if (objective) {
+      const at = Date.parse(String(entry.timestamp));
+      return {
+        objective, over: record.met === true || record.failed === true,
+        ...(record.paused === true ? { paused: true } : {}),
+        ...(typeof record.tokenBudget === "number" ? { tokenBudget: record.tokenBudget } : {}),
+        ...(Number.isFinite(at) ? { at } : {}),
+      };
+    }
   }
   return null;
 }

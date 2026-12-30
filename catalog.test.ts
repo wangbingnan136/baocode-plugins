@@ -13,6 +13,11 @@ const name = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const isKernel = (id: string) =>
   catalog.some((entry) => entry.id === id && typeOf(entry) === "kernel");
 
+test("both independently installed kernels use the same local Git diff rules", () => {
+  const gitDiff = (engine: string) => readFileSync(at(`./${engine}/src/workspace_diff.ts`), "utf8");
+  expect(gitDiff("codex")).toBe(gitDiff("antigravity"));
+});
+
 test("each entry has an id of its own, a label, and a type the app knows", () => {
   const ids = catalog.map((entry) => entry.id);
   expect(new Set(ids).size).toBe(ids.length);

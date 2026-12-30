@@ -287,6 +287,77 @@ enabled = false
   return { dir, home, host, emit, events, session, cards, texts, notices, stop: () => server.stop(true) };
 }
 
+
+test.skipIf(!binary)("native local commands change modes, inspect files and use the right thread without extra inference", async () => {
+  const sent: string[] = [];
+  const { dir, session, emit, notices, stop, events } = await played((body) => {
+    const text = body.input.flatMap((i) => i.content ?? []).map((b) => b.text).filter(Boolean).at(-1);
+    sent.push(text ?? "");
+    return say("A local test reply.");
+  });
+  const cwd = join(dir, "project");
+  const git = (...args: string[]) => {
+    const ran = Bun.spawnSync(["git", ...args], { cwd, env: { PATH: process.env.PATH, HOME: dir } });
+    expect(ran.exitCode).toBe(0);
+  };
+  const run = async (text: string) => {
+    const before = notices().length;
+    await session.send({ id: crypto.randomUUID(), text }, emit);
+    const result = notices().slice(before).join("\n");
+    if (process.env.BAOCODE_COMMAND_TRACE) console.log("CHECK", text, JSON.stringify(result.slice(0, 180)));
+    expect(result).not.toMatch(/Invalid request|missing field|method not found|unknown variant/i);
+    return result;
+  };
+  try {
+    git("init", "-q");
+    git("-c", "user.name=Local Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "Fixture");
+    writeFileSync(join(cwd, "演示.txt"), "staged\n");
+    git("add", "--", "演示.txt");
+    writeFileSync(join(cwd, "演示.txt"), "unstaged\n");
+    writeFileSync(join(cwd, "another.md"), "not for display");
+    mkdirSync(join(cwd, "sub"));
+    await run("Hello");
+    const diff = await run("/diff");
+    expect(diff).toContain("+staged");
+    expect(diff).toContain("+unstaged");
+    expect(diff).toContain("another.md");
+    expect(diff).not.toContain("not for display");
+    expect(await run("/plan")).toContain("plan");
+    await run("/plan Review the fixture");
+    expect(sent).toHaveLength(2);
+    await run("/plan off");
+    await run("/presets set 2 Repeat this exact sentence.");
+    expect(await run("/presets")).toContain("Repeat this exact sentence.");
+    await run("/presets run 2");
+    expect(sent).toHaveLength(3);
+    await run("/presets remove 2");
+    const count = sent.length;
+    for (const command of ["/usage daily", "/usage weekly", "/usage", "/mcp", "/apps", "/apps installed", "/model", "/plugins", "/permissions", "/debug-config", "/agents", "/subagents", "/voice", "/experimental", "/pwd", "/warnings", "/memories show", "/export", "/mention 演示", "/cd sub", "/pwd", "/cd ..", "/fork Probe", "/worktree list", "/worktree new confirm", "/import", "/help"]) {
+      const reply = await run(command);
+      if (command === "/export") {
+        const file = reply.match(/\(<(.+)>\)/)?.[1];
+        expect(file).toBeTruthy();
+        const saved = await Bun.file(file!).text();
+        expect(saved).toContain("A local test reply.");
+        expect(saved).not.toContain("not for display");
+      }
+      if (command === "/worktree list") expect(reply).toContain(cwd);
+      if (command === "/worktree new confirm") {
+        const path = reply.split("`")[1];
+        expect(path && existsSync(join(path, ".git"))).toBe(true);
+      }
+      if (command === "/cd sub") expect(reply).toContain(join(cwd, "sub"));
+      if (command === "/fork Probe") expect(reply).toContain("Fork created");
+      if (command === "/mention 演示") expect(reply).toContain("演示.txt");
+    }
+    expect(sent).toHaveLength(count);
+    expect(events.filter(e => e.type === "turnStarted")).toHaveLength(events.filter(e => e.type === "turnEnded").length);
+    expect((await run("/pwd"))).toContain(cwd);
+  } finally {
+    await stop();
+  }
+}, 90_000);
+
 test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and hears the answer", async () => {
   const asks = call("functions", "request_user_input_async", { questions: [{ title: "Which colour?", options: ["Red", "Blue"] }] });
   const { host, emit, events, session, cards, texts, stop } = await played(async ({ input }) => {

@@ -45,6 +45,16 @@ test("finds what the user's words name as the app writes it, once each, and only
   expect(mediaNamed([text(`@~/${path.relative(homedir(), at("memo.m4a"))}`)], "/")).toHaveLength(1);
 });
 
+test("only explicit mentions attach files, including Chinese names, independently", async () => {
+  file("clip.mp4");
+  file("会议.wav");
+  mkdirSync(at("broken.mov"));
+  const { blocks } = await mediaIn([text("mail@clip.mp4 看 @会议.wav 和 @broken.mov")], dir);
+  expect(blocks.map((b) => b.type)).toEqual(["text", "audio"]);
+  const denied = await mediaIn([text("@clip.mp4")], dir, { allow: async () => false });
+  expect(denied.blocks).toEqual([]);
+});
+
 test("each goes with its name before it: a video as a resource, a recording as audio", async () => {
   file("a.mp4");
   file("b.wav");

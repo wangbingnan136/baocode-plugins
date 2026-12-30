@@ -100,7 +100,8 @@ if (args[0] === "plugin") {
   mkdirSync(plugins + "/.install-1", { recursive: true });
   while (existsSync(${JSON.stringify(agy)} + ".hold")) await Bun.sleep(10);
   const version = existsSync(${JSON.stringify(agy)} + ".newer") ? "10.0.0" : "9.9.9";
-  writeFileSync(plugins + "/.install-1/plugin.json", JSON.stringify({ name: "agy-fast", version }));
+  const name = existsSync(${JSON.stringify(agy)} + ".wrong") ? "wrong" : "agy-fast";
+  writeFileSync(plugins + "/.install-1/plugin.json", JSON.stringify({ name, version }));
   rmSync(plugins + "/agy-fast", { recursive: true, force: true });
   renameSync(plugins + "/.install-1", plugins + "/agy-fast");
 } else if (args[1] === "-p") {
@@ -204,14 +205,25 @@ test("one that was on before the plugin ran is installed as it starts, with no c
   expect(installs()).toHaveLength(1);
 });
 
+test("the optional agent and sandbox are separate ACP arguments", () => {
+  config = { agent: "code-review", terminalSandbox: true };
+  expect(runtime.acpArgumentsFor(runtime.home, true)).toEqual(["acp", "--disable-telemetry", "--sandbox", "--agent", "code-review", ...withAddons()]);
+  expect(runtime.acpArgumentsFor(runtime.home, false)).toEqual(["acp", "--disable-telemetry", "--sandbox", ...plain()]);
+  config.agent = "--bad-option";
+  expect(() => runtime.acpArgumentsFor(runtime.home, true)).toThrow("Invalid agy agent name");
+});
+
 test("a conversation begun while one is being installed leaves that alone", async () => {
   writeFileSync(`${agy}.hold`, "");
   await open();
   await waitFor(() => existsSync(path.join(path.dirname(installed()), ".install-1")));
+  const personal = path.join(path.dirname(installed()), "mine");
+  writePlugin(personal, "1.0.0");
   await open();
   rmSync(`${agy}.hold`);
   await waitFor(() => row() !== "Installing…");
   expect(row()).toBe("9.9.9");
+  expect(existsSync(personal)).toBe(true);
   expect(installs()).toHaveLength(1);
 });
 
@@ -267,6 +279,10 @@ test("a newer one in its repository is told of, and installed over the one here 
 
   rmSync(`${agy}.offline`);
   writeFileSync(`${agy}.newer`, "");
+  writeFileSync(`${agy}.wrong`, "");
+  expect(await update()).toMatchObject({ ok: false });
+  expect(JSON.parse(readFileSync(path.join(installed(), "plugin.json"), "utf8")).version).toBe("9.9.9");
+  rmSync(`${agy}.wrong`);
   expect(await update()).toMatchObject({ ok: true, refreshStatus: true });
   expect(await page()).toEqual([]);
   expect(row()).toBe("10.0.0");
@@ -279,9 +295,8 @@ test("a newer one in its repository is told of, and installed over the one here 
 test("a repository of another plugin is refused, not installed over and over", async () => {
   config = { addons: { other: SOURCE } };
   await open();
-  await waitFor(() => installs().length === 1);
-  await Bun.sleep(300);
-  expect(installs()).toHaveLength(1);
+  await open();
+  expect(installs()).toHaveLength(0);
   expect(readdirSync(path.dirname(installed()))).toEqual([]);
 });
 
@@ -360,15 +375,50 @@ test("what the user gave agy in this app stays, whatever add-ons come and go", a
   await open();
   expect(readFileSync(path.join(at, "skills", "pear", "SKILL.md"), "utf8")).toBe("Pears.");
   expect(readFileSync(path.join(at, "hooks.json"), "utf8")).toBe('{"newer":{}}');
-  expect(readdirSync(path.join(at, "plugins"))).toEqual(["agy-fast"]);
+  expect(readdirSync(path.join(at, "plugins")).sort()).toEqual(["agy-fast", "gone"]);
 
   // `/plugin install`, and a skill the user took out again.
   writePlugin(path.join(at, "plugins", "firebase"), "1.0.3");
   rmSync(path.join(at, "skills"), { recursive: true });
   config = {};
   expect(await open()).toEqual(withAddons());
-  expect(readdirSync(path.join(at, "plugins"))).toEqual(["firebase"]);
+  expect(readdirSync(path.join(at, "plugins")).sort()).toEqual(["agy-fast", "firebase", "gone"]);
   expect(existsSync(path.join(at, "skills"))).toBe(false);
+});
+
+test("a pre-existing personal plugin with the same name is never claimed, replaced or removed", async () => {
+  writePlugin(installed(), "personal");
+  await runtime.syncAddons();
+  await expect(runtime.updateAddon("agy-fast")).rejects.toThrow("No managed add-on");
+  config = {};
+  await runtime.syncAddons();
+  expect(JSON.parse(readFileSync(path.join(installed(), "plugin.json"), "utf8")).version).toBe("personal");
+  expect(installs()).toEqual([]);
+});
+
+test("empty and damaged inventories never claim user plugins", async () => {
+  config = {};
+  const record = path.join(runtime.root, "addons", "addons.json");
+  await runtime.syncAddons();
+  expect(JSON.parse(readFileSync(record, "utf8"))).toEqual([]);
+  const mine = path.join(path.dirname(installed()), "mine");
+  writePlugin(mine, "1.0.0");
+  for (const contents of ["[]", "[", '["mine",".."]']) {
+    writeFileSync(record, contents);
+    await runtime.syncAddons();
+    expect(existsSync(path.join(mine, "plugin.json"))).toBe(true);
+  }
+});
+
+test("parallel settings keep both edits and a non-semver add-on cannot break status", async () => {
+  await Promise.all([runtime.setSetting("showTips", false), runtime.setSetting("historySize", 250)]);
+  expect(JSON.parse(readFileSync(path.join(runtime.home, "antigravity-cli", "settings.json"), "utf8")))
+    .toMatchObject({ showTips: false, historySize: 250 });
+  await runtime.syncAddons();
+  await waitFor(() => row() === "9.9.9");
+  repository = () => Response.json({ version: "development" });
+  await runtime.checkAddons();
+  expect(runtime.statusState.addons?.[0]?.latest).toBeNull();
 });
 
 test("agy answers its terminal's commands with what its conversations have, in the project", async () => {

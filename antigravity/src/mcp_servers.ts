@@ -2,9 +2,8 @@
 // nothing of them. Measured with agy 1.6.5: a server's tools are written down
 // each time it is reached, and one of a plugin is switched off in the plugin's
 // own file alone. How they stand, and signing in, it tells its own web page.
-import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { editConfig } from "./config_file.ts";
 import path from "node:path";
 export interface AgyMcpServer {
   /** As agy names it. */
@@ -14,7 +13,7 @@ export interface AgyMcpServer {
   /** As agy last wrote them down; null for one it never reached. */
   tools: string[] | null;
   /** Where it is switched off, and by which name. */
-  switch: { file: string; key: string };
+  switch: { file: string; key: string; projectDisabled?: boolean };
 }
 
 type Entries = Record<string, Record<string, unknown>>;
@@ -52,7 +51,10 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
     }
   }
   for (const [key, entry] of Object.entries(serversIn(path.join(cwd, ".agents", "mcp_config.json")))) {
-    add("project", key, (entry.disabled ?? users[key]?.disabled) === true, { file, key });
+    // In 1.6.5 a user override takes precedence even over an explicit project value.
+    add("project", key, (users[key]?.disabled ?? entry.disabled) === true, {
+      file, key, projectDisabled: entry.disabled === true,
+    });
   }
   for (const [key, entry] of Object.entries(users)) {
     // One with no more than `disabled` is the switch of a project's.
@@ -62,20 +64,14 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
 }
 
 /** Switches one off or on, for every conversation agy begins from now on. */
-export async function switchAgyMcpServer({ file, key }: AgyMcpServer["switch"], enabled: boolean): Promise<void> {
-  let json: { mcpServers?: Entries } = {};
-  try {
-    json = JSON.parse(readFileSync(file, "utf8") || "{}"); // agy begins with an empty one.
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // Not ours to mend.
-  }
-  const { disabled: _, ...entry } = json.mcpServers?.[key] ?? {};
-  const mcpServers = { ...json.mcpServers, [key]: enabled ? entry : { ...entry, disabled: true } };
-  if (Object.keys(mcpServers[key]!).length === 0) delete mcpServers[key];
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${randomUUID()}`;
-  await writeFile(tmp, `${JSON.stringify({ ...json, mcpServers }, null, 2)}\n`, { mode: 0o600 });
-  await rename(tmp, file);
+export async function switchAgyMcpServer({ file, key, projectDisabled }: AgyMcpServer["switch"], enabled: boolean): Promise<void> {
+  await editConfig<{ mcpServers?: Entries }>(file, (json) => {
+    const { disabled: _, ...entry } = json.mcpServers?.[key] ?? {};
+    const next = enabled && !projectDisabled ? entry : { ...entry, disabled: !enabled };
+    const mcpServers = { ...json.mcpServers, [key]: next };
+    if (Object.keys(next).length === 0) delete mcpServers[key];
+    return { ...json, mcpServers };
+  });
 }
 
 /**

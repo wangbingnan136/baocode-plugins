@@ -593,14 +593,14 @@ describe("@baocode/kernel-codex", () => {
       brief: sampleBrief,
       addons: { ponytail: { instructions: "Keep it simple." } },
       rejectInstructions: true,
-      turns: ["/review please", "follow up"],
+      turns: ["/project-check please", "follow up"],
     });
     const starts = rejectLog.filter((m) => m.method === "thread/start");
     expect(starts.length).toBe(2);
     expect(starts[0].params.developerInstructions).toBeDefined();
     expect(starts[1].params.developerInstructions).toBeUndefined();
     const rejectTurns = rejectLog.filter((m) => m.method === "turn/start");
-    expect(rejectTurns[0].params.input[0].text).toBe("/review please");
+    expect(rejectTurns[0].params.input[0].text).toBe("/project-check please");
     expect(rejectTurns[0].params.input[1].text).toContain("<system-reminder>");
     expect(rejectTurns[0].params.input[1].text).toContain("Always write tests.");
     expect(rejectTurns[0].params.input[1].text).toContain("Keep it simple.");

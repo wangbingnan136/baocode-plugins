@@ -7,6 +7,7 @@ import {
   type KernelEvent,
   type KernelHostContext,
   type KernelSession,
+  type KernelTurn,
   type KernelSessionContext,
   type KernelStatePatch,
 } from "@baocode/kernel-sdk";
@@ -178,7 +179,7 @@ async function make(
     (e) => events.push(e),
     (s) => states.push(s),
   );
-  const session: KernelSession = await plugin.createSession({
+  const session = await plugin.createSession({
     host,
     instanceId: "test",
     cwd: dir,
@@ -194,7 +195,7 @@ async function make(
       hooks.push("after " + path);
     },
     ...settings,
-  } as KernelSessionContext);
+  } as KernelSessionContext) as KernelSession & { steer(turn: KernelTurn): Promise<boolean> };
   cleanup.push(async () => {
     await session.dispose?.();
     rmSync(dir, { recursive: true, force: true });

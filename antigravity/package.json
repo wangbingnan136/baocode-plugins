@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-antigravity",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "BaoCode kernel plugin for Google Antigravity CLI (ACP)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -494,6 +494,26 @@
           "vi": "Nếu bạn chưa quay lại sau lần cuối, cuộc trò chuyện lớn cỡ này được nén khi việc đọc còn rẻ, và mỗi tin nhắn sau đó tốn ít hơn. Có thể mất vài chi tiết. 0 là không bao giờ nén."
         },
         "default": 280000
+      },
+      "agent": {
+        "type": "string",
+        "default": "",
+        "title": { "en": "Custom agent", "zh": "自定义代理", "vi": "Tác nhân tùy chỉnh" },
+        "description": {
+          "en": "Name from agy agents for new local ACP sessions. Leave empty for the default.",
+          "zh": "使用 agy agents 列出的名称，新建本机 ACP 会话时生效。留空使用默认代理。",
+          "vi": "Tên từ agy agents cho phiên ACP cục bộ mới. Để trống để dùng mặc định."
+        }
+      },
+      "terminalSandbox": {
+        "type": "boolean",
+        "default": false,
+        "title": { "en": "Terminal sandbox", "zh": "终端沙箱", "vi": "Hộp cát terminal" },
+        "description": {
+          "en": "Start agy ACP with --sandbox. An unsupported CLI will report a startup error.",
+          "zh": "启动 agy ACP 时传入 --sandbox。CLI 不支持时会提示启动失败。",
+          "vi": "Khởi chạy agy ACP với --sandbox. CLI không hỗ trợ sẽ báo lỗi."
+        }
       },
       "binaryPath": {
         "type": "string",

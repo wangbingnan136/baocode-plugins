@@ -24,5 +24,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - name: Check plugin types against the host SDK
+        working-directory: baocode-plugins
+        run: |
+          bun add --dev --no-save typescript@5.9.3 @types/bun@1.4.2
+          bun run tsc --noEmit
       - run: bun test
         working-directory: baocode-plugins

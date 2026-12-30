@@ -7044,6 +7044,18 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     await transport.end();
   });
 
+  test("a paused goal is not re-armed until an explicit resume", async () => {
+    const entry = { type: "attachment", uuid: "g", attachment: goalStatus("Wait", { paused: true, met: false }) };
+    const t = goalAgent(["OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
+    await t.h.send("an unrelated question");
+    expect(t.prompts[0]![1]).not.toContain("/goal Wait");
+    await t.h.send("/goal pause");
+    expect(t.prompts).toHaveLength(1);
+    await t.h.send("/goal resume");
+    expect(t.prompts.at(-1)![1]).toContain("/goal Wait");
+    expect(t.told().at(-1)).toMatchObject({ condition: "Wait", met: true });
+  });
+
   test("a goal stopped goes on with the next message; dropped, agy lets go of it in a fork", async () => {
     const { h, transport, prompts, asked, told } = goalAgent(["(wait)", "Still at it.", "(wait)", "Hello."]);
     const stopped = h.send("/goal bake a pie");
@@ -7276,24 +7288,44 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(t.runtime.started[0].requests.some((r) => r.method === "session/cancel")).toBe(false);
   });
 
-  test.skipIf(process.platform === "win32")("a command left running is stopped by its process, of two alike the one meant", async () => {
+  test("a stop without a matching completion remains retryable, and a late reply is not enough", async () => {
+    let requests = 0;
+    const t = tasks([CRON, CRON], (agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("agy-1/task-1") && ++requests === 2) {
+        t.say(agent, 1, "completed");
+      }
+      return undefined;
+    });
+    await t.h.send("two timers");
+    expect(await t.stop(1, t.h)).toEqual({ stopped: false });
+    expect(t.of("task_notification")).toHaveLength(0);
+    expect(await t.stop(1, t.h)).toEqual({ stopped: true });
+    expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
+  });
+
+  test.skipIf(process.platform === "win32")("a single matching command stops by process, identical ones require a task ID", async () => {
     const command = "sleep 31 && echo never";
-    const t = tasks([0, 1].map(() => ({ name: "run_command", rawInput: { CommandLine: command, IsDaemon: true } })));
+    const task = { name: "run_command", rawInput: { CommandLine: command, IsDaemon: true } };
+    const t = tasks([task]);
     const spawn = () => Bun.spawn(["sh", "-c", command], { detached: true, stdout: "ignore" });
-    const programs = [spawn(), spawn()];
-    programs.forEach((p, n) => void p.exited.then(() => t.say(t.runtime.started[0], n, "failed")));
+    const p = spawn();
+    void p.exited.then(() => t.say(t.runtime.started[0], 0, "failed"));
     try {
-      await t.h.send("start both");
-      await waitFor(() => t.of("task_started").length === 2);
-      expect(await t.stop(1, t.h)).toEqual({ stopped: true });
-      await programs[1].exited;
-      expect(programs.map((p) => p.signalCode)).toEqual([null, "SIGTERM"]);
-      await waitFor(() => t.of("task_notification").length > 0);
-      expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
-      expect(t.asked()).toHaveLength(1);
+      await t.h.send("start one");
+      await waitFor(() => t.of("task_started").length === 1);
+      expect(await t.stop(0, t.h)).toEqual({ stopped: true });
+      expect(p.signalCode).toBe("SIGTERM");
+      expect(t.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c0", status: "stopped" }]);
     } finally {
-      for (const p of programs) if (p.exitCode === null && p.signalCode === null) process.kill(-p.pid, "SIGKILL");
+      if (p.exitCode === null && p.signalCode === null) process.kill(-p.pid, "SIGKILL");
     }
+    const both = tasks([task, task], (agent, method, params) => {
+      if (method === "session/prompt" && JSON.stringify(params.prompt).includes("agy-1/task-1")) both.say(agent, 1, "completed");
+      return undefined;
+    });
+    await both.h.send("start both");
+    expect(await both.stop(1, both.h)).toEqual({ stopped: true });
+    expect(both.of("task_notification")).toMatchObject([{ tool_use_id: "toolu_agy_c1", status: "stopped" }]);
   });
 
   test("a workflow tells its phases and agents as it goes, and ends", async () => {
@@ -7345,6 +7377,109 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     };
   };
 
+  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: local commands, personal plugin, target media and status", async () => {
+    const calls: string[][] = [];
+    const endpoint = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("models")) return Response.json({ models: [{ name: "models/gemini-4-neon" }] });
+        if (!url.pathname.includes("enerateContent")) return Response.json({});
+        const params = await req.json() as { contents?: { parts?: { inlineData?: { mimeType: string } }[] }[] };
+        calls.push((params.contents ?? []).flatMap((c) => (c.parts ?? []).flatMap((p) => p.inlineData?.mimeType ?? [])));
+        const reply = {
+          candidates: [{ content: { role: "model", parts: [{ text: "Local reply." }] }, finishReason: "STOP", index: 0 }],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 8, totalTokenCount: 23 },
+        };
+        return new Response("data: " + JSON.stringify(reply) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    const { host, ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd, model: "gemini-4-neon" });
+    const off = "http://127.0.0.1:1";
+    Object.assign(host.env, { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", NO_PROXY: "127.0.0.1,localhost", HTTPS_PROXY: off, HTTP_PROXY: off });
+    const runtime = new AgyRuntimeManager(host, {
+      autoWarm: false, adoptLegacy: false, apiKey: crypto.randomUUID(), authMode: "apiKey",
+      apiBaseUrl: "http://127.0.0.1:" + endpoint.port, binaryPath: process.env.BAOCODE_AGY_TEST_BINARY,
+      release: { latest: async () => { throw new Error("Offline"); } } as never,
+    });
+    const transport = new AgyTransport(ctx, { runtime, brainDir: runtime.brainDir });
+    const h = new KernelHarness(transport, stream, onStream);
+    const plugin = join(root, "local-test");
+    mkdirSync(plugin);
+    writeFileSync(join(plugin, "plugin.json"), JSON.stringify({ name: "fixture-demo", description: "local test", version: "1.0.0" }));
+    const file = join(runtime.root, "addons", "config", "plugins", "fixture-demo", "plugin.json");
+    const agents = join(runtime.root, "addons", "config", "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "local-audit.md"), "---\nname: local-audit\ndescription: local test\n---\nAnswer briefly.");
+    try {
+      expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
+      writeFileSync(join(cwd, "工作.txt"), "not tracked");
+      await h.send("Hi");
+      expect(calls.length).toBeGreaterThan(0);
+      const n = calls.length;
+      for (const cmd of ["/help", "/diff", "/agents", "/resume", "/tasks", "/model", "/permissions", "/context", "/mcp", "/usage"]) {
+        expect((await h.send(cmd)).is_error).toBe(false);
+      }
+      expect(JSON.stringify(stream)).toContain("工作.txt");
+      expect(JSON.stringify(stream)).toContain("local-audit");
+      expect((await h.send("/config useG1Credits yes")).is_error).toBe(true);
+      expect((await h.send("/config showTips false")).is_error).toBe(false);
+      expect((await h.send("/plugin install " + plugin)).is_error).toBe(false);
+      await h.send("/plugin list");
+      expect(existsSync(file)).toBe(true);
+      expect(calls).toHaveLength(n);
+      writeFileSync(join(cwd, "clip.wav"), Buffer.alloc(64, 2));
+      writeFileSync(join(cwd, "录音.wav"), Buffer.alloc(64, 2));
+      await h.send("mail@clip.wav");
+      expect(calls.slice(n).flat()).toHaveLength(0);
+      await h.send("听 @录音.wav");
+      expect(calls.slice(n).flat()).toContain("audio/wav");
+    } finally {
+      await transport.end();
+      await runtime.stopAll();
+      await endpoint.stop(true);
+    }
+  }, 60_000);
+
+  test("unsupported terminal menus do not become messages or take over custom skills", async () => {
+    const t = terminal((agent, method, params) => {
+      if (method === "session/prompt") {
+        agent.say(String(params.sessionId), {
+          sessionUpdate: "available_commands_update",
+          availableCommands: ["usage", "swarm", "plan", "compact", "goal", "learn", "browser", "grill-me",
+            "agy-customizations", "antigravity-guide", "run-workflow"].map((name) => ({ name, description: name })),
+        });
+      }
+      return defaultAgent("ok")(agent, method, params);
+    });
+    await t.h.send("start");
+    const words = "btw clear config diff effort exit fork help mcp model permissions plan plugin resume rewind add-dir agents artifact detach hooks open skills tasks boost credentials projects remote-control teamwork changelog context copy credits feedback keybindings logout migrate-agent-settings rename statusline theme thinking title voice new settings quit branch plugins switch conversation undo creds quota";
+    for (const word of words.split(" ")) await t.h.send("/" + word);
+    expect(t.told()).toHaveLength(1);
+    await t.h.send("/usage");
+    expect(t.told()).toHaveLength(2);
+  });
+
+  test("local menu commands never reach a model and model changes use the ACP session", async () => {
+    const t = terminal();
+    t.runtime.cachedModels = [{ id: "local", label: "Local", efforts: ["low", "high"] }];
+    await t.h.send("hello");
+    for (const command of ["/help", "/agents", "/tasks", "/model", "/model local", "/effort high", "/permissions",
+      "/mcp", "/context", "/voice", "/projects", "/diff", "/logout", "/usage", "/artifact"]) {
+      await t.h.send(command);
+    }
+    expect(t.told()).toHaveLength(1);
+    expect(t.requests("session/set_config_option")).toEqual(expect.arrayContaining([
+      expect.objectContaining({configId:"model",value:"local"}),
+      expect.objectContaining({configId:"thought_level",value:"high"}),
+    ]));
+    expect((await t.h.send("/effort unavailable")).is_error).toBe(true);
+    const bot = terminal(undefined, { approvesAll: true });
+    expect((await bot.h.send("/plugin install anything")).is_error).toBe(true);
+    expect(bot.asked).toEqual([]);
+    expect(bot.told()).toEqual([]);
+  });
+
   test("agy's terminal commands are in the menu, and what it answers without a model shows in the chat alone", async () => {
     const t = terminal();
     const { commands } = (await t.h.control("initialize")).response as { commands: { name: string; builtin: boolean }[] };
@@ -7354,7 +7489,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(first).toMatchObject({ subtype: "success", usage: { input_tokens: 0 } });
     expect(t.said()).toBe("- **mine** · enabled · PreToolUse");
     await t.h.send("/plugins");
-    await t.h.send("/plugin install nothing");
+    expect((await t.h.send("/plugin install nothing")).is_error).toBe(true);
     expect(t.said()).toBe("`/plugin install nothing`: no such plugin");
     expect(t.asked).toEqual([["/hooks", cwd], ["/plugin list", cwd], ["/plugin install nothing", cwd]]);
     expect(t.runtime.started).toHaveLength(0);
@@ -7391,15 +7526,20 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   test("/config changes a setting of agy's, for its next start", async () => {
     const t = terminal();
     const set: [string, unknown][] = [];
-    t.runtime.terminalCommand = async () => "agentMode\tauto\ncolorScheme\tterminal\nuseG1Credits\tfalse\n";
-    t.runtime.setSetting = async (key, value) => void set.push([key, value]);
+    const values = new Map<string, unknown>([["agentMode", "auto"], ["colorScheme", "terminal"], ["useG1Credits", false]]);
+    t.runtime.terminalCommand = async () => Array.from(values, ([k, v]) => k + "\t" + v).join("\n");
+    t.runtime.setSetting = async (key, value) => {
+      set.push([key, value]);
+      values.set(key, value);
+    };
     await t.h.send("hi");
     await t.h.send("/config useG1Credits true");
     expect(t.said()).toBe("- **useG1Credits** · true");
     expect(t.runtime.started[0].ended).toBe(true);
     await t.h.send("/settings colorScheme tokyo night");
     await t.h.send("/config useG1Credits");
-    expect(t.said()).toBe("- **useG1Credits** · false");
+    expect(t.said()).toBe("- **useG1Credits** · true");
+    expect((await t.h.send("/config useG1Credits yes")).is_error).toBe(true);
     await t.h.send("/config useG2Credits true");
     expect(t.said()).toContain("No such setting: `useG2Credits`");
     expect(set).toEqual([["useG1Credits", true], ["colorScheme", "tokyo night"]]);
@@ -7473,6 +7613,16 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(JSON.stringify(t.store)).not.toContain(blob);
     await t.h.send("and now?");
     expect(t.told()[1]).not.toContain(blob); // agy has it.
+
+    for (const opts of [
+      { mcpServers: [{ name: "remote", type: "http" as const, url: "http://127.0.0.1:1" }] },
+      { brief: { files: [], skills: [], ownPrompt: true } },
+      { approvesAll: true },
+    ]) {
+      const other = terminal(undefined, opts);
+      await other.h.send("see @clip.mp4");
+      expect(other.told()[0]).not.toContain(blob);
+    }
 
     // Claude cannot watch one, nor can a file of another machine be read here.
     const claude = terminal(undefined, { model: "claude-sonnet-5-5" });

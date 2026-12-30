@@ -1,12 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import type { KernelSessionContext } from "@baocode/kernel-sdk";
-import { fixture } from "./harness.ts";
+import { fixture, until } from "./harness.ts";
 
 // What the CLI's commands ask of Codex, answered as 0.180 answers it.
 const CODEX = `
   globalThis.config ??= {};
   const said = (id) => event("item/completed", { threadId, turnId, item: { type: "agentMessage", id, text: "Looks fine." } });
   const answers = {
+    "account/rateLimits/read": () => ({ accountId:"test", rateLimitResetCredits:{availableCount:2}, rateLimits:{primary:{usedPercent:37,windowDurationMins:300}} }),
+    "account/usage/read": () => ({ summary:{lifetimeTokens:30},dailyUsageBuckets:[{startDate:"2026-12-28",tokens:10},{startDate:"2026-12-29",tokens:20}] }),
+    "account/rateLimitResetCredit/consume": () => ({outcome:"reset"}),
+    "app/list": () => params.cursor ? {data:[{id:"b",name:"Beta",isAccessible:true,isEnabled:false}]} : {data:[{id:"a",name:"Alpha",isAccessible:true,isEnabled:true}],nextCursor:"page2"},
+    "externalAgentConfig/detect": () => ({items:[{itemType:"SKILLS",description:"local test"}]}),
+    "externalAgentConfig/import": () => ({importId:"one"}),
+    "app/read": () => ({apps:[{name:"Alpha",toolSummaries:[{name:"check",isEnabled:true}]}]}),
+    "plugin/search": () => ({data:[{plugin:{id:"demo@mine",installed:false}}]}),
+    "plugin/install": () => ({appsNeedingAuth:[]}),
+    "plugin/uninstall": () => ({}),
     "thread/turns/list": () => ({ data: n ? [{ id: "turn-" + n }] : [] }),
     "thread/sample": () => ({ text: params.expectedTurnId === "turn-" + n ? " You said hello. " : null }),
     "thread/backgroundTerminals/list": () => ({ data: globalThis.cleaned ? [] : [{ command: "npm run\\n  dev" }] }),
@@ -16,7 +26,7 @@ const CODEX = `
     "hooks/list": () => ({ data: [{ cwd: params.cwds[0], warnings: [], errors: [{ message: "bad.json: no such file" }], hooks: [
       { key: "/u/hooks.json:stop:0:0", eventName: "stop", matcher: null, handlerType: "command", command: "say done", pluginId: null, enabled: true, isManaged: false, currentHash: "sha256:a/sha256:b", trustStatus: "untrusted" },
       { key: "org", eventName: "preToolUse", matcher: "Bash", handlerType: "command", command: "audit", pluginId: "p@m", enabled: true, isManaged: true, currentHash: "sha256:c", trustStatus: "managed" }] }] }),
-    "plugin/list": () => ({ marketplaces: [{ plugins: [{ id: "other@mine", installed: false, enabled: false }, { id: "hello@mine", installed: true, enabled: config["plugins.\\"hello@mine\\".enabled"] ?? true, localVersion: "1.2.0", interface: { displayName: "Hello" } }] }] }),
+    "plugin/list": () => ({ marketplaces: [{ plugins: [{ id: "demo@mine", name: "demo", installPolicy: "AVAILABLE", installed: false }, { id: "hello@mine", installed: true, enabled: config["plugins.\\"hello@mine\\".enabled"] ?? true, localVersion: "1.2.0", interface: { displayName: "Hello" } }] }] }),
     "config/read": () => {
       const state = config['hooks.state."/u/hooks.json:stop:0:0"'];
       const memories = Object.fromEntries(["use_memories", "generate_memories"].flatMap((key) => "memories." + key in config ? [[key, config["memories." + key]]] : []));
@@ -132,6 +142,106 @@ describe("the CLI's own commands", () => {
   });
 });
 
+test("leaving a plan restores Ask mode instead of increasing permissions", async () => {
+  const { type, asked } = await chat({ settings: { mode: "ask" } });
+  for (const text of ["/plan", "/plan", "/plan off", "/plan off", "question"]) await type(text);
+  expect(asked("turn/start")[0].sandboxPolicy.type).toBe("readOnly");
+});
+
+test("all terminal menu entries stay out of ordinary model prompts", async () => {
+  const { type, toModel } = await chat();
+  const commands = "permissions ide config keymap vim setup-default-sandbox agents subagents apps plugins hooks clear rename archive delete copy diff exit experimental approve memories skills import feedback logout mcp mention model presets fast daybreak voice plan goal ps stop fork app side raw resume new quit status usage debug-config statusline title theme pets tui export recap cd pwd worktree daemon warnings btw pet cwd ultrafast clean skill approvals";
+  for (const name of commands.split(" ")) await type("/" + name);
+  expect(toModel()).toEqual([]);
+  await type("/plan Give me a plan");
+  expect(toModel()).toEqual(["Give me a plan"]);
+}, 15_000);
+
+test("queued shell commands wait for a separate command turn", async () => {
+  const t = fixture(CODEX + `
+    if (method === "turn/start") {
+      start(); setTimeout(() => finish(), 250); continue;
+    }
+  `);
+  const session = await t.create();
+  const first = session.send({ id: "first", text: "begin" }, t.emit);
+  await until(() => t.frames("turn/start").length > 0);
+  const wait = session.send({ id: "next", text: "!pwd", now: true }, t.emit);
+  await Promise.all([first, wait]);
+  expect(t.frames("turn/steer")).toHaveLength(0);
+  expect(t.frames("thread/shellCommand").map((r) => r.params.command)).toEqual(["pwd"]);
+});
+
+test("usage, apps and plugin changes use native methods with an explicit confirmation", async () => {
+  const { type, asked, toModel } = await chat();
+  expect((await type("/usage"))[0]).toContain("37%");
+  expect((await type("/usage weekly"))[0]).toContain("2026-12-28 · 30 tokens");
+  await type("/usage reset confirm");
+  expect(asked("account/rateLimitResetCredit/consume")).toHaveLength(0);
+  await type("/usage reset");
+  await type("/usage reset confirm");
+  await type("/usage reset confirm");
+  expect(asked("account/rateLimitResetCredit/consume")).toHaveLength(1);
+  await type("/import confirm 1");
+  expect(asked("externalAgentConfig/import")).toHaveLength(0);
+  expect((await type("/import"))[0]).toContain("SKILLS");
+  await type("/import confirm 1");
+  await type("/import confirm 1");
+  expect(asked("externalAgentConfig/import")).toEqual([{ migrationItems: [{ itemType: "SKILLS", description: "local test" }] }]);
+  const apps = (await type("/apps"))[0];
+  expect(apps).toContain("Alpha");
+  expect(apps).toContain("Beta");
+  expect((await type("/apps a"))[0]).toContain("check");
+  expect((await type("/plugins search demo"))[0]).toContain("demo@mine");
+  await type("/plugins install demo@mine");
+  expect(asked("plugin/install")).toHaveLength(0);
+  await type("/plugins install demo@mine confirm");
+  expect(asked("plugin/install")[0]).toMatchObject({ pluginName: "demo" });
+  await type("/plugins uninstall hello@mine confirm");
+  expect(asked("plugin/uninstall")).toEqual([{ pluginId: "hello@mine" }]);
+  expect(toModel()).toEqual([]);
+});
+
+test("MCP restart during a slash command preserves queued turns", async () => {
+  const t = fixture(`
+    if(method==="mcpServerStatus/list"){ok({data:[{name:"local",runtimeStatus:"connected",tools:{ping:{}}}]});continue;}
+    if(method==="thread/goal/get"){ok({goal:null});continue;}
+  `, { locale: "en" });
+  const session = await t.create();
+  await session.send({ id: "one", text: "hello" }, t.emit);
+  await Promise.all([session.send({ id: "toggle", text: "/mcp disable local" }, t.emit), session.send({ id: "two", text: "again" }, t.emit)]);
+  expect(t.events.filter(e => e.type === "turnEnded").map(e => [e.turnId, e.interrupted])).toEqual([
+    ["one", false], ["toggle", false], ["two", false],
+  ]);
+  expect(t.frames("thread/resume")).toHaveLength(1);
+  expect(t.frames("turn/start").map(m => m.params.input[0].text)).toEqual(["hello", "again"]);
+});
+
+test("voice needs consent, binds to one thread, checks audio and stops on release", async () => {
+  const t = fixture(`
+    if (method.startsWith("thread/realtime/")) {
+      if (method.endsWith("/start")) {
+        event("thread/realtime/started",{threadId:"different",version:"v2"});
+        event("thread/realtime/started",{threadId,version:"v2"});
+      }
+      ok(); continue;
+    }`);
+  const streamed: Record<string, unknown>[] = [];
+  const session = await t.create({ emitStream: (msg) => streamed.push(msg) });
+  const control = (s: string, data: Record<string, unknown>) => session.rawControl!("voice/" + s, data);
+  await expect(control("start", {})).rejects.toThrow("consent");
+  expect(t.frames("thread/realtime/start")).toHaveLength(0);
+  await control("start", { consent: true });
+  const audio = { data: "AAAAAA==", sampleRate: 24000, numChannels: 1 };
+  await expect(control("audio", { ...audio, threadId: "different" })).rejects.toThrow();
+  await expect(control("audio", { ...audio, threadId: "primary", data: "?" })).rejects.toThrow();
+  await control("audio", { ...audio, threadId: "primary" });
+  expect(t.frames("thread/realtime/appendAudio")[0].params).toEqual({ threadId: "primary", audio });
+  expect(streamed).toEqual([{ type: "codex_voice", threadId: "primary", event: "started", version: "v2" }]);
+  await session.release!();
+  expect(t.frames("thread/realtime/stop")).toHaveLength(1);
+});
+
 test("!command runs where the user alone writes, and is a message elsewhere", async () => {
   // Codex runs it outside the sandbox, without asking.
   const own = await chat();
@@ -146,6 +256,21 @@ test("!command runs where the user alone writes, and is a message elsewhere", as
     await type("!whoami");
     expect(asked("thread/shellCommand")).toEqual([]);
     expect(toModel().join()).toContain("!whoami");
+  }
+});
+
+test("a bot or an ambiguous remote workspace cannot change personal settings or run a local shell", async () => {
+  for (const ctx of [
+    { workspace: { folders: [], approvesAll: true } },
+    { mcpServers: [{ name: "remote", type: "http" as const, url: "http://127.0.0.1:1" }] },
+  ]) {
+    const { type, asked } = await chat(ctx);
+    await type("!pwd");
+    for (const command of ["/hooks trust 1", "/plugins disable 1", "/memories use on"]) {
+      expect((await type(command))[0]).toContain("personal local chat");
+    }
+    expect(asked("thread/shellCommand")).toEqual([]);
+    expect(asked("config/batchWrite")).toEqual([]);
   }
 });
 
@@ -176,7 +301,11 @@ test("what the automatic review turned down is told, and /approve lets it throug
     "The automatic review did not allow `https://example.org:443`. Because.\n\nSend `/approve 2` to allow it.",
     "Automatic approval review rejected too many approval requests for this turn (3).",
   ]);
+  for (const invalid of ["0", "-1", "1.0", "oops", "1 please"]) await type("/approve " + invalid);
+  expect(asked("thread/approveGuardianDeniedAction")).toHaveLength(0);
   await type("/approve 1");
+  await type("/approve 1");
+  await type("/approve");
   await type("/approve");
   const event = { target_item_id: "x", decision_source: "agent", started_at_ms: 1, completed_at_ms: 2, status: "denied", risk_level: "high", user_authorization: "low", rationale: "Because.", turn_id: "turn-1" };
   expect(asked("thread/approveGuardianDeniedAction")).toEqual([

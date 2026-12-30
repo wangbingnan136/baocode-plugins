@@ -5,7 +5,7 @@
 // every request (4 MB for a video of 3, measured with 1.6.5). So a big one goes as small as
 // the model takes it in: it looks at about a frame a second, and hears at 16 kHz.
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -79,7 +79,7 @@ export function mediaNamed(content: readonly Record<string, unknown>[], cwd: str
   const found = new Map<string, { name: string; file: string; type: string }>();
   for (const { type: kind, text } of content) {
     if (kind !== "text" || typeof text !== "string" || text.trimStart().startsWith("<system-reminder>")) continue;
-    for (const [, quoted, plain] of text.matchAll(/@(?:"([^"\n]+)"|([\w./\\:~+-]+))/g)) {
+    for (const [, quoted, plain] of text.matchAll(/(?:^|[\s（(，。！？、:：])@(?:"([^"\n]+)"|([\p{L}\p{N}\p{M}_./\\:~+-]+))/gu)) {
       const name = quoted ?? plain!.replace(/[.:]+$/, "");
       const type = TYPES[path.extname(name).toLowerCase()];
       if (!type) continue;
@@ -102,7 +102,11 @@ export interface Media {
 export async function mediaIn(
   content: readonly Record<string, unknown>[],
   cwd: string,
-  { shrinks = shrink }: { shrinks?: typeof shrink } = {},
+  { shrinks = shrink, allow, failed }: {
+    shrinks?: typeof shrink;
+    allow?: (absolute: string) => Promise<boolean>;
+    failed?: (name: string) => void;
+  } = {},
 ): Promise<Media> {
   const media: Media = { blocks: [], shrunk: [], left: [] };
   const named = mediaNamed(content, cwd);
@@ -112,30 +116,42 @@ export async function mediaIn(
   const folder = await mkdtemp(path.join(tmpdir(), "baocode-agy-media-"));
   try {
     for (const { name, file, type } of named) {
-      const whole = (await stat(file)).size;
-      let best = { at: file, size: whole, type };
-      for (let step = 0; step < 2 && best.size > (step === 0 ? SMALL : GOOD); step++) {
-        const to = path.join(folder, `${media.blocks.length}-${step}.${type.startsWith("audio/") ? "m4a" : "mp4"}`);
-        if (!(await shrinks(file, to, type, step))) break;
-        const { size } = await stat(to);
-        if (size < best.size) best = { at: to, size, type: type.startsWith("audio/") ? "audio/mp4" : "video/mp4" };
+      try {
+        const target = await realpath(file);
+        const info = await stat(target);
+        if (!info.isFile() || (allow && !(await allow(target)))) continue;
+        const whole = info.size;
+        let best = { at: target, size: whole, type };
+        for (let step = 0; step < 2 && best.size > (step === 0 ? SMALL : GOOD); step++) {
+          const to = path.join(folder, `${media.blocks.length}-${step}.${type.startsWith("audio/") ? "m4a" : "mp4"}`);
+          if (!(await shrinks(target, to, type, step))) break;
+          const { size } = await stat(to);
+          if (size > 0 && size < best.size) best = { at: to, size, type: type.startsWith("audio/") ? "audio/mp4" : "video/mp4" };
+        }
+        if (best.size > Math.min(MOST, room)) {
+          media.left.push(name);
+          continue;
+        }
+        const bytes = await readFile(best.at);
+        if (bytes.length > Math.min(MOST, room)) {
+          media.left.push(name);
+          continue;
+        }
+        room -= bytes.length;
+        if (best.at !== target) media.shrunk.push({ name, from: whole / MB, to: bytes.length / MB });
+        const data = bytes.toString("base64");
+        media.blocks.push(
+          {
+            type: "text",
+            text: `<system-reminder>\n@${name}, attached by the user, follows as it is. Watch or listen to it yourself, without opening the file.\n</system-reminder>`,
+          },
+          type.startsWith("audio/")
+            ? { type: "audio", mimeType: best.type, data }
+            : { type: "resource", resource: { uri: pathToFileURL(file).href, mimeType: best.type, blob: data } },
+        );
+      } catch {
+        failed?.(name);
       }
-      if (best.size > Math.min(MOST, room)) {
-        media.left.push(name);
-        continue;
-      }
-      room -= best.size;
-      if (best.at !== file) media.shrunk.push({ name, from: whole / MB, to: best.size / MB });
-      const data = (await readFile(best.at)).toString("base64");
-      media.blocks.push(
-        {
-          type: "text",
-          text: `<system-reminder>\n@${name}, attached by the user, follows as it is. Watch or listen to it yourself, without opening the file.\n</system-reminder>`,
-        },
-        type.startsWith("audio/")
-          ? { type: "audio", mimeType: best.type, data }
-          : { type: "resource", resource: { uri: pathToFileURL(file).href, mimeType: best.type, blob: data } },
-      );
     }
   } finally {
     await rm(folder, { recursive: true, force: true });

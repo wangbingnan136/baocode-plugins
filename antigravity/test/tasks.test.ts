@@ -35,9 +35,12 @@ describe("agy's background tasks", () => {
     const of = (command: string, tool = "Bash") => processesOf(ps, 100, tool, command);
     expect(of("sleep 71 && echo one")).toEqual([201]);
     expect(of("cd /tmp && sleep 72")).toEqual([203]);
-    expect(of('/usr/bin/python3 -m "http.server" 48211 --bind 127.0.0.1')).toEqual([204]);
+    expect(of('/usr/bin/python3 -m "http.server" 48211 --bind 127.0.0.1')).toEqual([]);
+    expect(of('/Library/Python -m "http.server" 48211 --bind 127.0.0.1')).toEqual([204]);
     expect(of("exec htop")).toEqual([207]);
     expect(of("npm run dev")).toEqual([]);
+    expect(of("sleep 720")).toEqual([]);
+    expect(of("other 72")).toEqual([]);
     expect(of("")).toEqual([]);
     expect(of("", "Workflow")).toEqual([206]);
     expect(processesOf("", 100, "Bash", "sleep 72")).toEqual([]);

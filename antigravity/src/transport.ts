@@ -56,6 +56,7 @@ import { explained } from "./failures.ts";
 import { type Goal, goalAsked, goalOf, goalOver, isGoalStatus, withoutGoal, withoutGoalMark } from "./goal.ts";
 import type { AgyMcpServer } from "./mcp_servers.ts";
 import { mediaIn, mediaNamed } from "./media.ts";
+import { workspaceDiff } from "./workspace_diff.ts";
 import {
   handOver,
   type Handing,
@@ -1895,7 +1896,9 @@ export class AgyTransport implements KernelSession {
   /** How often that cache was kept since the last turn, and the clock for the next time. */
   private warmed = 0;
   private warmTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly ownPrompt: boolean;
+  private get ownPrompt(): boolean {
+    return !!(this.currentBrief?.ownPrompt || this.ctx.brief?.ownPrompt || this.ctx.workspace?.ownPrompt);
+  }
   private readonly directories: string[];
   private readonly instructions: string | null;
   private readonly appendedSystemPrompt: string | null;
@@ -1948,6 +1951,7 @@ export class AgyTransport implements KernelSession {
   private agyGoal: string | null | undefined;
   /** Background tasks the user ended since the last message, for agy to be told. */
   private stopped: string[] = [];
+  private sideRequest: AbortController | null = null;
   private ownTurnTimer: ReturnType<typeof setTimeout> | null = null;
   private syncBootstrapped = false;
   private handedOff = 0;
@@ -2026,13 +2030,10 @@ export class AgyTransport implements KernelSession {
       options.timings?.mcpRequestTimeoutMs !== undefined;
     this.cwd = ctx.cwd ?? process.cwd();
     this.persist = ctx.persist ?? true;
-    this.approvesAll = ctx.approvesAll ?? ctx.workspace?.approvesAll ?? false;
+    this.approvesAll = !!(ctx.approvesAll || ctx.workspace?.approvesAll);
     this.autocompact =
       typeof ctx.autocompact === "number" ? ctx.autocompact : null;
     this.currentBrief = ctx.brief as ExtendedForeignBrief | undefined;
-    this.ownPrompt = Boolean(
-      this.currentBrief?.ownPrompt ?? ctx.workspace?.ownPrompt,
-    );
     this.directories = [
       ...(this.currentBrief?.directories ?? []),
       ...(ctx.workspace?.folders ?? []),
@@ -2616,7 +2617,11 @@ export class AgyTransport implements KernelSession {
     this.sendHostStore({ op: "rewindTo", entry: { uuid } }, "note");
     // The app goes by the last entry written of a goal, also by one taken back.
     const told = gone.findLast(isGoalStatus)?.attachment;
-    if (told) this.recordGoal({ met: !this.goal, sentinel: true }, this.goal?.condition ?? String(asRecord(told).condition));
+    if (told) {
+      const restored = goalOf(this.chain);
+      this.recordGoal({ met: !restored, sentinel: true, ...(restored?.paused ? { paused: true } : {}) },
+        restored?.condition ?? String(asRecord(told).condition));
+    }
     return true;
   }
 
@@ -3034,7 +3039,19 @@ export class AgyTransport implements KernelSession {
     const isSwarmSlash = slash?.name === "swarm";
     const hasImages = content.some((b) => b.type === "image");
     const isBarePlan = isPlanSlash && slash!.args.length === 0 && !hasImages;
-    const goal = slash?.name === "goal" ? goalAsked(slash.args) : undefined;
+    const goalArgs = slash?.name === "goal" ? slash.args : undefined;
+    const pauseGoal = goalArgs?.toLowerCase() === "pause";
+    const resumeGoal = goalArgs?.toLowerCase() === "resume";
+    const previous = goalArgs !== undefined ? goalOf(this.chain) : null;
+    const editor = goalArgs?.toLowerCase() === "edit" && previous && !this.ownPrompt && !this.approvesAll;
+    const edited = editor ? (await this.ctx.host.promptInput?.({
+      title: { en: "Edit the goal", zh: "编辑目标" }, defaultValue: previous.condition,
+    }).catch(() => null))?.trim() : null;
+    if (this.closed || turn.cancelled) return abortEarly();
+    const goal = goalArgs === undefined ? undefined
+      : pauseGoal || goalArgs.toLowerCase() === "edit" ? null
+      : resumeGoal ? previous?.condition ?? null
+      : goalAsked(goalArgs.replace(/^edit\s+/i, ""));
     const terminal = this.terminalCommandOf(slash?.name);
     // agy has nothing to do: `/goal clear` would be a goal of that name to it.
     const isLocal = isBarePlan || goal === null || goal === "" || terminal !== undefined;
@@ -3090,8 +3107,13 @@ export class AgyTransport implements KernelSession {
     }
     if (this.closed || turn.cancelled) return abortEarly();
     this.takeUp(uuid, content, { localOnly: isLocal });
-    if (goal) this.recordGoal({ met: false, sentinel: true }, goal);
+    if (edited) this.recordGoal({ met: false, paused: true }, edited);
+    else if (pauseGoal && previous) this.recordGoal({ met: false, paused: true }, previous.condition);
+    else if (goal) this.recordGoal({ met: false, sentinel: true }, goal);
     else if (goal === "") this.recordGoal({ met: true, sentinel: true });
+    else if (goal === null) this.tellUser(previous
+      ? { en: `Goal ${previous.paused ? "paused" : "active"}: ${previous.condition}`, zh: `${previous.paused ? "已暂停" : "进行中"}：${previous.condition}` }
+      : { en: "No goal set.", zh: "还没有设置目标。" });
     // Not on record with the user's words, which name the file: it would grow by all of it.
     const media = isLocal || isCompact || !this.takesMedia ? [] : await this.mediaOf(content);
     if (this.closed || turn.cancelled) return abortEarly();
@@ -3105,8 +3127,17 @@ export class AgyTransport implements KernelSession {
     }
 
     if (isLocal) {
+      let failed = false;
       if (terminal) {
-        const said = await this.runTerminalCommand(terminal.name, slash!.args);
+        let said: string;
+        try {
+          said = await this.runTerminalCommand(terminal.name,
+            terminal.name === "host" || terminal.name === "terminal" ? slash!.name : slash!.args);
+        } catch (error) {
+          failed = true;
+          const command = "/" + terminal.name + (slash!.args ? " " + slash!.args : "");
+          said = `\`${command}\`: ${error instanceof Error ? error.message : String(error)}`;
+        }
         const entry = this.storeAppend({
           type: "assistant",
           message: { ...this.buildAssistantMessage(this.messageId(), [{ type: "text", text: said }]), model: "<synthetic>" },
@@ -3119,8 +3150,8 @@ export class AgyTransport implements KernelSession {
       this.turn = null;
       this.emitStream({
         type: "result",
-        subtype: "success",
-        is_error: false,
+        subtype: failed ? "error_during_execution" : "success",
+        is_error: failed,
         duration_ms: Date.now() - turn.begun.getTime(),
         usage: {
           input_tokens: 0,
@@ -3228,7 +3259,10 @@ export class AgyTransport implements KernelSession {
           }
 
           let handoff: string | null = null;
-          let promptContent: ReadonlyArray<Record<string, unknown>> = [...media, ...content];
+          const userContent = goal && slash && goal !== slash.args
+            ? content.map((block, i) => i === slash.index ? { ...block, text: "/goal " + goal } : block)
+            : content;
+          let promptContent: ReadonlyArray<Record<string, unknown>> = [...media, ...userContent];
           if (passed !== null) {
             promptContent = [{ type: "text", text: passed }];
             handoff = briefNotes && `<system-reminder>\n${briefNotes}\n</system-reminder>`;
@@ -3483,7 +3517,119 @@ export class AgyTransport implements KernelSession {
     const later = this.hasBackgroundWork
       ? { en: " It counts once the background tasks have ended.", zh: "等后台任务结束后生效。", vi: " Có hiệu lực khi các tác vụ nền kết thúc." }
       : { en: "", zh: "", vi: "" };
+    if (this.ownPrompt || this.approvesAll) throw new Error(say({ en: "Use a personal chat.", zh: "请在个人会话中操作。" }));
+    if (!this.localWorkspace && ["diff", "open", "hooks", "skills", "plugin", "config", "btw", "mcp", "artifact", "resume", "remote-control"].includes(name)) {
+      throw new Error(say({ en: "Run this on the workspace host.", zh: "请在工作区所在主机运行该命令。" }));
+    }
     switch (name) {
+      case "help":
+        return this.commandList.map((c) => `- \`/${c.name}\` · ${c.description}`).join("\n");
+      case "diff":
+        return workspaceDiff(this.cwd, args, this.ctx.host.locale.startsWith("zh"));
+      case "context": {
+        const { totalTokens, maxTokens } = this.computeContextUsage();
+        return `${totalTokens} / ${maxTokens || "?"} tokens`;
+      }
+      case "usage": {
+        const quota = this.runtime.isApiKeyMode ? null : await this.runtime.quota?.().catch(() => null);
+        const rows = quota?.groups.flatMap((g) => g.buckets.map((b) =>
+          `${g.name} · ${b.window} · ${Math.round((1 - b.remainingFraction) * 100)}%`));
+        return rows?.join("\n") || this.runTerminalCommand("context", "");
+      }
+      case "permissions":
+        return this.mode + " · " + say({ en: "Use the permission selector to change it.", zh: "请使用权限选择器切换。" });
+      case "model":
+      case "effort": {
+        const models = this.runtime.cachedModels ?? [];
+        const options = name === "model" ? models.map((model) => model.id)
+          : models.find((model) => model.id === this.model)?.efforts ?? [];
+        if (args) {
+          if (!options.includes(args)) throw new Error(say({ en: "Choose a listed value.", zh: "请选择当前可用的选项。" }));
+          await this.applyOption(name === "model" ? "model" : "thought_level", args, true);
+          if (name === "model") { this.model = args; this.noted = null; }
+          else this.effort = args;
+        }
+        return [name === "model" ? this.model ?? "default" : this.effort ?? "default", options.join(" · ")].filter(Boolean).join("\n\n");
+      }
+      case "resume":
+      case "remote-control": {
+        if (args && args !== "status") return name === "resume"
+          ? say({ en: "Use the sidebar to open a conversation.", zh: "请在侧栏选择要恢复的会话。" })
+          : say({ en: "Pair devices and toggle remote control in agy.", zh: "请在 agy 终端里配对设备或开关远程控制。" });
+        if (!this.runtime.terminalCommand) throw new Error("agy commands unavailable");
+        const result = await this.runtime.terminalCommand("/" + name, this.cwd);
+        return "```text\n" + result.trim().replaceAll("```", "...") + "\n```";
+      }
+      case "agents":
+      case "tasks": {
+        if (args && name === "tasks") {
+          const id = /^stop\s+(\S+)$/.exec(args)?.[1];
+          if (!id) return "`/tasks stop <id>`";
+          const bg = [...this.bgCommands.values()].find((task) => task.taskId === id || task.agyTaskId === id);
+          if (!bg) throw new Error(say({ en: "No matching task.", zh: "没有找到这个任务。" }));
+          // A command of the chat must not create another turn underneath itself.
+          if (this.bgCommands.size > 1 || this.activeSubagentTasks.size || this.swarm?.hasActiveWorkers) return say({ en: "Use Stop on that task's card.", zh: "请在对应任务卡上点停止。" });
+          return await this.endTask(bg) ? say({ en: "Stopped.", zh: "已停止。" }) : say({ en: "Not confirmed.", zh: "尚未确认停止。" });
+        }
+        const lines = [
+          ...(name === "tasks" ? [...this.bgCommands.values()].map((t) => `- \`${t.taskId}\` · ${t.description}`) : []),
+          ...[...this.activeSubagentTasks.values()].map((a) => `- \`${a.convId}\` · ${a.description}`),
+          ...(this.swarm?.members ?? []).map((a) => `- ${a.name} · ${a.status}`),
+        ];
+        if (name === "agents" && this.localWorkspace && this.runtime.terminalCommand) {
+          const agents = await this.runtime.terminalCommand("/agents", this.cwd).catch(() => "");
+          if (agents.trim()) lines.push(agents.trim());
+        }
+        return lines.join("\n") || say({ en: "No active tasks.", zh: "暂无运行中的任务。" });
+      }
+      case "mcp": {
+        if (args && args !== "list") {
+          const [, action, serverName] = /^(enable|disable|reconnect|login)\s+(\S+)$/.exec(args) ?? [];
+          if (!serverName) return "`/mcp enable | disable | reconnect | login <server>`";
+          const subtype = action === "login" ? "mcp_authenticate" : action === "reconnect" ? "mcp_reconnect" : "mcp_toggle";
+          const outcome = await this.handleControl("", { subtype, serverName, enabled: action === "enable" }, false);
+          if (!outcome.ok) throw new Error(outcome.error);
+          const url = asRecord(outcome.response).authUrl;
+          if (typeof url === "string") {
+            const target = new URL(url);
+            if (target.protocol !== "https:" || target.username || target.password || !await this.ctx.host.openUrl(target.href)) {
+              throw new Error(say({ en: "Use the MCP panel to sign in.", zh: "请在 MCP 面板登录。" }));
+            }
+            return say({ en: "Complete sign-in in the browser.", zh: "请在浏览器完成登录。" });
+          }
+        }
+        const rows = (await this.mcpStatus()).map((s) =>
+          `- **${s.name}** · ${s.status} · ${(s.tools as { name: string }[]).map((tool) => tool.name).join(", ")}`);
+        rows.push(...this.hostMcpServers.map((server) => `- **${server.name}** · DioCode`));
+        return rows.join("\n") || say({ en: "No MCP servers.", zh: "当前没有 MCP 服务。" });
+      }
+      case "btw": {
+        if (!args) return "`/btw <question>`";
+        const abort = new AbortController();
+        this.sideRequest = abort;
+        try {
+          const result = await runAgyAuxiliaryPrompt(this.runtime, {
+            cwd: this.cwd, model: this.seat.model ?? undefined, effort: this.seat.effort ?? undefined,
+            prompt: withoutGoal(args), systemPrompt: "Answer the side question only. Do not use tools or change files.",
+          }, abort.signal);
+          return result.text;
+        } finally {
+          this.sideRequest = null;
+        }
+      }
+      case "open": {
+        const path = safeRealPath(resolve(this.cwd, args.replace(/^(["'])(.*)\1$/, "$2")));
+        if (!args || !isWithinDir(safeRealPath(this.cwd), path) || !statSync(path, { throwIfNoEntry: false })?.isFile()) {
+          throw new Error(say({ en: "Choose a file in the workspace.", zh: "请选择工作区内的文件。" }));
+        }
+        return `[${basename(path).replace(/[\[\]]/g, "")}](<${path.replaceAll(">", "%3E")}>)`;
+      }
+      case "thinking":
+        return this.runTerminalCommand("config", "showThinking" + (args === "on" ? " true" : args === "off" ? " false" : ""));
+      case "host":
+        return say({ en: `/${args} is available through the app's session, message or account controls.`, zh: `/${args} 请使用应用的会话、消息或账号操作入口。` });
+      case "terminal":
+        return say({ en: `/${args} needs the interactive agy terminal. Nothing was sent to the model.`, zh: `/${args} 需要在 agy 终端操作，未发送给模型。` });
       case "clear": {
         this.recordGoal({ met: true, sentinel: true }); // Of what is forgotten, too.
         this.agyGoal = null;
@@ -3516,6 +3662,7 @@ export class AgyTransport implements KernelSession {
         });
       }
       case "add-dir": {
+        if (!this.localWorkspace) throw new Error(say({ en: "Add a remote folder in the workspace settings.", zh: "请在工作区设置里添加远程目录。" }));
         const given = args.replace(/^(["'])(.*)\1$/, "$2").replace(/^~(?=$|[\\/])/, homedir());
         const dir = resolve(this.cwd, given);
         if (!given || !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
@@ -3539,33 +3686,38 @@ export class AgyTransport implements KernelSession {
       }
       default: {
         const command = `/${name}${args ? ` ${args}` : name === "plugin" ? " list" : ""}`;
-        try {
-          if (!this.runtime.terminalCommand) throw new Error("Not supported here");
-          if (name === "config" && args) {
-            // agy changes them in its terminal's editor alone.
-            const [, key = args, given] = /^(\S+)\s+([^]+)$/.exec(args) ?? [];
-            const all = await this.runtime.terminalCommand("/config", this.cwd);
-            const now = all.split("\n").find((line) => line.split("\t")[0] === key);
-            if (now === undefined) return say({ en: `No such setting: \`${key}\`. \`/config\` lists them.`, zh: `没有这个设置：\`${key}\`。输入 \`/config\` 看全部。`, vi: `Không có cài đặt này: \`${key}\`. \`/config\` liệt kê tất cả.` });
-            if (given === undefined) return showReport(name, now, this.ctx.host.locale);
-            let value: unknown = given;
-            try {
-              value = JSON.parse(given);
-            } catch {
-              // A word.
-            }
-            await this.runtime.setSetting!(key, value);
-            this.recycleForProxyChange();
-            return showReport(name, `${key}\t${given}`, this.ctx.host.locale) + say(later);
+        if (!this.runtime.terminalCommand) throw new Error("Not supported here");
+        if (name === "config" && args) {
+          const [, key = args, given] = /^(\S+)\s+([^]+)$/.exec(args) ?? [];
+          const read = async () => (await this.runtime.terminalCommand!("/config", this.cwd))
+            .split("\n").find((line) => line.split("\t")[0] === key);
+          const now = await read();
+          if (now === undefined) throw new Error(say({ en: `No such setting: \`${key}\`. See /config.`, zh: `没有这个设置：${key}。输入 /config 查看全部。` }));
+          if (given === undefined) return showReport(name, now, this.ctx.host.locale);
+          const old = now.split("\t")[1]?.trim() ?? "";
+          let value: string | number | boolean = given;
+          if (/^(true|false)$/.test(old)) {
+            if (!/^(true|false)$/.test(given)) throw new Error(say({ en: "Expected true or false.", zh: "请输入 true 或 false。" }));
+            value = given === "true";
+          } else if (/^\d+$/.test(old)) {
+            if (!/^\d+$/.test(given) || !Number.isSafeInteger(Number(given))) throw new Error(say({ en: "Expected a non-negative integer.", zh: "请输入非负整数。" }));
+            value = Number(given);
+          } else if (!old || /^[{[]/.test(old) || key === "modelProvider") {
+            throw new Error(say({ en: "Use agy's settings editor for this setting.", zh: "请在 agy 的设置编辑器中修改此项。" }));
           }
-          const reload = command === "/skills reload"; // agy knows the word in its terminal alone.
-          const said = await this.runtime.terminalCommand(reload ? "/skills" : command, this.cwd);
-          const changed = reload || (name === "plugin" && !/^\/plugin list\b/.test(command));
-          if (changed) this.recycleForProxyChange(); // With it for the next message here, too.
-          return showReport(name, said, this.ctx.host.locale) + (changed ? say(later) : "");
-        } catch (error) {
-          return `\`${command}\`: ${error instanceof Error ? error.message : String(error)}`;
+          await this.runtime.setSetting!(key, value);
+          const stored = await read();
+          if (stored?.split("\t")[1]?.trim() !== String(value)) {
+            throw new Error(say({ en: "agy did not accept the new value.", zh: "agy 未接受新值。" }));
+          }
+          this.recycleForProxyChange();
+          return showReport(name, stored, this.ctx.host.locale) + say(later);
         }
+        const reload = command === "/skills reload";
+        const said = await this.runtime.terminalCommand(reload ? "/skills" : command, this.cwd);
+        const changed = reload || (name === "plugin" && !/^\/plugin list\b/.test(command));
+        if (changed) this.recycleForProxyChange();
+        return showReport(name, said, this.ctx.host.locale) + (changed ? say(later) : "");
       }
     }
   }
@@ -4184,15 +4336,31 @@ export class AgyTransport implements KernelSession {
     }
   }
 
-  /** Claude neither watches nor listens, and a file of another machine is not here to be read. */
+  /** A bridge can identify a remote project before the workspace tools arrive. */
+  private get localWorkspace(): boolean {
+    return !this.disablesBuiltinTools && !this.ctx.hostInfo?.isRemote && !this.ctx.host.hostInfo?.isRemote &&
+      !this.hostMcpServers.some((server) => server.name === "remote");
+  }
+
   private get takesMedia(): boolean {
-    return !this.disablesBuiltinTools && !/claude/i.test(this.seat.model ?? "");
+    return this.localWorkspace && !this.ownPrompt && !this.approvesAll && !/claude/i.test(this.seat.model ?? "");
   }
 
   /** What the user's words name that the model is to watch or listen to itself (see media.ts). */
   private async mediaOf(content: ReadonlyArray<Record<string, unknown>>): Promise<Record<string, unknown>[]> {
     try {
-      const { blocks, shrunk, left } = await mediaIn(content, this.cwd);
+      const { blocks, shrunk, left } = await mediaIn(content, this.cwd, {
+        allow: async (target) => {
+          if (this.closed || this.turn?.cancelled) return false;
+          if ([this.cwd, ...this.directories].some((dir) => isWithinDir(safeRealPath(dir), target))) return true;
+          const answer = await this.canUseTool({
+            tool_name: "Read", tool_use_id: randomUUID(), input: { file_path: target },
+            decision_reason: "Attach this file outside the workspace to the model request?",
+          });
+          return answer?.behavior === "allow" && !this.closed && !this.turn?.cancelled;
+        },
+        failed: (file) => this.tellUser({ en: `Could not attach ${basename(file)}.`, zh: `未能附加 ${basename(file)}。` }),
+      });
       const mb = (size: number): string => (size < 10 ? size.toFixed(1) : size.toFixed(0));
       for (const { name: file, from, to } of shrunk) {
         const name = basename(file);
@@ -4396,6 +4564,7 @@ export class AgyTransport implements KernelSession {
     const turn = this.turn;
     if (turn === null || turn.cancelled) return;
     turn.cancelled = true;
+    this.sideRequest?.abort();
     for (const deferred of [...this.asked.values()]) {
       deferred.resolve(null);
     }
@@ -5014,54 +5183,47 @@ export class AgyTransport implements KernelSession {
   private async endTask(bg: BgCommandTask): Promise<boolean> {
     const { connection, agySession: sessionId } = this;
     const call = [...this.calls.values()].find((c) => c.claudeId === bg.toolUseId);
-    if (!connection || !sessionId || !call || bg.stopped) return false;
-    bg.stopped = true;
-    const atWork = this.turn !== null && this.turn.prompt !== null;
+    if (!connection || !sessionId || !call || bg.stopping) return false;
+    bg.stopping = true;
+    const active = () => this.bgCommands.get(bg.toolUseId) === bg && this.connection === connection;
+    const atWork = this.turn?.prompt != null;
     const command = String(call.input.command ?? "");
     const pid = connection.transport.pid;
-    // Of several alike, the one as old among the processes as the task is among the tasks.
-    const alike = [...this.bgCommands.values()].filter((other) => {
-      const c = [...this.calls.values()].find((c) => c.claudeId === other.toolUseId);
-      return c?.name === call.name && String(c.input.command ?? "") === command;
-    });
-    const found =
-      pid === undefined || call.name === "Schedule"
-        ? []
-        : processesOf(await listProcesses(), pid, call.name, command);
-    const own = found.length === alike.length ? found[alike.indexOf(bg)] : undefined;
-    if (own !== undefined) {
-      if (atWork) this.steerNote(stoppedByUser(bg.description));
-      else this.stopped.push(bg.description);
-      // A command leads a group of its own; a workflow is in agy's.
-      const end = (signal: NodeJS.Signals): void => {
-        try {
-          process.kill(call.name === "Workflow" ? own : -own, signal);
-        } catch {
-          // Gone already.
+    try {
+      const matches = pid && call.name === "Bash" && command
+        ? processesOf(await listProcesses(), pid, call.name, command) : [];
+      if (!active()) return false;
+      // A PID's order in ps cannot distinguish two identical tasks.
+      if (matches.length === 1 && this.bgCommands.size === 1 && !atWork && !this.activeSubagentTasks.size && !this.swarm?.hasActiveWorkers) {
+        process.kill(-matches[0]!, "SIGTERM");
+      } else if (!atWork && this.bgCommands.size === 1 && !this.activeSubagentTasks.size && !this.swarm?.hasActiveWorkers) {
+        connection.notify("session/cancel", { sessionId });
+      } else {
+        if (!bg.agyTaskId || !/^[\w./:-]+$/.test(bg.agyTaskId)) return false;
+        const text = askToStop(bg.agyTaskId, atWork);
+        if (atWork) this.steerNote(text);
+        else {
+          if (this.turn) return false;
+          this.beginOwnTurn();
+          const turn = this.turn as ActiveTurn | null;
+          if (!turn) return false;
+          turn.prompt = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, { timeoutMs: 10_000 });
+          const error = await turn.prompt.then(() => null, (e) => String(e));
+          await this.finish(turn, { error });
         }
-      };
-      end("SIGTERM");
-      setTimeout(() => this.bgCommands.get(bg.toolUseId) === bg && end("SIGKILL"), 3000);
-      return true;
+      }
+      for (let n = 0; n < 30 && active(); n++) await Bun.sleep(25);
+      if (active()) {
+        this.tellUser({ en: "Stop not confirmed. The task can be stopped again.", zh: "尚未确认任务停止，可以重试。" });
+        return false;
+      }
+      return this.bgCommands.get(bg.toolUseId) !== bg;
+    } catch (error) {
+      this.ctx.host.log("warn", "Could not stop agy task", { error: String(error) });
+      return false;
+    } finally {
+      bg.stopping = false;
     }
-    if (this.turn === null && this.bgCommands.size === 1 && this.activeSubagentTasks.size === 0 && !this.swarm?.hasActiveWorkers) {
-      // All there is, so all of it.
-      connection.notify("session/cancel", { sessionId });
-      this.stopped.push(bg.description);
-      return true;
-    }
-    const text = askToStop(bg.agyTaskId ?? "as manage_task lists it", bg.description, atWork);
-    if (atWork) {
-      this.steerNote(text);
-      return true;
-    }
-    this.beginOwnTurn();
-    const { turn } = this;
-    if (!turn) return false;
-    turn.prompt = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, { timeoutMs: 0 });
-    await turn.prompt.catch(() => {});
-    await this.finish(turn, {});
-    return true;
   }
 
   /** Tells agy something in the middle of its turn. */
@@ -5422,14 +5584,15 @@ export class AgyTransport implements KernelSession {
 
   /** What the conversation is to work toward. */
   private get goal(): Goal | null {
-    return goalOf(this.chain);
+    const goal = goalOf(this.chain);
+    return goal?.paused ? null : goal;
   }
 
   /** Puts on record how a goal stands, and has the app read it, which takes these words for that alone. */
-  private recordGoal(status: Record<string, unknown>, condition = this.goal?.condition): void {
+  private recordGoal(status: Record<string, unknown>, condition = goalOf(this.chain)?.condition): void {
     if (!condition) return;
     this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition, ...status } });
-    const text = `${status.met ? "Goal cleared" : "Goal active"}: ${condition}`;
+    const text = `${status.met ? "Goal cleared" : status.paused ? "Goal paused" : "Goal active"}: ${condition}`;
     this.emitStream({
       type: "assistant",
       message: { ...this.buildAssistantMessage(this.messageId(), [{ type: "text", text }]), model: "<synthetic>" },
@@ -5441,7 +5604,8 @@ export class AgyTransport implements KernelSession {
   /** The goal agy's session was left with, by what the conversation tells. */
   private goalAtAgy(): string | null {
     const since = this.chain.findIndex((e) => e.uuid === this.synced) + 1;
-    return goalOf(this.chain.slice(0, since))?.condition ?? (this.chain.slice(since).some(isGoalStatus) ? "" : null);
+    const old = goalOf(this.chain.slice(0, since));
+    return old && !old.paused ? old.condition : this.chain.slice(since).some(isGoalStatus) ? "" : null;
   }
 
   /** Whether the goal is over, as agy takes it from what the model said. */
@@ -5889,7 +6053,7 @@ export class AgyTransport implements KernelSession {
     }
   }
 
-  private async applyOption(id: string, value: string | null): Promise<void> {
+  private async applyOption(id: string, value: string | null, strict = false): Promise<void> {
     const connection = this.connection;
     const session = this.agySession;
     if (value === null || !connection || !session || !this.open) return;
@@ -5911,10 +6075,10 @@ export class AgyTransport implements KernelSession {
             { sessionId: session, modelId: value },
             { timeoutMs: 60_000 },
           );
-        } catch {
-          // Older agy build without session/set_model.
+        } catch (fallbackError) {
+          if (strict) throw fallbackError;
         }
-      }
+      } else if (strict) throw err;
     }
   }
 
@@ -7294,7 +7458,12 @@ export class AgyTransport implements KernelSession {
 
   /** The command of agy's terminal that `name` is, unless agy has come to take it over ACP itself. */
   private terminalCommandOf(name: string | undefined): TerminalCommand | undefined {
-    return name && !this.ownPrompt && !this.builtinCommandNames().has(name) ? terminalCommand(name) : undefined;
+    if (!name) return undefined;
+    const local = terminalCommand(name);
+    if (this.builtinCommandNames().has(name) && !(local && (this.ownPrompt || this.approvesAll))) return undefined;
+    if (local || this.resolveBriefCommand(name)) return local;
+    if (name === "boost" || name === "teamwork") return { name: "terminal", description: name };
+    return undefined;
   }
 
   private resolveBriefCommand(name: string): ForeignBriefCommand | null {
@@ -7328,10 +7497,10 @@ export class AgyTransport implements KernelSession {
     const told = handoff && fitHandoff(handoff, room);
     if (told) this.handedOff += agyTokens(told);
     if (goal) this.agyGoal = goal.condition;
-    const prompt = AgyTransport.acpPrompt(said, told, expanded !== content).map((block, i) =>
+    const prompt = AgyTransport.acpPrompt(said, told, expanded !== content).map((block) =>
       block.type !== "text"
         ? block
-        : { ...block, text: sets && i === 0 ? String(block.text).replace(/^\/goal/i, "/goal") : withoutGoal(String(block.text)) },
+        : { ...block, text: sets && /^\s*\/goal\b/i.test(String(block.text)) ? String(block.text).replace(/^\s*\/goal/i, "/goal") : withoutGoal(String(block.text)) },
     );
     return again ? [{ type: "text", text: again }, ...prompt] : prompt;
   }
@@ -7343,8 +7512,7 @@ export class AgyTransport implements KernelSession {
     if (!slash) return content;
     const command = this.resolveBriefCommand(slash.name);
     if (!command) return content;
-    const allowLocalRead =
-      !this.disablesBuiltinTools || !this.hostMcpServers.some((s) => s.name === "remote");
+    const allowLocalRead = this.localWorkspace;
     const expanded = expandBriefCommand(command, slash.args, this.sessionId, allowLocalRead);
     return content.map((block, i) =>
       i === slash.index ? { ...block, text: expanded } : block,
@@ -7874,7 +8042,8 @@ export class AgyTransport implements KernelSession {
       }
     }
     const bg = this.bgCommands.get(call.claudeId);
-    const status = bg?.stopped ? "stopped" : result.isError ? "failed" : "completed";
+    const status = bg?.stopping ? "stopped" : result.isError ? "failed" : "completed";
+    if (bg?.stopping) this.stopped.push(bg.description);
     const bgSummary = bg ? this.taskSaid(bg, call, result.content) : null;
     if (call.bgResultSent) {
       if (call.task) {

@@ -1,6 +1,6 @@
 // The commands of agy's terminal that it leaves out over ACP. What it answers without the
 // terminal as well (`agy -p /hooks`) is asked of it, word for word; the rest are of the
-// conversation, and `transport.ts` does them. None asks a model anything.
+// conversation. Only an explicit side question needs a separate model turn.
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { type LocalizedText, resolveLocalized } from "@baocode/kernel-sdk";
@@ -15,6 +15,21 @@ export interface TerminalCommand {
 }
 
 export const TERMINAL_COMMANDS: readonly TerminalCommand[] = [
+  { name: "help", description: "Show the commands available in this session." },
+  { name: "diff", hint: "[--staged | --stat]", description: "Inspect Git changes without a model request." },
+  { name: "usage", alias: "quota", description: "Show quota or current session usage." },
+  { name: "context", description: "Show context usage." },
+  { name: "model", hint: "[model]", description: "Show or choose a model." },
+  { name: "effort", hint: "[level]", description: "Show or change thinking level." },
+  { name: "agents", description: "List local agents, active subagents and swarm members." },
+  { name: "resume", alias: "switch", description: "List recent agy conversations. Reopen saved chats in the sidebar." },
+  { name: "remote-control", description: "Show agy remote-control status without starting a daemon." },
+  { name: "tasks", hint: "[stop <id>]", description: "List background tasks and agents." },
+  { name: "permissions", description: "Show this chat's permission mode." },
+  { name: "mcp", hint: "[login | reconnect | enable | disable <name>]", description: "Inspect and manage MCP servers." },
+  { name: "btw", hint: "<question>", description: "Ask in a separate, short-lived session." },
+  { name: "open", hint: "<file>", description: "Open a workspace file from the chat." },
+  { name: "thinking", hint: "[on | off]", description: "Show or change thinking visibility." },
   { name: "clear", alias: "new", description: "Start again with an empty context. What was said stays above, to read." },
   { name: "add-dir", hint: "<path>", description: "Add a directory to the workspace of this conversation." },
   { name: "rename", hint: "<name>", description: "Rename this conversation." },
@@ -33,8 +48,16 @@ export const TERMINAL_COMMANDS: readonly TerminalCommand[] = [
   { name: "changelog", asked: true, description: "Show what is new in Antigravity CLI." },
 ];
 
-export const terminalCommand = (name: string): TerminalCommand | undefined =>
-  TERMINAL_COMMANDS.find((c) => c.name === name || c.alias === name);
+const HOST_COMMANDS = new Set("conversation fork branch rewind undo copy logout".split(" "));
+const TUI_COMMANDS = new Set("exit quit detach credentials creds projects feedback keybindings migrate-agent-settings statusline theme title voice".split(" "));
+
+export function terminalCommand(name: string): TerminalCommand | undefined {
+  const local = TERMINAL_COMMANDS.find((c) => c.name === name || c.alias === name);
+  if (local) return local;
+  if (HOST_COMMANDS.has(name)) return { name: "host", description: name };
+  if (TUI_COMMANDS.has(name)) return { name: "terminal", description: name };
+  return undefined;
+}
 
 const EMPTY: LocalizedText = { en: "Nothing here yet.", zh: "这里还是空的。", vi: "Chưa có gì ở đây." };
 

@@ -10,6 +10,7 @@ type Entry = Readonly<Record<string, unknown>>;
 
 export interface Goal {
   readonly condition: string;
+  readonly paused?: boolean;
   /** When it was set, in ms since the epoch. */
   readonly setAt: number;
 }
@@ -25,11 +26,11 @@ export const isGoalStatus = (entry: Entry): boolean => statusOf(entry) !== null;
 export function goalOf(chain: readonly Entry[]): Goal | null {
   let goal = null as Goal | null;
   for (const entry of chain) {
-    const { condition, met, failed, sentinel } = statusOf(entry) ?? {};
+    const { condition, met, failed, sentinel, paused } = statusOf(entry) ?? {};
     if (typeof condition !== "string" || !condition) continue;
     if (met === true || failed === true) goal = null;
-    else if (sentinel === true || goal?.condition !== condition) {
-      goal = { condition, setAt: Date.parse(String(entry.timestamp)) || Date.now() };
+    else if (sentinel === true || paused === true || goal?.condition !== condition) {
+      goal = { condition, paused: paused === true, setAt: Date.parse(String(entry.timestamp)) || Date.now() };
     }
   }
   return goal;
