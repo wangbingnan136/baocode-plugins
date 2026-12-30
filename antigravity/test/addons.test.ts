@@ -112,7 +112,11 @@ if (args[0] === "plugin") {
   const at = (name) => realpathSync(process.env.HOME + "/.gemini/" + name);
   console.log([args[0], args[2], process.cwd(), at("config"), at("antigravity-cli")].join("\\t"));
 } else if (args[0] === "acp") {
-  for await (const _ of Bun.stdin.stream());
+  for await (const line of console) {
+    const { id, method } = JSON.parse(line);
+    const result = method === "initialize" ? { protocolVersion: 1 } : { sessions: [] };
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  }
 }
 `,
   );
@@ -153,6 +157,49 @@ if (args[0] === "plugin") {
 afterEach(async () => {
   await runtime.stopAll();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("project MCP has a private startup config, preserves add-ons and never enters a warm spare", async () => {
+  config = {};
+  const cfg = path.join(runtime.root, "addons", "config");
+  const source = path.join(project, ".agents", "mcp_config.json");
+  const settings = path.join(cfg, "mcp_config.json");
+  const app = JSON.stringify({ keep: 1, mcpServers: {
+    user: { command: "user" }, blocked: { disabled: true }, allowed: { disabled: false },
+  } });
+  const local = JSON.stringify({ mcpServers: {
+    user: { command: "ignored" }, blocked: { command: "ignored" }, allowed: { command: "local", disabled: true },
+    docs: { url: "https://example.org", headers: { Authorization: "MCP-secret-canary" } }, other: { command: "ignored" },
+  } });
+  mkdirSync(path.dirname(source));
+  mkdirSync(path.join(cfg, "skills"), { recursive: true });
+  writeFileSync(source, local);
+  writeFileSync(settings, app);
+  writeFileSync(path.join(cfg, "GEMINI.md"), "instructions");
+  await runtime.warmAndWait();
+  expect(runtime.hasSpare).toBe(true);
+  const child = await runtime.start(project, { projectMcp: ["user", "blocked", "allowed", "docs"] });
+  await waitFor(() => acpRuns().length === 2);
+  const [, isolated, , data] = acpRuns().at(-1)!;
+  expect(isolated).not.toBe(path.dirname(cfg));
+  expect(path.resolve(isolated, data)).toBe(path.join(runtime.home, "antigravity-cli"));
+  expect(realpathSync(path.join(isolated, "config", "skills"))).toBe(path.join(cfg, "skills"));
+  expect(readFileSync(path.join(isolated, "config", "GEMINI.md"), "utf8")).toBe("instructions");
+  expect(JSON.parse(readFileSync(path.join(isolated, "config", "mcp_config.json"), "utf8"))).toEqual({
+    keep: 1, mcpServers: { user: { command: "user" }, blocked: { disabled: true },
+      allowed: { command: "local", disabled: false }, docs: JSON.parse(local).mcpServers.docs },
+  });
+  expect(JSON.stringify(runs())).not.toContain("MCP-secret-canary");
+  expect(runtime.hasSpare).toBe(true);
+  await child.close();
+  await waitFor(() => !existsSync(isolated));
+  expect(readFileSync(source, "utf8")).toBe(local);
+  expect(readFileSync(settings, "utf8")).toBe(app);
+  expect(readFileSync(path.join(cfg, "GEMINI.md"), "utf8")).toBe("instructions");
+  config.agent = "../invalid";
+  await expect(runtime.start(project, { projectMcp: ["allowed"] })).rejects.toThrow("could not start");
+  await waitFor(() => !readdirSync(runtime.root).some((name) => name.startsWith("mcp-")));
+  expect(readFileSync(settings, "utf8")).toBe(app);
 });
 
 test("polling reads complete runs and still rejects malformed lines", () => {

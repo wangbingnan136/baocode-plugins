@@ -80,7 +80,7 @@ import {
   tokenExpiryMs,
 } from "./credentials.ts";
 import { editConfig, writeConfig } from "./config_file.ts";
-import { type AgyMcpServer, agyMcpServers, askAgy, switchAgyMcpServer } from "./mcp_servers.ts";
+import { type AgyMcpServer, agyMcpServers, askAgy, projectMcpHome, switchAgyMcpServer } from "./mcp_servers.ts";
 import {
   AGY_HELLO,
   AGY_VERSION_PATTERN,
@@ -1579,7 +1579,7 @@ export class AgyRuntimeManager {
    * from [addonsDir] and all else (login, conversations) from `geminiDir`
    * still, by a path agy wants relative.
    */
-  acpArgumentsFor(geminiDir: string, addons = false): string[] {
+  acpArgumentsFor(geminiDir: string, addons = false, addonsDir = this.addonsDir): string[] {
     const args = ["acp", "--disable-telemetry"];
     if (this.ctx.config.terminalSandbox === true) args.push("--sandbox");
     const agent = this.ctx.config.agent;
@@ -1590,7 +1590,7 @@ export class AgyRuntimeManager {
     args.push("--gemini-dir");
     if (!addons) return [...args, geminiDir];
     const data = path.join(geminiDir, "antigravity-cli");
-    return [...args, this.addonsDir, "--app-data-dir", path.relative(this.addonsDir, data)];
+    return [...args, addonsDir, "--app-data-dir", path.relative(addonsDir, data)];
   }
 
   get liveCount(): number {
@@ -2094,7 +2094,7 @@ export class AgyRuntimeManager {
    */
   async start(
     cwd: string,
-    opts?: { addons?: boolean; compactAt?: number | null },
+    opts?: { addons?: boolean; compactAt?: number | null; projectMcp?: string[] },
   ): Promise<AgyProcessTransport> {
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
       throw new AgyUnavailable(`The folder ${cwd} is gone`);
@@ -2118,6 +2118,10 @@ export class AgyRuntimeManager {
     const asBefore = compactAt === this.compactAt;
     if (!asBefore) this.dropSpare();
     this.compactAt = compactAt;
+    // A spare already read its startup config and must never carry another project's servers.
+    if (addons && !this.isRemote && opts?.projectMcp?.length) {
+      return this.launch(cwd, { env, addons, compactAt, projectMcp: opts.projectMcp });
+    }
     // One still warming up is ahead of any started now: Google is asked already.
     if (asBefore && addons && this.warmInFlight) {
       await Promise.race([this.warmInFlight, Bun.sleep(15_000)]);
@@ -2219,6 +2223,7 @@ export class AgyRuntimeManager {
       extraArguments?: string[];
       sync?: boolean;
       geminiDir?: string;
+      projectMcp?: string[];
       addons?: boolean;
       compactAt?: number | null;
     },
@@ -2247,12 +2252,16 @@ export class AgyRuntimeManager {
       if (!this.isApiKeyMode && usesFileTokenStorage(processEnv, this.isWindows)) {
         ensurePrimaryFileToken(geminiDir, this.isWindows);
       }
+      const projectHome = opts?.projectMcp && await projectMcpHome(this.addonsDir, cwd, opts.projectMcp);
+      const cleanup = () => {
+        if (projectHome) void rm(projectHome, { recursive: true, force: true }).catch(() => {});
+      };
       let proc: ReturnType<typeof Bun.spawn>;
       try {
         proc = Bun.spawn(
           [
             executable,
-            ...this.acpArgumentsFor(geminiDir, opts?.addons),
+            ...this.acpArgumentsFor(geminiDir, opts?.addons, projectHome),
             ...(opts?.extraArguments ?? []),
           ],
           {
@@ -2266,6 +2275,7 @@ export class AgyRuntimeManager {
           },
         );
       } catch (error) {
+        cleanup();
         throw new AgyUnavailable("Antigravity could not start", {
           detail: `${executable}\n${error instanceof Error ? error.message : String(error)}`,
           cause: error,
@@ -2273,6 +2283,7 @@ export class AgyRuntimeManager {
       }
       const transport = new AgyProcessTransport(proc, {
         onExit: () => {
+          cleanup();
           this.live.delete(transport);
           const exitedVersion = this.liveVersions.get(transport) ?? null;
           this.liveVersions.delete(transport);

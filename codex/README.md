@@ -79,10 +79,11 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   next message once it is done. Stop only terminals reported by the
   current thread. The UI depends on the host adapter in the matching BaoCode build.
 - Discover MCP tools, refresh, reconnect and initiate authentication. Reconnect
-  reloads MCP registrations in the current app-server. Toggle a Codex-configured
-  server when idle. This relaunches the session with a temporary override and
-  leaves `config.toml` intact. Active turns, background terminals, ephemeral
-  threads, and BaoCode-managed bridges are protected from this operation.
+  reloads MCP registrations in the current app-server. When idle, you can
+  toggle a native Codex server or use the local MCP panel to toggle a
+  host-provided server. The session restarts with a temporary override.
+  Both `config.toml` and `.mcp.json` stay intact. Active turns, background
+  tasks, ephemeral threads, SDK tools and the remote bridge remain protected.
 - Display account and quota information when available, context size, token
   counts and rate-limit resets. API-key and custom-provider sessions can lack
   subscription quotas. Title and commit-message helpers use ephemeral,

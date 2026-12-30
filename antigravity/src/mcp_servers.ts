@@ -3,7 +3,8 @@
 // each time it is reached, and one of a plugin is switched off in the plugin's
 // own file alone. How they stand, and signing in, it tells its own web page.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { editConfig } from "./config_file.ts";
+import { link, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { editConfig, writeConfig } from "./config_file.ts";
 import path from "node:path";
 export interface AgyMcpServer {
   /** As agy names it. */
@@ -18,13 +19,20 @@ export interface AgyMcpServer {
 
 type Entries = Record<string, Record<string, unknown>>;
 
-function serversIn(file: string): Entries {
+function readSettings(file: string): { mcpServers?: Entries } | undefined {
   try {
-    return JSON.parse(readFileSync(file, "utf8")).mcpServers ?? {};
-  } catch {
-    return {};
+    const settings = JSON.parse(readFileSync(file, "utf8").trim() || "{}");
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
+    const servers = settings.mcpServers;
+    if (servers !== undefined && (!servers || typeof servers !== "object" || Array.isArray(servers) ||
+        Object.values(servers).some((s) => !s || typeof s !== "object" || Array.isArray(s)))) return;
+    return settings;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
   }
 }
+
+const serversIn = (file: string): Entries => readSettings(file)?.mcpServers ?? {};
 
 const namesIn = (dir: string): string[] => {
   try {
@@ -40,6 +48,11 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
   const users = serversIn(file);
   const found = new Map<string, AgyMcpServer>();
   const add = (scope: AgyMcpServer["scope"], name: string, disabled: boolean, at: AgyMcpServer["switch"]) => {
+    // agy shares this directory by name across projects. Only the live process knows its tools.
+    if (scope === "project") {
+      found.set(name, { name, scope, disabled, tools: null, switch: at });
+      return;
+    }
     const record = path.join(dataDir, "mcp", name);
     const tools = namesIn(record).filter((tool) => tool.endsWith(".json")).map((tool) => tool.slice(0, -5)).sort();
     found.set(name, { name, scope, disabled, tools: existsSync(record) ? tools : null, switch: at });
@@ -61,6 +74,46 @@ export function agyMcpServers(configDir: string, dataDir: string, cwd: string): 
     if (Object.keys(entry).some((field) => field !== "disabled")) add("user", key, entry.disabled === true, { file, key });
   }
   return [...found.values()];
+}
+
+/** agy 1.6.5 discovers .agents after the first prompt. Give just this CLI its startup config. */
+export async function projectMcpHome(addons: string, cwd: string, names: readonly string[]): Promise<string | undefined> {
+  const config = path.join(addons, "config");
+  const file = path.join(config, "mcp_config.json");
+  const project = serversIn(path.join(cwd, ".agents", "mcp_config.json"));
+  const settings = readSettings(file);
+  if (!settings) return; // Never shadow unreadable user settings.
+  const servers: Entries = Object.assign(Object.create(null), settings.mcpServers);
+  let added = false;
+  for (const name of names) {
+    const entry = project[name];
+    const user = servers[name];
+    if (!Object.hasOwn(project, name) || (user?.disabled ?? entry.disabled) === true ||
+        (user && Object.keys(user).some((k) => k !== "disabled"))) continue;
+    if (![entry.command, entry.url, entry.serverUrl].some((v) => typeof v === "string" && v.trim())) continue;
+    servers[name] = { ...entry, ...user };
+    added = true;
+  }
+  if (!added) return;
+
+  const dir = await mkdtemp(path.join(path.dirname(addons), "mcp-"));
+  try {
+    await mkdir(path.join(dir, "config"));
+    for (const [sub, skip] of [["", "config"], ["config", "mcp_config.json"]]) {
+      for (const item of await readdir(path.join(addons, sub), { withFileTypes: true })) {
+        if (item.name === skip) continue;
+        const src = path.join(addons, sub, item.name);
+        const dst = path.join(dir, sub, item.name);
+        if (process.platform === "win32" && !item.isDirectory()) await link(src, dst);
+        else await symlink(src, dst, process.platform === "win32" ? "junction" : undefined);
+      }
+    }
+    await writeConfig(path.join(dir, "config", "mcp_config.json"), { ...settings, mcpServers: servers });
+    return dir;
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** Switches one off or on, for every conversation agy begins from now on. */

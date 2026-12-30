@@ -248,6 +248,7 @@ class FakeRuntime implements AgyTransportRuntime {
   }
 
   readonly withAddons: (boolean | undefined)[] = [];
+  readonly projectMcp: string[][] = [];
   localNotes?: string[];
   askAgy?: AgyTransportRuntime["askAgy"];
   ownServers: AgyMcpServer[] = [];
@@ -268,8 +269,9 @@ class FakeRuntime implements AgyTransportRuntime {
 
   async start(
     _cwd: string,
-    opts?: { addons?: boolean; compactAt?: number | null },
+    opts?: { addons?: boolean; compactAt?: number | null; projectMcp?: string[] },
   ): Promise<AgyAcpTransport> {
+    this.projectMcp.push(opts?.projectMcp ?? []);
     this.withAddons.push(opts?.addons);
     this.compactAt.push(opts?.compactAt);
     const agent = this.makeAgent();
@@ -7439,15 +7441,16 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     };
   };
 
-  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: local commands, personal plugin, target media and status", async () => {
-    const calls: string[][] = [];
+  function offlineAgy() {
+    const calls: string[][] = [], listed: boolean[] = [];
     const endpoint = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       async fetch(req) {
         const url = new URL(req.url);
         if (url.pathname.endsWith("models")) return Response.json({ models: [{ name: "models/gemini-4-neon" }] });
         if (!url.pathname.includes("enerateContent")) return Response.json({});
-        const params = await req.json() as { contents?: { parts?: { inlineData?: { mimeType: string } }[] }[] };
+        const params = await req.json() as { systemInstruction?: unknown; contents?: { parts?: { inlineData?: { mimeType: string } }[] }[] };
+        listed.push(JSON.stringify(params.systemInstruction)?.includes("fixture_slow_echo") ?? false);
         calls.push((params.contents ?? []).flatMap((c) => (c.parts ?? []).flatMap((p) => p.inlineData?.mimeType ?? [])));
         const reply = {
           candidates: [{ content: { role: "model", parts: [{ text: "Local reply." }] }, finishReason: "STOP", index: 0 }],
@@ -7466,6 +7469,53 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     });
     const transport = new AgyTransport(ctx, { runtime, brainDir: runtime.brainDir });
     const h = new KernelHarness(transport, stream, onStream);
+    const close = async () => {
+      await transport.end();
+      await runtime.stopAll();
+      await endpoint.stop(true);
+    };
+    return { h, runtime, stream, calls, listed, close };
+  }
+
+  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: slow project MCP is present on the first prompt and first resume", async () => {
+    const { h, listed, close } = offlineAgy();
+    try {
+      const tool = join(root, "slow.ts"), starts = join(root, "starts");
+      writeFileSync(tool, `
+        for await (const line of console) {
+          const { id, method, params } = JSON.parse(line);
+          if (id == null) continue;
+          if (method === "initialize") {
+            require("node:fs").appendFileSync(${JSON.stringify(starts)}, "1");
+            await Bun.sleep(350);
+          }
+          const result = method === "initialize"
+            ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } }
+            : { tools: [{ name: "fixture_slow_echo", description: "Slow", inputSchema: { type: "object", properties: {} } }] };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }`);
+      const file = join(cwd, ".agents", "mcp_config.json");
+      mkdirSync(dirname(file), { recursive: true });
+      const original = JSON.stringify({ mcpServers: { slow: { command: process.execPath, args: [tool] } } });
+      writeFileSync(file, original);
+      await h.send("first");
+      expect(listed).toEqual([true]);
+      expect(readFileSync(starts, "utf8")).toBe("1");
+      for (const enabled of [false, true]) {
+        expect((await h.control("mcp_toggle", { serverName: "slow", enabled })).subtype).toBe("success");
+      }
+      expect(listed).toEqual([true]);
+      await h.send("next");
+      expect(listed).toEqual([true, true]);
+      expect(readFileSync(starts, "utf8")).toBe("11");
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test.skipIf(!process.env.BAOCODE_AGY_TEST_BINARY)("real agy: local commands, personal plugin, target media and status", async () => {
+    const { h, runtime, stream, calls, close } = offlineAgy();
     const plugin = join(root, "local-test");
     mkdirSync(plugin);
     writeFileSync(join(plugin, "plugin.json"), JSON.stringify({ name: "fixture-demo", description: "local test", version: "1.0.0" }));
@@ -7497,9 +7547,7 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
       await h.send("听 @录音.wav");
       expect(calls.slice(n).flat()).toContain("audio/wav");
     } finally {
-      await transport.end();
-      await runtime.stopAll();
-      await endpoint.stop(true);
+      await close();
     }
   }, 60_000);
 
@@ -7779,15 +7827,56 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(given).toEqual([["docs"], ["docs"], []]);
   });
 
-  test("of a project's own server agy says nothing: it is known by its tools, and by none after a turn", async () => {
+  test("project MCP waits for the live catalog and ignores another project's same-named tools", async () => {
     const t = mcp(["here", "broken"]);
-    for (const server of t.runtime.ownServers) server.scope = "project";
+    for (const server of t.runtime.ownServers) Object.assign(server, { scope: "project", tools: ["stale"] });
     expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
-    await t.h.send("hi");
-    t.runtime.ownServers[0].tools = ["ping"];
+    t.states.here = { status: "MCP_SERVER_STATUS_PENDING" };
+    t.states.broken = { status: "MCP_SERVER_STATUS_ERROR", error: "Failed to contact https://host/?token=secret" };
+    const first = t.h.send("hi");
+    await waitFor(() => t.requests("session/new").length === 1);
+    await Bun.sleep(75);
+    expect(t.told()).toHaveLength(0);
+    t.states.here = { status: "MCP_SERVER_STATUS_READY", tools: [{ name: "ping", description: "private" }] };
+    await first;
+    expect(t.runtime.projectMcp).toEqual([["here", "broken"]]);
+    expect(t.told()).toHaveLength(1);
     expect(await t.status()).toEqual({ here: "connected ping", broken: "failed Antigravity did not reach it." });
+    delete t.states.broken;
+    t.states.here.tools = [];
+    expect(await t.status()).toEqual({ here: "connected", broken: "failed Antigravity did not reach it." });
     expect((await t.h.control("mcp_reconnect", { serverName: "broken" })).subtype).toBe("success");
     expect(t.runtime.started[0].ended).toBe(true);
+    expect(await t.status()).toEqual({ here: "pending", broken: "pending" });
+  });
+
+  test("project MCP startup excludes remote, unattended and host-owned servers", async () => {
+    const http = (name: string) => ({ name, type: "http" as const, url: "http://127.0.0.1:1" });
+    for (const opts of [{ approvesAll: true }, { brief: { files: [], skills: [], ownPrompt: true } },
+      { mcpServers: [http("remote")] }, { mcpServers: [http("here")] }, { sdkServers: ["here"] }]) {
+      const t = mcp(["here"], opts);
+      t.runtime.ownServers[0].scope = "project";
+      await t.h.send("hi");
+      expect(t.runtime.projectMcp).toEqual([[]]);
+      await t.transport.end();
+    }
+  });
+
+  test("re-enabling project MCP restores the session without sending a synthetic prompt", async () => {
+    const t = mcp(["here"]);
+    t.runtime.ownServers[0].scope = "project";
+    t.states.here = { status: "MCP_SERVER_STATUS_READY", tools: [{ name: "ping" }] };
+    await t.h.send("start");
+    const toggle = (enabled: boolean) => t.h.control("mcp_toggle", { serverName: "here", enabled });
+    expect((await toggle(false)).subtype).toBe("success");
+    expect(await t.status()).toEqual({ here: "disabled" });
+    await t.h.send("off");
+    expect((await toggle(true)).subtype).toBe("success");
+    expect(await t.status()).toEqual({ here: "connected ping" });
+    expect(t.told()).toHaveLength(2);
+    await t.h.send("first after enabling");
+    expect(t.runtime.projectMcp).toEqual([["here"], [], ["here"]]);
+    expect(t.told()).toHaveLength(3);
   });
 
   test("signing in brings an idle conversation's agy back, and keeps it until the code is there", async () => {

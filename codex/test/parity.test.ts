@@ -161,7 +161,38 @@ test("interruption after the completed plan item still never offers a runnable d
   expect(frames("turn/start")).toHaveLength(1);
 });
 
-test("MCP relaunch keeps the thread, waits to send and refuses active turns and host bridges", async () => {
+test("MCP panel toggles the injected alias only while it still belongs to this local bridge", async () => {
+  const { dir, create, emit } = fixture(`
+    if (method === "mcpServerStatus/list") {
+      const disabled = process.argv.includes("mcp_servers.my_server.enabled=false");
+      ok({data: disabled ? [] : [{name:"my_server",runtimeStatus:"connected"}]}); continue;
+    }
+  `);
+  const mcpServers = [{ name: "my.server", type: "http" as const, url: "http://127.0.0.1:1" }];
+  const s = await create({ mcpServers });
+  await s.send({ id: "1", text: "first" }, emit);
+  const toggle = (enabled: boolean) => s.mcp!({ action: "setEnabled", name: "my.server", enabled });
+  expect(await toggle(false)).toMatchObject({ ok: true, servers: [{ name: "my.server", scope: "host", status: "disabled" }] });
+  expect(await toggle(true)).toMatchObject({ ok: true, servers: [{ name: "my.server", scope: "host", status: "connected" }] });
+  await Bun.write(dir + "/config.toml", '[mcp_servers.my_server]\ncommand = "native"\n');
+  expect(await toggle(false)).toMatchObject({ ok: false, servers: [{ name: "my_server", scope: "codex", status: "connected" }] });
+  expect(await toggle(false)).toEqual({ ok: false });
+});
+
+test("an unattended or remote session cannot switch an injected local server", async () => {
+  const { create } = fixture();
+  const server = { name: "notes", type: "http" as const, url: "http://127.0.0.1:1" };
+  for (const options of [
+    { mcpServers: [server], approvesAll: true },
+    { mcpServers: [server, { ...server, name: "remote" }] },
+    { mcpServers: [server], workspace: { folders: [], tools: [] } },
+  ]) {
+    const s = await create(options);
+    expect(await s.mcp!({ action: "setEnabled", name: "notes", enabled: false })).toEqual({ ok: false });
+  }
+});
+
+test("MCP relaunch keeps the thread, waits to send and refuses active turns and remote bridges", async () => {
   const { create, emit, frames, events } = fixture(`
     if(method==="mcpServerStatus/list"){
       const disabled=process.argv.includes("mcp_servers.notes.enabled=false");

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { agyMcpServers, askAgy, switchAgyMcpServer } from "../src/mcp_servers.ts";
+import { agyMcpServers, askAgy, projectMcpHome, switchAgyMcpServer } from "../src/mcp_servers.ts";
 
 let dir: string;
 const at = (...parts: string[]) => path.join(dir, ...parts);
@@ -24,10 +24,11 @@ test("lists those of its settings, its plugins and the project, with the tools a
   write(at("config", "plugins", "broken", "mcp_config.json"), "{");
   write(at("project", ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { here: { command: "y" } } }));
   write(at("data", "mcp", "web", "search.json"), "{}");
+  write(at("data", "mcp", "here", "other-project.json"), "{}");
   write(at("data", "mcp", "web", "instructions.md"), "");
   expect(servers()).toMatchObject([
     { name: "pp_inner", scope: "plugin", disabled: false, tools: null },
-    { name: "here", scope: "project", disabled: true },
+    { name: "here", scope: "project", disabled: true, tools: null },
     { name: "web", scope: "user", disabled: false, tools: ["search"] },
   ]);
 
@@ -51,6 +52,15 @@ test("project switches override explicit defaults without rewriting the project 
   expect(settings().mcpServers).toEqual({ off: { disabled: false }, on: { disabled: true } });
   expect(servers().map((s) => s.disabled)).toEqual([false, true]);
   expect(readFileSync(file, "utf8")).toBe(original);
+});
+
+test("unreadable user settings never become permission to start a project server", async () => {
+  write(at("project", ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { here: { command: "x" } } }));
+  for (const raw of ["{", "[]", '{"mcpServers":{"here":null}}', '{"mcpServers":[]}']) {
+    write(at("config", "mcp_config.json"), raw);
+    expect(await projectMcpHome(dir, at("project"), ["here"])).toBeUndefined();
+    expect(readFileSync(at("config", "mcp_config.json"), "utf8")).toBe(raw);
+  }
 });
 
 test("the empty file agy begins with takes a switch", async () => {

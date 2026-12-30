@@ -1383,7 +1383,7 @@ export interface AgyTransportRuntime {
   readonly cachedModels?: AgyModel[] | null;
   start(
     cwd: string,
-    opts?: { addons?: boolean; compactAt?: number | null },
+    opts?: { addons?: boolean; compactAt?: number | null; projectMcp?: string[] },
   ): Promise<AgyAcpTransport>;
   warm(): void | Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
@@ -2778,6 +2778,11 @@ export class AgyTransport implements KernelSession {
             return ok();
           }
           this.recycleForProxyChange(); // agy hears of it as it starts.
+          if (server.scope === "project" && request.subtype === "mcp_toggle" && request.enabled === true &&
+              !this.connection && !this.starting && this.isSessionIdle() && this.projectMcp.includes(server.name)) {
+            await this.ensureSession();
+            this.idleSoon();
+          }
           return ok();
         } catch (error) {
           return err(error instanceof Error ? error.message : String(error));
@@ -5781,8 +5786,10 @@ export class AgyTransport implements KernelSession {
     this.processBornAt = new Date();
 
     // On a project of another machine agy is to use the `remote` tools alone.
+    const projectMcp = this.projectMcp;
     const transport = await this.runtime.start(this.cwd, {
       addons: !this.disablesBuiltinTools,
+      projectMcp,
       compactAt: (this.startedWindow = this.window),
     });
     if (startAborted()) abortStart(transport);
@@ -5895,6 +5902,19 @@ export class AgyTransport implements KernelSession {
           break;
         }
       }
+    }
+    if (projectMcp.length) {
+      // A pending handshake omits the tool from the very first model request.
+      const until = performance.now() + 5_000;
+      while (performance.now() < until && !startAborted() && this.connection === connection) {
+        const states = await this.mcpStates();
+        if (!states || projectMcp.every((name) => {
+          const state = states.find((s) => s.spec?.serverName === name);
+          return /_(READY|ERROR|DISABLED_BY_ADMIN)$/.test(state?.status);
+        })) break;
+        await Bun.sleep(50);
+      }
+      if (startAborted() || this.connection !== connection) abortStart();
     }
     this.open = true;
     this.watchSwarm();
@@ -6069,24 +6089,39 @@ export class AgyTransport implements KernelSession {
     return this.disablesBuiltinTools ? [] : (this.runtime.mcpServers?.(this.cwd) ?? []);
   }
 
+  private get projectMcp(): string[] {
+    if (!this.localWorkspace || this.approvesAll || this.ownPrompt) return [];
+    return this.ownMcpServers.filter(({ name, scope, disabled }) =>
+      scope === "project" && !disabled && name !== "remote" &&
+      !this.sdkServers.includes(name) && !this.hostMcpServers.some((s) => s.name === name),
+    ).map(({ name }) => name);
+  }
+
   private async askAgy(method: string, body: object = {}): Promise<Record<string, any>> {
     const pid = this.connection?.transport.pid;
     if (pid === undefined || !this.runtime.askAgy) throw new Error("Antigravity is not running");
     return this.runtime.askAgy(pid, method, body);
   }
 
+  private async mcpStates(): Promise<Record<string, any>[] | null> {
+    const connection = this.connection;
+    const answer = await withTimeout(this.askAgy("GetMcpServerStates"), 1_000, () => new Error("MCP status timed out"))
+      .catch(() => null);
+    if (!answer || connection !== this.connection) return null;
+    return Array.isArray(answer.states) ? answer.states.filter(isRecord) : [];
+  }
+
   private async mcpStatus(): Promise<Record<string, unknown>[]> {
     const servers = this.ownMcpServers;
     if (servers.length === 0) return [];
-    const states: Record<string, any>[] | null = await this.askAgy("GetMcpServerStates").then(
-      (answer) => answer.states ?? [],
-      () => null,
-    );
+    const states = await this.mcpStates();
     return servers.map(({ name, scope, disabled, tools }) => {
       const state = states?.find((s) => s.spec?.serverName === name);
       const failed = /_(ERROR|DISABLED_BY_ADMIN)$/.test(state?.status);
-      // Of a project's agy says nothing, and with no agy there is no one to ask: as last heard.
-      const known = state ? state.status === "MCP_SERVER_STATUS_READY" : tools !== null;
+      const known = state ? state.status === "MCP_SERVER_STATUS_READY" : scope !== "project" && tools !== null;
+      const names: string[] = Array.isArray(state?.tools)
+        ? state.tools.flatMap((t: unknown) => isRecord(t) && typeof t.name === "string" ? [t.name] : []).sort()
+        : scope === "project" ? [] : tools ?? [];
       const status = disabled
         ? "disabled"
         : known
@@ -6100,10 +6135,10 @@ export class AgyTransport implements KernelSession {
         name,
         scope,
         status,
-        tools: status === "connected" ? (tools ?? []).map((tool) => ({ name: tool })) : [],
+        tools: status === "connected" ? names.map((name) => ({ name })) : [],
         ...(status === "failed" && {
           error:
-            state?.error ||
+            (scope !== "project" && state?.error) ||
             resolveLocalized({ en: "Antigravity did not reach it.", zh: "Antigravity 没连上它。", vi: "Antigravity không kết nối được." }, this.ctx.host.locale),
         }),
       };

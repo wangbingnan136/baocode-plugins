@@ -616,7 +616,7 @@ class CodexSession implements KernelSession {
   );
   private interactions?: CodexInteractions;
   private mcpStatus?: CodexMcpStatus;
-  private readonly mcpOverrides = new Map<string, boolean>();
+  private readonly mcpOverrides = new Map<string, { enabled: boolean; host?: string }>();
   private changingMcp?: Promise<unknown>;
   private selectedPermission: string;
   private contextUsed = 0;
@@ -2160,7 +2160,7 @@ class CodexSession implements KernelSession {
     if (this.voiceThread && params.action === "setEnabled") return { ok: false };
     await this.ensureConnected(this.currentEmit);
     if (params.action !== "setEnabled") return this.mcpStatus?.action(params);
-    const key = params.name && this.mcpStatus?.localKey(params.name);
+    const key = params.name && this.mcpStatus?.localKey(params.name, this.personalSession && !this.remoteWorkspace);
     if (
       !key ||
       typeof params.enabled !== "boolean" ||
@@ -2169,6 +2169,7 @@ class CodexSession implements KernelSession {
       this.threadPromise ||
       this.loadingHistory ||
       this.terminalTasks.length ||
+      this.agentTasks.some((task) => task.status === "running") ||
       (this.threadId && this.ctx.persist === false)
     )
       return { ok: false };
@@ -2206,9 +2207,14 @@ class CodexSession implements KernelSession {
       if (this.resumeId) await this.ensureThread(this.currentEmit);
       return this.mcpStatus!.refresh();
     };
-    this.mcpOverrides.set(key, enabled);
+    const host = this.mcpStatus?.hostName(key);
+    this.mcpOverrides.set(key, { enabled, host });
     try {
       const servers = await this.withMcpTimeout(reopen(), 25_000, "MCP restart timed out");
+      if (this.mcpStatus?.hostName(key) !== host) {
+        this.mcpOverrides.delete(key);
+        return { ok: false, servers };
+      }
       return { ok: true, servers };
     } catch (err) {
       if (old === undefined) this.mcpOverrides.delete(key);
@@ -2752,6 +2758,7 @@ class CodexSession implements KernelSession {
       this.clientProxyKey = launchProxyKey;
       let client!: CodexClient;
       let mcpConfig!: CodexMcpConfig;
+      const overrides = new Map<string, boolean>();
       for (let attempt = 0; attempt < 2; attempt++) {
         const approveRemoteTools =
           this.disablesBuiltinTools && !this.serverRejectsRemoteApprovalMode;
@@ -2759,6 +2766,12 @@ class CodexSession implements KernelSession {
           approveRemoteTools,
           codexHome: accountCodexHome,
         });
+        // A different CODEX_HOME can turn a bridge alias into a native server or vice versa.
+        const hosts = new Map([...attemptMcpConfig.serverKeys].map(([name, key]) => [key, name]));
+        overrides.clear();
+        for (const [key, { enabled, host }] of this.mcpOverrides) {
+          if (hosts.get(key) === host) overrides.set(key, enabled);
+        }
         let initializing = true;
         let attemptClient: CodexClient;
         try {
@@ -2772,7 +2785,7 @@ class CodexSession implements KernelSession {
               ...addonArgs(this.ctx.host, !this.disablesBuiltinTools),
               ...attemptMcpConfig.args,
               ...resolveExtraArgs(this.ctx.host),
-              ...[...this.mcpOverrides].flatMap(([name, enabled]) => [
+              ...[...overrides].flatMap(([name, enabled]) => [
                 "-c",
                 `mcp_servers.${name}.enabled=${enabled}`,
               ]),
@@ -2906,7 +2919,7 @@ class CodexSession implements KernelSession {
         mcpConfig,
         () => this.threadId,
         () => this.currentEmit,
-        this.mcpOverrides,
+        overrides,
       );
       void this.mcpStatus.refresh();
       await this.refreshModels(client, emit);
