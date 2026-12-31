@@ -539,13 +539,15 @@ source = "/elsewhere/mine"
     writeFileSync(join(own, "AGENTS.md"), "its own");
     await start(true);
     // Codex warns in every conversation of a link to a hooks.json that is not there.
-    expect(linked("hooks.json")).toBeNull();
-    writeFileSync(join(shared, "hooks.json"), "{}");
+    // magpie's list of models: the user's AGENTS.md has the agent read it in CODEX_HOME.
+    const sometimes = ["hooks.json", "magpie-models.json"];
+    for (const name of sometimes) expect(linked(name)).toBeNull();
+    for (const name of sometimes) writeFileSync(join(shared, name), "{}");
     await start(true);
-    expect(linked("hooks.json")).toBe(join(shared, "hooks.json"));
-    rmSync(join(shared, "hooks.json"));
+    for (const name of sometimes) expect(linked(name)).toBe(join(shared, name));
+    for (const name of sometimes) rmSync(join(shared, name));
     await start(true);
-    expect(linked("hooks.json")).toBeNull();
+    for (const name of sometimes) expect(linked(name)).toBeNull();
     writeFileSync(join(own, "hooks.json"), "its own");
     await start(true);
     for (const name of ["AGENTS.md", "hooks.json"]) expect(readFileSync(join(own, name), "utf8")).toBe("its own");

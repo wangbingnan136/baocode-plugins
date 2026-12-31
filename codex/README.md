@@ -121,7 +121,7 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 - **The app says who approves, in every turn.** Codex keeps the reviewer to a thread, and takes `auto_review` by itself with some accounts: what is picked in the app holds, not `approvals_reviewer` in `config.toml`.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
 - **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
-- **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills and plugins are links to the user's:
+- **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills, plugins and magpie's list of models are links to the user's:
   - A conversation goes on where it is kept, whatever the switch says by then. Turned off again, those of the plugin's folder stay in the list.
   - Memories are each folder's own.
   - A relative path in `config.toml` is not found from there: write it in full.

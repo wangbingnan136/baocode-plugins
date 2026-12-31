@@ -27,9 +27,12 @@ const SHARED_FILES = [
   "AGENTS.md",
   "AGENTS.override.md",
   "hooks.json",
+  "magpie-models.json", // Codex is given its full path; an agent told by AGENTS.md looks here.
   ".env",
   ".credentials.json",
 ];
+// The rest are linked even before they are there: Codex writes a login through one.
+const ONLY_IF_THERE = ["hooks.json", "magpie-models.json"];
 // The locks: both refresh the same MCP logins, and only one may at a time.
 const SHARED_FOLDERS = [
   "skills",
@@ -71,7 +74,7 @@ function linkShared(own: string, shared: string): void {
     // Codex makes a folder it misses, but cannot where a dangling link is. A file
     // it writes through one; only of hooks.json does it warn, in every conversation.
     if (isFolder) mkdirSync(target, { recursive: true });
-    const wanted = name !== "hooks.json" || existsSync(target);
+    const wanted = !ONLY_IF_THERE.includes(name) || existsSync(target);
     try {
       if (readlinkSync(link) === target && wanted) continue;
       unlinkSync(link); // To what is gone, or to a CODEX_HOME no longer the user's.
