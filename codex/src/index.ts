@@ -74,6 +74,7 @@ import {
   sessionCommands,
 } from "./commands.ts";
 import { compatibility, mismatch } from "./compat.ts";
+import { keepContext, keptContext } from "./context.ts";
 import { listedHomes, separateArgs, sharedHookKey, threadsHome } from "./separate.ts";
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
@@ -789,6 +790,13 @@ class CodexSession implements KernelSession {
     }
     this.contextWindow = this.resolveContextWindow() ?? DEFAULT_CONTEXT_WINDOW;
     this.resumeId = ctx.resume?.id;
+    const kept = this.resumeId ? keptContext(ctx.host, this.resumeId) : undefined;
+    if (kept) {
+      this.contextUsed = kept.used;
+      if (kept.asked === this.contextWindow) this.contextWindow = kept.window;
+      // Before the state: the app takes a window told alone for an empty one.
+      ctx.emit.usage({ window: this.contextWindow, used: kept.used });
+    }
     this.localSkills = scanLocalCodexSkills({
       cwd: ctx.cwd,
       host: ctx.host,
@@ -3861,7 +3869,9 @@ class CodexSession implements KernelSession {
       return;
     }
     const starts = method === "turn/started" && ours;
-    const external = !starts && Boolean(eventThreadId && eventThreadId !== this.threadId);
+    // Taking a thread up again, Codex says at once how full its context is, before any turn begins.
+    const resumed = method === "thread/tokenUsage/updated" && ours && !this.serverTurnId;
+    const external = !starts && !resumed && Boolean(eventThreadId && eventThreadId !== this.threadId);
     const serverId =
       nonEmptyCodexString(params.turnId) ??
       nonEmptyCodexString(params.turn_id) ??
@@ -3878,7 +3888,7 @@ class CodexSession implements KernelSession {
       this.sendInterrupt(serverId, eventThreadId ?? this.threadId ?? this.resumeId);
       return;
     }
-    if (!this.activeTurnId && method !== "thread/name/updated") return;
+    if (!this.activeTurnId && !resumed && method !== "thread/name/updated") return;
     if (method === "item/autoApprovalReview/completed") {
       if (!ours || params.threadId !== this.threadId || asCodexRecord(params.review)?.status !== "denied") return;
       if (!nonEmptyCodexString(params.reviewId) || this.denied.some((entry) => entry.reviewId === params.reviewId)) return;
@@ -4045,6 +4055,11 @@ class CodexSession implements KernelSession {
           if (this.contextWindow !== window) this.currentEmit.state({ contextWindow: window });
           this.contextWindow = window;
           this.currentEmit.usage({ window, used });
+          const thread = this.threadId ?? this.resumeId;
+          if (thread && this.ctx.persist !== false) {
+            const asked = this.resolveContextWindow() ?? DEFAULT_CONTEXT_WINDOW;
+            keepContext(this.ctx.host, thread, { used, window, asked });
+          }
         }
         const totalBreakdown = parseCodexBreakdown(tokenUsage?.total);
         const lastBreakdown = parseCodexBreakdown(tokenUsage?.last);

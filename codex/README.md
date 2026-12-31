@@ -97,9 +97,12 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   Both `config.toml` and `.mcp.json` stay intact. Active turns, background
   tasks, ephemeral threads, SDK tools and the remote bridge remain protected.
 - Display account and quota information when available, context size, token
-  counts and rate-limit resets. API-key and custom-provider sessions can lack
-  subscription quotas. Title and commit-message helpers use ephemeral,
-  isolated threads and decline requests for tools or privileges.
+  counts and rate-limit resets. Codex tells how full a context is only once it
+  takes the thread up again, so the plugin keeps the last figure of each thread
+  in its data folder: a reopened chat shows it before its first message. API-key
+  and custom-provider sessions can lack subscription quotas. Title and
+  commit-message helpers use ephemeral, isolated threads and decline requests
+  for tools or privileges.
 
 Some RPCs depend on the installed CLI version and its experimental API. Older
 servers may omit background tasks or reject isolated auxiliary requests.

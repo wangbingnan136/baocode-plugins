@@ -146,6 +146,7 @@ enabled = false
         ponytail: { instructions: rule }, extra: { instructions: extra },
       } };
       const reopened = await create({ cwd, resume });
+      expect(await reopened.contextUsage!()).toMatchObject({ totalTokens: 131 });
       await reopened.prepare!(emit);
       expect(failures()).toEqual([]);
       const history = events.filter((e) => e.type === "historyPrepended").flatMap((e) => e.items);
