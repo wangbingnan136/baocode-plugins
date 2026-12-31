@@ -5591,6 +5591,9 @@ export class AgyTransport implements KernelSession {
   private recordGoal(status: Record<string, unknown>, condition = goalOf(this.chain)?.condition): void {
     if (!condition) return;
     this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition, ...status } });
+    // Claude Code knows no pause, and would work toward the goal as it takes the conversation up. It goes by
+    // the last record, the app and the plugins by the last that names a goal.
+    if (status.paused) this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition: "", met: true, sentinel: true } });
     const text = `${status.met ? "Goal cleared" : status.paused ? "Goal paused" : "Goal active"}: ${condition}`;
     this.emitStream({
       type: "assistant",

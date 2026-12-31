@@ -7162,11 +7162,15 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
   test("a paused goal is not re-armed until an explicit resume", async () => {
     const entry = { type: "attachment", uuid: "g", attachment: goalStatus("Wait", { paused: true, met: false }) };
-    const t = goalAgent(["OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
+    const t = goalAgent(["OK.", "OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
     await t.h.send("an unrelated question");
     expect(t.prompts[0]![1]).not.toContain("/goal Wait");
     await t.h.send("/goal pause");
     expect(t.prompts).toHaveLength(1);
+    // Claude Code goes by the last of them, and leaves alone what is over.
+    expect(t.told()).toEqual([goalStatus("Wait", { paused: true, met: false }), goalStatus("", DROPPED)]);
+    await t.h.send("another question");
+    expect(t.prompts.at(-1)![1]).not.toContain("/goal Wait");
     await t.h.send("/goal resume");
     expect(t.prompts.at(-1)![1]).toContain("/goal Wait");
     expect(t.told().at(-1)).toMatchObject({ condition: "Wait", met: true });
