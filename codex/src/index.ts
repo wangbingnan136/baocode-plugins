@@ -39,6 +39,7 @@ import {
   initializeCodex,
   openCodex,
   redactDiagnostics,
+  resolveEffectiveCodexHome,
 } from "./connection.ts";
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -59,6 +60,7 @@ import {
   getModelRetryDelaysMs,
   getModels,
   listModels,
+  modelListMark,
   normalizeSpeed,
   readLastModels,
   saveLastModels,
@@ -636,6 +638,7 @@ class CodexSession implements KernelSession {
   private disposed = false;
   private clientProxyKey: string | null = null;
   private clientThreadSettings?: string;
+  private clientModelList?: string;
   private mismatchTold?: string;
   private pendingProxyRelease = false;
   private unsubConfig: (() => void) | null = null;
@@ -1421,6 +1424,15 @@ class CodexSession implements KernelSession {
 
       if (this.pendingInterrupt) {
         await this.pendingInterrupt;
+        if (this.activeTurnId !== turn.id) return;
+      }
+
+      // Codex reads the user's list of models once, as it starts, and refuses a subagent
+      // on one added since: a new one takes the conversation up, where that loses nothing.
+      const list = this.client && this.modelList();
+      if (list && list !== this.clientModelList && this.ctx.persist !== false &&
+          (!this.threadId || this.threadHasRollout) && !this.terminalTasks.length) {
+        await this.release(true);
         if (this.activeTurnId !== turn.id) return;
       }
 
@@ -2899,6 +2911,11 @@ class CodexSession implements KernelSession {
     return JSON.stringify([home, this.ctx.host.config.addons]);
   }
 
+  private modelList(): string | undefined {
+    const home = resolveCodexHomeForAccount(this.ctx.host, this.ctx.accountId);
+    return modelListMark(resolveEffectiveCodexHome(this.ctx.host, home));
+  }
+
   private async ensureConnected(emit: SessionEmitter): Promise<CodexClient> {
     if (this.disposed) throw new Error("Codex session disposed");
     if (this.connectPromise) return this.connectPromise;
@@ -2950,6 +2967,7 @@ class CodexSession implements KernelSession {
         let attemptClient: CodexClient;
         try {
           this.clientThreadSettings = this.threadSettings(ownHome);
+          this.clientModelList = this.modelList();
           attemptClient = new CodexClient({
             executable,
             // Keep all `-c` overrides after `app-server --stdio` (alongside user

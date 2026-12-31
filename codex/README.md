@@ -127,6 +127,7 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
   - A relative path in `config.toml` is not found from there: write it in full.
   - Uninstalling the plugin together with its data deletes these conversations.
   - Windows allows the links only in Developer Mode.
+- **A list of models changed in magpie is there with the next message.** Codex reads the file of `model_catalog_json` once, as it starts, and refuses a subagent on a model added since. Here a new Codex then takes the conversation up, unless a command still runs in its background: that waits.
 - **Add-ons: what the user has switched on in the app for Codex too** (the setting `addons`, `src/addons.ts`; see the repository's README). Nothing is written into `CODEX_HOME`:
   - Hooks (RTK's) are given on the command line. Codex runs a hook only once it is trusted, so `hooks/list` is asked for the fingerprint of these, and `thread/start` and `thread/resume` say they are trusted, for that conversation. `--dangerously-bypass-hook-trust` would run every hook the user has not looked at as well. What is trusted by then is said again, as this takes the place of what the command line says of it.
   - Codex receives add-on instructions through its application context on new and resumed chats. Older CLIs get the instructions with the initial prompt and a one-time reminder for newly enabled add-ons when a chat resumes. For those CLIs, the plugin keeps fingerprints in its data folder to avoid repeating the reminder.

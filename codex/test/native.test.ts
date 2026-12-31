@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, until } from "./harness.ts";
@@ -441,6 +441,38 @@ test.skipIf(!binary)("native approvals: a yes that lasts, and Codex's own review
     await session.send({ id: "t4", text: "make two" }, emit);
     expect([made("one"), made("two"), cards().length]).toEqual([true, true, 1]);
     expect(await Bun.file(join(home, "rules/default.rules")).text()).toContain('prefix_rule(pattern=["touch"], decision="allow")');
+  } finally {
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native models: one added to the user's list meanwhile can be a subagent's", async () => {
+  const asked: Body[] = [];
+  const { home, emit, session, stop } = await played((body) => {
+    asked.push(body);
+    const text = JSON.stringify(body.input);
+    if (body.model === "main" && text.includes("Have it helped") && !text.includes("spawn_agent")) {
+      return call("multi_agent_v1", "spawn_agent", { message: "Help", model: "added" });
+    }
+    return say("Done");
+  });
+  const list = join(home, "models.json");
+  const give = (...slugs: string[]) => writeFileSync(list, JSON.stringify({ models: slugs.map((slug, i) => ({
+    slug, display_name: slug, priority: i, visibility: "list", supported_in_api: true, supported_reasoning_levels: [],
+    shell_type: "shell_command", base_instructions: "Help.", support_verbosity: false, experimental_supported_tools: [],
+    truncation_policy: { mode: "tokens", limit: 10_000 }, multi_agent_version: "v1",
+  })) }));
+  try {
+    const config = join(home, "config.toml");
+    const settings = readFileSync(config, "utf8").replace("gpt-6.3-astra", "main");
+    writeFileSync(config, `model_catalog_json = ${JSON.stringify(list)}\n${settings}`);
+    await session.select!("model", "main");
+    give("main", "other");
+    await session.send({ id: "one", text: "First" }, emit);
+    give("main", "added");
+    await session.send({ id: "two", text: "Have it helped" }, emit);
+    await until(() => asked.some((body) => body.model === "added"), 5000);
+    expect(JSON.stringify(asked.findLast((body) => body.model === "main")!.input)).toContain("First");
   } finally {
     await stop();
   }
