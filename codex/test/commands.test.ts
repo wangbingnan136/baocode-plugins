@@ -142,6 +142,26 @@ describe("the CLI's own commands", () => {
   });
 });
 
+test("Codex's advice on where to keep hooks, said at every start, is left to /warnings", async () => {
+  const { create, emit, events } = fixture(`
+    if (method === "thread/resume" || method === "thread/start") {
+      const warning = (message) => ({ method: "warning", params: { threadId, message } });
+      const said = [{ id, result: { thread: { id: threadId } } }, warning("Heads up"),
+        warning("loading hooks from both /h/hooks.json and /h/config.toml; prefer a single representation for this layer")];
+      process.stdout.write(said.map((m) => JSON.stringify(m) + "\\n").join("")); continue;
+    }
+  `);
+  const notices = () => events.flatMap((e) => (e.type === "itemUpserted" && e.item.t === "notice" ? [e.item.text] : []));
+  for (const resume of [undefined, { id: "saved", title: "chat", cwd: "/tmp", updatedAt: 0 }]) {
+    events.length = 0;
+    const session = await create({ sessionId: "shared", resume });
+    await session.send({ id: "a", text: "hello" }, emit);
+    expect(notices()).toEqual(["Heads up"]);
+    await session.send({ id: "b", text: "/warnings" }, emit);
+    expect(notices().at(-1)).toContain("prefer a single representation");
+  }
+});
+
 test("leaving a plan restores Ask mode instead of increasing permissions", async () => {
   const { type, asked } = await chat({ settings: { mode: "ask" } });
   for (const text of ["/plan", "/plan", "/plan off", "/plan off", "question"]) await type(text);

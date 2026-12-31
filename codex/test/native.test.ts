@@ -114,8 +114,14 @@ request_max_retries = 0
 stream_max_retries = 0
 [analytics]
 enabled = false
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "true"
 `,
       );
+      // Hooks in both places: Codex advises against it at every start, which is not for the chat.
+      writeFileSync(join(home, "hooks.json"), `{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}`);
       const session = await create({ cwd, settings: { model: "gpt-5.5", mode: "ask" } });
       await session.send({ id: "one", text: "First" }, emit);
       const failures = () =>

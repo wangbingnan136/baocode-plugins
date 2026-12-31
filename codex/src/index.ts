@@ -3839,7 +3839,7 @@ class CodexSession implements KernelSession {
     }
     if (this.mcpStatus?.notification(method, params)) return;
     if (["warning", "configWarning", "guardianWarning"].includes(method) &&
-        (!params.threadId || params.threadId === this.threadId)) {
+        (!params.threadId || !this.threadId || params.threadId === this.threadId)) {
       const message = nonEmptyCodexString(params.message ?? params.summary);
       if (message) {
         this.warnings.push(redactDiagnostics(message).slice(0, 1024));
