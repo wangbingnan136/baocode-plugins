@@ -702,6 +702,8 @@ class CodexSession implements KernelSession {
   private readonly usedApprovals = new Set<unknown>();
   /** Turns Codex has begun, its own toward a goal among them. */
   private turnsBegun = 0;
+  /** How many that were as the last one ended: the next can be told in the same breath, before who waits hears of it. */
+  private begunAtEnd = 0;
   /** In a turn, and Codex in none: before its next one toward a goal, or the user's answer. */
   private between = false;
   /** What there is still to tell the model for each question it did not wait on. */
@@ -2004,7 +2006,7 @@ class CodexSession implements KernelSession {
         this.selectedMode !== "plan";
       if (interrupted || !goesOn()) return interrupted;
       over = this.nextSubTurn();
-      const begun = this.turnsBegun;
+      const begun = this.begunAtEnd;
       this.between = true;
       const claimed = this.goalClaim !== null;
       if (claimed && !(await this.recheckGoal())) {
@@ -4484,6 +4486,7 @@ class CodexSession implements KernelSession {
   }
 
   private completeSubTurn(interrupted: boolean): void {
+    this.begunAtEnd = this.turnsBegun;
     this.recordFinishedServerTurn();
     this.flushSubTurnItems(interrupted);
     this.interactions?.clear(!interrupted);

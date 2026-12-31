@@ -28,7 +28,21 @@ function fixtureScript(): string {
   return String.raw`
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let held;
+const send = (obj) => {
+  const line = JSON.stringify(obj) + "\n";
+  if (held) held.push(line);
+  else process.stdout.write(line);
+};
+// With SAME_BREATH, what \`tell\` sends and the turn that begins on it arrive as one, as to a client that was busy.
+const inOneBreath = (tell) => {
+  if (!process.env.SAME_BREATH || held) return tell();
+  held = [];
+  tell();
+  const all = held.join("");
+  held = undefined;
+  process.stdout.write(all);
+};
 let mainTid;
 let counter = 0;
 let mainTurnCount = 0;
@@ -37,20 +51,22 @@ let ownTurns = 0;
 let delayedInterrupt;
 let goal = process.env.THREAD_GOAL ? JSON.parse(process.env.THREAD_GOAL) : null;
 const event = (threadId, method, params) => send({ method, params: { threadId, ...params } });
-const over = (tid, status = "completed", id = running) => {
+const over = (tid, status = "completed", id = running) => inOneBreath(() => {
   event(tid, "turn/completed", { turn: { id, status } });
   if (id !== running) return;
   running = null;
   if (status === "completed") goOn(tid);
-};
+});
 const tellGoal = (tid) => event(tid, goal ? "thread/goal/updated" : "thread/goal/cleared", goal ? { goal } : {});
 const claim = (tid) => {
   goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
   tellGoal(tid);
+  appendFileSync(process.env.TEST_LOG, JSON.stringify({ method: "called met" }) + "\n");
 };
 // As the real one: turn after turn by itself while a goal is active. It is called met in the second, and in each
 // one after it; with SECOND_LOOK_FINDS not in the third.
-const goOn = (tid) => setTimeout(() => {
+const goOn = (tid) => process.env.SAME_BREATH ? begin(tid) : setTimeout(begin, 5, tid);
+const begin = (tid) => {
   if (goal?.status !== "active" || running) return;
   running = "own-" + (++ownTurns);
   event(tid, "turn/started", { turn: { id: running } });
@@ -60,8 +76,8 @@ const goOn = (tid) => setTimeout(() => {
     if (ownTurns >= 2 && !(process.env.SECOND_LOOK_FINDS && ownTurns === 3)) claim(tid);
     over(tid);
   };
-  setTimeout(finish, 40); // A model takes its time.
-}, 5);
+  setTimeout(finish, 200); // A model takes its time.
+};
 let skillsPhase = 0;
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -115,9 +131,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/goal/set":
       if (process.env.MET_FOR_GOOD && goal?.status === "complete") { fail(-32600, "goal is complete"); break; }
       goal = { ...goal, objective: params.objective ?? goal.objective, status: params.status, tokenBudget: params.tokenBudget ?? goal?.tokenBudget };
-      reply({ goal });
-      tellGoal(params.threadId);
-      goOn(params.threadId);
+      inOneBreath(() => {
+        reply({ goal });
+        tellGoal(params.threadId);
+        goOn(params.threadId);
+      });
       break;
     case "thread/goal/clear":
       goal = null;
@@ -732,6 +750,13 @@ describe("Codex's own goals", () => {
     ]);
   });
 
+  test("told in one breath that a round is over and the next begun, it stays until the goal is met", async () => {
+    const env = await setupFixture({ extraEnv: { SAME_BREATH: "1" } });
+    await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
+    expect(kept(env).map((record) => record.reason?.slice(0, 13) ?? record.met)).toEqual([false, "Round 1 ended", "Round 2 ended", "Codex says th", true]);
+    expect(over(env, "goal")).toEqual([false]);
+  });
+
   test("the second look finds something missing: work goes on, and there is no third", async () => {
     const env = await setupFixture({ extraEnv: { SECOND_LOOK_FINDS: "1" } });
     await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
@@ -749,8 +774,8 @@ describe("Codex's own goals", () => {
 
     const stopped = await setupFixture({ extraEnv: { CLAIM_FIRST: "and stall" } });
     const goal = stopped.session.send({ id: "goal", text: "/goal Small" }, stopped.emit);
-    await waitUntil(() => stopped.requests("thread/goal/set").length === 1);
-    await Bun.sleep(120);
+    await waitUntil(() => stopped.requests("called met").length === 1);
+    await Bun.sleep(50);
     expect(kept(stopped)).toHaveLength(1);
     await stopped.session.cancel!();
     await goal;
@@ -762,9 +787,11 @@ describe("Codex's own goals", () => {
   test("where it cannot look again, Codex's word stands", async () => {
     // An older Codex that keeps a goal met for good.
     const old = await setupFixture({ extraEnv: { CLAIM_FIRST: "1", MET_FOR_GOOD: "1" } });
+    const goal = old.session.send({ id: "goal", text: "/goal Small" }, old.emit);
+    await waitUntil(() => old.requests("thread/goal/set").length === 2);
     const from = Date.now();
-    await old.session.send({ id: "goal", text: "/goal Small" }, old.emit);
-    expect(Date.now() - from).toBeLessThan(1_500);
+    await goal;
+    expect(Date.now() - from).toBeLessThan(1_500); // Two seconds are for a round that may still begin.
     expect(kept(old)).toMatchObject([{ sentinel: true }, { met: true }]);
     // Its budget is used up.
     const spent = await setupFixture({ extraEnv: { CLAIM_FIRST: "1" } });
@@ -783,8 +810,7 @@ describe("Codex's own goals", () => {
     const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1", DELAY_FIRST_INTERRUPT: "1", LATE_GOAL_NEWS: "1" } });
     const own = (n: number) => waitUntil(() => env.requests("turn/interrupt").length === n);
     const goal = env.session.send({ id: "goal", text: "/goal Fly" }, env.emit);
-    await waitUntil(() => env.requests("thread/goal/set").length === 1);
-    await Bun.sleep(60);
+    await waitUntil(() => kept(env).length === 2); // Codex is at its own first round.
     expect(over(env, "goal")).toEqual([]);
     // No message will bring it what is picked meanwhile.
     await env.session.select!("permission", "bypassPermissions");
@@ -810,9 +836,8 @@ describe("Codex's own goals", () => {
     // Claude Code goes by the very last record, and would take up anything that is not over.
     expect(records(env).at(-1)).toEqual({ type: "goal_status", condition: "", met: true, sentinel: true });
     const again = env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
-    await waitUntil(() => kept(env).length >= 4);
+    await waitUntil(() => kept(env).length === 5); // Set going, and at the next.
     expect(records(env).at(-1)).toMatchObject({ condition: "Fly", met: false });
-    await Bun.sleep(60);
     expect(over(env, "resume")).toEqual([]);
     await env.session.cancel!();
     await again;

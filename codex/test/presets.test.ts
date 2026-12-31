@@ -44,7 +44,7 @@ async function chat(presets: Record<string, { input: string; label?: string }> =
     const over = session.send({ id: `u${++sent}`, text }, t.emit);
     for (const next of picks) {
       const open = () => t.events.flatMap((e) => (e.type === "interactionRequested" && e.request.type === "question" ? [e.request] : []));
-      await until(() => open().length > cards.length);
+      await until(() => open().length > cards.length, 10_000); // The first starts Codex.
       const request = open()[cards.length]!;
       cards.push(request.questions[0]!);
       const pick = typeof next === "function" ? next() : next;
@@ -170,7 +170,7 @@ describe("/presets", () => {
   test("stopped with the card up, it goes and nothing runs", async () => {
     const { session, emit, events, toModel } = await chat({ 1: { input: "Go" } });
     const over = session.send({ id: "card", text: "/presets" }, emit);
-    await until(() => events.some((e) => e.type === "interactionRequested"));
+    await until(() => events.some((e) => e.type === "interactionRequested"), 10_000);
     await session.cancel!();
     await over;
     expect(events.filter((e) => e.type === "interactionResolved")).toHaveLength(1);
