@@ -44,19 +44,23 @@ const over = (tid, status = "completed", id = running) => {
   if (status === "completed") goOn(tid);
 };
 const tellGoal = (tid) => event(tid, goal ? "thread/goal/updated" : "thread/goal/cleared", goal ? { goal } : {});
-// As the real one: turn after turn by itself while a goal is active. The second meets it.
+const claim = (tid) => {
+  goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
+  tellGoal(tid);
+};
+// As the real one: turn after turn by itself while a goal is active. It is called met in the second, and in each
+// one after it; with SECOND_LOOK_FINDS not in the third.
 const goOn = (tid) => setTimeout(() => {
   if (goal?.status !== "active" || running) return;
   running = "own-" + (++ownTurns);
   event(tid, "turn/started", { turn: { id: running } });
   if (ownTurns === 2) delayedInterrupt?.();
   if (process.env.STALL_OWN_TURNS) return;
-  if (ownTurns === 2) {
-    goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
-    tellGoal(tid);
-  }
-  if (process.env.SLOW_OWN_TURNS) setTimeout(() => over(tid), 60);
-  else over(tid);
+  const finish = () => {
+    if (ownTurns >= 2 && !(process.env.SECOND_LOOK_FINDS && ownTurns === 3)) claim(tid);
+    over(tid);
+  };
+  setTimeout(finish, 40); // A model takes its time.
 }, 5);
 let skillsPhase = 0;
 
@@ -109,7 +113,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ goal });
       break;
     case "thread/goal/set":
-      goal = { ...goal, objective: params.objective ?? goal.objective, status: params.status };
+      if (process.env.MET_FOR_GOOD && goal?.status === "complete") { fail(-32600, "goal is complete"); break; }
+      goal = { ...goal, objective: params.objective ?? goal.objective, status: params.status, tokenBudget: params.tokenBudget ?? goal?.tokenBudget };
       reply({ goal });
       tellGoal(params.threadId);
       goOn(params.threadId);
@@ -169,6 +174,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ method: "skills/changed", params: {} });
       }
       if (text.includes("stall-main-turn")) {
+        break;
+      }
+      if (process.env.CLAIM_FIRST) {
+        setTimeout(() => {
+          claim(tid);
+          if (process.env.CLAIM_FIRST !== "and stall") over(tid);
+        }, 40);
         break;
       }
 
@@ -669,12 +681,14 @@ describe("Codex session skills integration", () => {
 const goalRecord = (condition: string, more: object) => ({
   type: "attachment", attachment: { type: "goal_status", condition, met: false, ...more },
 });
-const kept = (env: Awaited<ReturnType<typeof setupFixture>>) => env.storedNotes.map((n) => n.note.attachment);
+const records = (env: Awaited<ReturnType<typeof setupFixture>>) => env.storedNotes.map((n) => n.note.attachment as Record<string, any>);
+/** Those of a goal; the other is for Claude Code alone (see `NO_GOAL_ON_CLAUDE`). */
+const kept = (env: Awaited<ReturnType<typeof setupFixture>>) => records(env).filter((record) => record.condition);
 const over = (env: Awaited<ReturnType<typeof setupFixture>>, id: string) =>
   env.events.flatMap((e) => (e.type === "turnEnded" && e.turnId === id ? [e.interrupted] : []));
 
 describe("Codex's own goals", () => {
-  test("Codex goes on by itself, in one turn here, until the goal is met", async () => {
+  test("Codex goes on by itself, in one turn here, until the goal is met, and looks again before it is over", async () => {
     const env = await setupFixture();
     await env.session.send({ id: "ask", text: "/goal" }, env.emit);
     expect(env.notices().at(-1)?.text).toBe("No goal set");
@@ -682,34 +696,86 @@ describe("Codex's own goals", () => {
     expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["All tests pass"]);
     expect(env.requests("thread/goal/set").map((r) => r.params)).toEqual([
       { threadId: "thread-1", origin: "user", objective: "All tests pass", status: "active" },
+      // Called met: Codex's own next round is told to take that as unproven.
+      { threadId: "thread-1", origin: "user", status: "active" },
     ]);
     expect(over(env, "goal")).toEqual([false]);
-    expect(kept(env)).toMatchObject([
-      { condition: "All tests pass", met: false, sentinel: true },
-      { condition: "All tests pass", met: true, durationMs: 7000, tokens: 500 },
-    ]);
+    expect(kept(env)[0]).toMatchObject({ condition: "All tests pass", met: false, sentinel: true });
+    expect(kept(env).at(-1)).toMatchObject({ condition: "All tests pass", met: true, durationMs: 7000, tokens: 500 });
+    const first = kept(env).length;
     // The app's goal panel reads the record at these words.
     expect(env.notices().map((n) => n.text)).toContain("Goal set: All tests pass");
     // The next one begins its count anew.
     await env.session.send({ id: "next", text: "/goal And the docs" }, env.emit);
     expect(env.requests("thread/goal/clear")).toHaveLength(1);
-    expect(kept(env)[2]).toMatchObject({ condition: "And the docs", met: false, sentinel: true });
+    expect(kept(env)[first]).toMatchObject({ condition: "And the docs", met: false, sentinel: true });
+    // It too is looked at again.
+    expect(env.requests("thread/goal/set").map((r) => r.params.objective ?? "again")).toEqual(["All tests pass", "again", "And the docs", "again"]);
+    expect(kept(env).at(-1)).toMatchObject({ condition: "And the docs", met: true });
   });
 
   test("each time it goes on after an answer, the goal panel has why", async () => {
-    const env = await setupFixture({ extraEnv: { SLOW_OWN_TURNS: "1" } });
+    const env = await setupFixture();
     await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
     expect(kept(env)).toMatchObject([
       { met: false, sentinel: true },
       { condition: "All tests pass", met: false, reason: expect.stringContaining("Round 1 ended") },
+      { condition: "All tests pass", met: false, reason: expect.stringContaining("Round 2 ended") },
+      { condition: "All tests pass", met: false, reason: expect.stringContaining("checking all of it once more") },
       { met: true },
     ]);
     // Not set anew: the panel's clock goes on.
-    expect(kept(env)[1]).not.toHaveProperty("sentinel");
+    for (const record of kept(env).slice(1)) expect(record).not.toHaveProperty("sentinel");
     // The app reads the record at each of these, also as the goal is met with more still to come.
     expect(env.notices().map((n) => n.text)).toEqual([
-      "Goal set: All tests pass", "Goal active: All tests pass", "Goal active: All tests pass",
+      "Goal set: All tests pass", ...Array(4).fill("Goal active: All tests pass"),
     ]);
+  });
+
+  test("the second look finds something missing: work goes on, and there is no third", async () => {
+    const env = await setupFixture({ extraEnv: { SECOND_LOOK_FINDS: "1" } });
+    await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
+    expect(kept(env).map((record) => record.reason?.slice(0, 13) ?? record.met)).toEqual([false, "Round 1 ended", "Round 2 ended", "Codex says th", "Round 4 ended", true]);
+    expect(env.requests("thread/goal/set")).toHaveLength(2);
+    expect(over(env, "goal")).toEqual([false]);
+  });
+
+  test("called met in the answer itself, it still looks again; stopped before it can, the goal is met", async () => {
+    const env = await setupFixture({ extraEnv: { CLAIM_FIRST: "1" } });
+    await env.session.send({ id: "goal", text: "/goal Small" }, env.emit);
+    expect(env.requests("thread/goal/set")).toHaveLength(2);
+    expect(kept(env).at(-1)).toMatchObject({ met: true });
+    expect(over(env, "goal")).toEqual([false]);
+
+    const stopped = await setupFixture({ extraEnv: { CLAIM_FIRST: "and stall" } });
+    const goal = stopped.session.send({ id: "goal", text: "/goal Small" }, stopped.emit);
+    await waitUntil(() => stopped.requests("thread/goal/set").length === 1);
+    await Bun.sleep(120);
+    expect(kept(stopped)).toHaveLength(1);
+    await stopped.session.cancel!();
+    await goal;
+    await Bun.sleep(40);
+    expect(kept(stopped)).toMatchObject([{ sentinel: true }, { met: true, tokens: 500 }]);
+    expect(stopped.requests("thread/goal/set")).toHaveLength(1);
+  });
+
+  test("where it cannot look again, Codex's word stands", async () => {
+    // An older Codex that keeps a goal met for good.
+    const old = await setupFixture({ extraEnv: { CLAIM_FIRST: "1", MET_FOR_GOOD: "1" } });
+    const from = Date.now();
+    await old.session.send({ id: "goal", text: "/goal Small" }, old.emit);
+    expect(Date.now() - from).toBeLessThan(1_500);
+    expect(kept(old)).toMatchObject([{ sentinel: true }, { met: true }]);
+    // Its budget is used up.
+    const spent = await setupFixture({ extraEnv: { CLAIM_FIRST: "1" } });
+    await spent.session.send({ id: "goal", text: "/goal --budget 400 Small" }, spent.emit);
+    // In plan mode it does not go on by itself.
+    const plan = await setupFixture({ extraEnv: { CLAIM_FIRST: "1" }, sessionOverrides: { settings: { mode: "plan" } } });
+    await plan.session.send({ id: "goal", text: "/goal Small" }, plan.emit);
+    for (const env of [spent, plan]) {
+      expect(env.requests("thread/goal/set")).toHaveLength(1);
+      expect(kept(env)).toMatchObject([{ sentinel: true }, { met: true }]);
+    }
   });
 
   test("a stop pauses it, as in the terminal; it resumes and clears", async () => {
@@ -741,8 +807,11 @@ describe("Codex's own goals", () => {
     expect(env.requests("turn/interrupt")).toHaveLength(1);
     expect(kept(env)).toMatchObject([{ sentinel: true }, { reason: expect.stringContaining("Round 1") }, { met: false, paused: true }]);
     expect(env.notices().filter((n) => n.text.startsWith("Goal paused: Fly"))).toHaveLength(1);
+    // Claude Code goes by the very last record, and would take up anything that is not over.
+    expect(records(env).at(-1)).toEqual({ type: "goal_status", condition: "", met: true, sentinel: true });
     const again = env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
     await waitUntil(() => kept(env).length >= 4);
+    expect(records(env).at(-1)).toMatchObject({ condition: "Fly", met: false });
     await Bun.sleep(60);
     expect(over(env, "resume")).toEqual([]);
     await env.session.cancel!();

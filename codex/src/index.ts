@@ -78,7 +78,7 @@ import { listedHomes, separateArgs, sharedHookKey, threadsHome } from "./separat
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
 import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
-import { goalCheck, goalNote, keptGoal, parseGoalCommand, type CodexGoal } from "./goal.ts";
+import { goalCheck, goalNote, keptGoal, NO_GOAL_ON_CLAUDE, parseGoalCommand, type CodexGoal } from "./goal.ts";
 import {
   parseModelArgs, presetCard, presetName, presetProblem, PRESETS_USAGE, SLOTS, type Preset, type PresetPick, type Presets,
 } from "./presets.ts";
@@ -694,6 +694,9 @@ class CodexSession implements KernelSession {
   private goalToSet = false;
   /** Codex was told to leave the goal, and has not answered yet. */
   private goalPausing = false;
+  /** The goal as Codex called it met for the first time: it has yet to look again (see `turnsOver`). */
+  private goalClaim: CodexGoal | null = null;
+  private goalRechecked = false;
   /** What the automatic review turned down in this conversation. */
   private denied: Record<string, unknown>[] = [];
   private readonly usedApprovals = new Set<unknown>();
@@ -2003,13 +2006,18 @@ class CodexSession implements KernelSession {
       over = this.nextSubTurn();
       const begun = this.turnsBegun;
       this.between = true;
+      const claimed = this.goalClaim !== null;
+      if (claimed && !(await this.recheckGoal())) {
+        this.between = false;
+        return false;
+      }
       // Its next one begins within milliseconds, or not at all.
       for (let waited = 0; waited < 2_000 && goesOn() && this.turnsBegun === begun; waited += 20) {
         await Bun.sleep(20);
       }
       this.between = false;
       if (this.turnsBegun === begun) return false;
-      if (goesOn()) this.goalGoesOn(round); // Else stopped just now: the pause is the last word on record.
+      if (!claimed) this.goalGoesOn(round);
     }
   }
 
@@ -2064,12 +2072,15 @@ class CodexSession implements KernelSession {
   private goalChanged(goal: CodexGoal | null, why = { en: "", zh: "" }): void {
     const before = this.goal;
     this.goal = goal;
+    this.goalClaim = null;
     if (before?.status === goal?.status && before?.objective === goal?.objective && before?.tokenBudget === goal?.tokenBudget) return;
     if (!goal && before!.status === "complete") return; // Made way for the next.
+    if (goal?.status === "active") this.goalRechecked = false;
     const { objective } = goal ?? before!;
     const { locale } = this.ctx.host;
     this.recordGoal(goalNote(objective, goal, locale), objective, !goal ? "cleared" : goal.status === "active" ? "set" : "active");
     if (goal?.status === "paused") {
+      this.ctx.host.storeNote?.(this.ctx.instanceId, NO_GOAL_ON_CLAUDE, "append");
       this.currentEmit.notice(`goal-paused:${Date.now()}`, "command", resolveLocalized({
         en: `Goal paused: ${objective}\n\n${why.en}Resume or clear it in the goal bar above the message box.`,
         zh: `目标已暂停：${objective}\n\n${why.zh}要接着做，点输入框上方目标栏的 ▶；不做了，展开它点「清除目标」。`,
@@ -2083,15 +2094,35 @@ class CodexSession implements KernelSession {
     this.currentEmit.notice(`goal:${Date.now()}`, "command", `Goal ${word}: ${objective}`);
   }
 
-  /** Has the goal panel say why work goes on after an answer: only Codex can tell that the goal is met. */
-  private goalGoesOn(round: number): void {
-    if (this.goal) this.recordGoal(goalCheck(this.goal.objective, round, this.ctx.host.locale), this.goal.objective, "active");
+  /**
+   * Codex calls the goal met: set going once more, it begins a round of its own that is told to take
+   * that as unproven and to check all of the goal against what is there. Met again, it is over.
+   */
+  private async recheckGoal(): Promise<boolean> {
+    const claim = this.goalClaim;
+    this.goalClaim = null;
+    this.goalRechecked = true;
+    try {
+      await this.client!.request("thread/goal/set", { threadId: this.threadId, origin: "user", status: "active" }, 5_000);
+      this.goalGoesOn();
+      return true;
+    } catch {
+      this.goalClaim = claim;
+      return false;
+    }
+  }
+
+  /** Has the goal panel say why work goes on after an answer: after `round`, or for the second look. */
+  private goalGoesOn(round?: number): void {
+    // Stopped or met just now: that is the last word on record.
+    if (this.goal?.status !== "active") return;
+    this.recordGoal(goalCheck(this.goal.objective, this.ctx.host.locale, round), this.goal.objective, "active");
   }
 
   /** Stopped, Codex leaves its goal until it is resumed, as in the terminal: else the next message sets it going again. */
   private pauseStoppedGoal(): void {
     const { client, threadId, goal } = this;
-    if (goal?.status !== "active" || !client || !threadId) return;
+    if (goal?.status !== "active" || this.goalClaim || !client || !threadId) return;
     if (!this.goalToSet) {
       this.goalPausing = true;
       this.trackPendingInterrupt(
@@ -2706,6 +2737,7 @@ class CodexSession implements KernelSession {
     this.addonContext = undefined;
     this.goal = null;
     this.goalToSet = false;
+    this.goalClaim = null;
     this.denied = [];
     this.usedApprovals.clear();
     this.warnings.length = 0;
@@ -3818,7 +3850,12 @@ class CodexSession implements KernelSession {
       // One that was on its way as the stop was pressed.
       if (this.goalPausing && goal?.status === "active") return;
       // Clearing the old native goal can notify us after syncGoal staged its replacement.
-      if (ours && this.goalSynced && !this.goalToSet) this.goalChanged(goal);
+      if (!ours || !this.goalSynced || this.goalToSet) return;
+      const claims = goal?.status === "complete" && this.goal?.status === "active" && !this.goalRechecked;
+      // With its budget used up it could not look again.
+      const canLook = this.activeTurnId && !(goal?.tokenBudget && goal.tokensUsed! >= goal.tokenBudget);
+      if (claims && canLook) this.goalClaim = goal;
+      else this.goalChanged(goal);
       return;
     }
     const starts = method === "turn/started" && ours;
@@ -4460,6 +4497,8 @@ class CodexSession implements KernelSession {
     this.recordFinishedServerTurn();
     this.activeTurnId = null;
     this.flushSubTurnItems(interrupted);
+    // Stopped before the second look, or that could not begin: Codex's word stands.
+    if (this.goalClaim) this.goalChanged(this.goalClaim);
     this.interactions?.clear();
     if (interrupted) {
       for (const request of this.asked) void request.then((pending) => pending?.finish(false));

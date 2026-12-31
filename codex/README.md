@@ -70,8 +70,11 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   Use `/goal edit` to revise and pause it. Use `/goal`, `/goal pause`, `/goal resume`
   and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
   is complete or blocked, or a usage limit is reached; in the chat that is one turn, and
-  the goal panel says why it went on. Stopping it pauses the goal, as in the terminal.
-  One set while another agent had the conversation waits, paused, for `/goal resume`.
+  the goal panel says why it went on. The first time Codex calls the goal met, it is sent
+  round once more to check all of it against what is there; met again, the goal is over.
+  Stopping it pauses the goal, as in the terminal. One set while another agent had the
+  conversation waits, paused, for `/goal resume`. Claude Code knows no pause: it leaves a
+  paused goal alone, and it is there again back on Codex.
 - Pick `Persistent` as the reasoning effort for a model that lists it (GPT-6.3 Astra):
   Codex then works on one task for up to a day. It is the terminal's `/persistent`.
 - Approve a command, a host or an MCP tool for good where Codex offers that: it keeps

@@ -78,9 +78,21 @@ export function goalNote(
   };
 }
 
-/** The record of a round that ended with the goal still on, and the next one begun: why, for the panel. */
-export function goalCheck(objective: string, round: number, locale: string): Record<string, unknown> {
-  const reason = {
+/**
+ * After a pause, for Claude Code alone: it knows none, and would work toward the goal as it takes
+ * the conversation up. It goes by the last record, the app and the plugins by the last that names a goal.
+ */
+export const NO_GOAL_ON_CLAUDE = {
+  type: "attachment",
+  attachment: { type: "goal_status", condition: "", met: true, sentinel: true },
+};
+
+/** Why Codex goes on by itself, for the panel: after `round`, or, with none, to look again at what it calls met. */
+export function goalCheck(objective: string, locale: string, round?: number): Record<string, unknown> {
+  const reason = round === undefined ? {
+    en: "Codex says the goal is met, and is now checking all of it once more.",
+    zh: "Codex 说做完了，正让它对照目标再复核一遍。",
+  } : {
     en: `Round ${round} ended, but Codex does not count the goal as met and began round ${round + 1} by itself. Pause or clear the goal to stop it.`,
     zh: `第 ${round} 轮答完了，但 Codex 认为目标还没达成，自己接着做第 ${round + 1} 轮。想停，点暂停或「清除目标」。`,
   };

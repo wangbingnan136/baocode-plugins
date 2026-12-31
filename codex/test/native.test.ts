@@ -369,8 +369,12 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
   const { host, emit, events, session, cards, texts, stop } = await played(async ({ input }) => {
     const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
     const did = (tool: string) => input.some((item) => item.name === tool);
-    if (did("update_goal")) return say("All of it");
-    if (text.includes("Which colour?\nRed")) return call("goals", "update_goal", { status: "complete" });
+    const met = call("goals", "update_goal", { status: "complete" });
+    const claims = input.filter((item) => item.name === "update_goal").length;
+    // Set going again after the first, it is told to take that as unproven, and says so once more.
+    if (claims === 1 && /source="goal"[^]*treat completion as unproven/.test(input.at(-1)?.content?.[0]?.text ?? "")) return met;
+    if (claims) return say(claims === 1 ? "All of it" : "Checked, all of it");
+    if (text.includes("Which colour?\nRed")) return met;
     if (did("request_user_input_async")) // At work as the answer comes.
       await until(() => events.some((e) => e.type === "interactionResolved"), 9000);
     else if (text.includes('source="goal"')) return asks;
@@ -387,9 +391,10 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
     expect(goal).toMatchObject([
       { condition: "Do all of it", met: false, sentinel: true },
       { condition: "Do all of it", met: false, reason: expect.stringContaining("began round 2") },
+      { condition: "Do all of it", met: false, reason: expect.stringContaining("checking all of it once more") },
       { condition: "Do all of it", met: true },
     ]);
-    expect([texts()[0], texts().at(-1)]).toEqual(["Half of it", "All of it"]);
+    expect([texts()[0], ...texts().slice(-2)]).toEqual(["Half of it", "All of it", "Checked, all of it"]);
   } finally {
     await stop();
   }
