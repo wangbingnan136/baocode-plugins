@@ -328,8 +328,9 @@ test.skipIf(!binary)("native local commands change modes, inspect files and use 
     expect(sent).toHaveLength(2);
     await run("/plan off");
     await run("/presets set 2 Repeat this exact sentence.");
-    expect(await run("/presets")).toContain("Repeat this exact sentence.");
-    await run("/presets run 2");
+    // Kept as the terminal keeps its own.
+    expect(await Bun.file(join(dir, "home", "config.toml")).text()).toContain('[tui.presets.2]\ninput = "Repeat this exact sentence."');
+    expect(await run("/presets 2")).toContain("Repeat this exact sentence.");
     expect(sent).toHaveLength(3);
     await run("/presets remove 2");
     const count = sent.length;
@@ -385,6 +386,7 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
     expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([{ turnId: "goal", interrupted: false }]);
     expect(goal).toMatchObject([
       { condition: "Do all of it", met: false, sentinel: true },
+      { condition: "Do all of it", met: false, reason: expect.stringContaining("began round 2") },
       { condition: "Do all of it", met: true },
     ]);
     expect([texts()[0], texts().at(-1)]).toEqual(["Half of it", "All of it"]);

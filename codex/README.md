@@ -47,7 +47,7 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   `/diff` reads staged and unstaged Git changes and lists untracked names locally.
   `/init` prompts the model. `/new [name]` (`/clear`) switches to a fresh thread.
 - `/help` lists commands. `/plan [task]` sets plan mode. `/plan off` returns to
-  the previous mode. `/model`, `/effort`, `/fast`, `/permissions`, `/usage`,
+  the previous mode. `/model [id] [--reasoning=<level>] [--speed=<tier>]`, `/effort`, `/fast`, `/permissions`, `/usage`,
   `/apps`, `/mcp`, `/hooks`, `/plugins` and `/memories` query the current session
   or the CLI. Some app, marketplace and account operations require a signed-in
   account. `/usage reset` can consume a credit only after explicit confirmation.
@@ -55,16 +55,25 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   `/fork` creates a copy. `/export` saves conversation text under the plugin's
   private data folder. `/cd` stays inside the original project. `/worktree` lists
   existing trees and `/worktree new confirm` creates a detached checkout of HEAD.
-- `/btw` and `/recap` use a separate model sample. `/presets` manages numbered
-  plain-text prompts. `/voice` lists voices. Live capture and playback require
-  a compatible host with explicit microphone consent.
+- `/btw` and `/recap` use a separate model sample. `/voice` lists voices. Live
+  capture and playback require a compatible host with explicit microphone consent.
+- `/presets` puts up a card of the prompts and commands you use often. Pick one to run
+  it, write a new one there, save the model settings in use, edit or delete. They are the
+  terminal's own (`[tui.presets.0–9]` of `config.toml`), so both have the same ones.
+  `/presets 3` runs one at once, `/presets set 3 <text>` takes several lines. Codex opens
+  no conversation with a preset it cannot read, so one is checked first, read back once
+  written, and taken out again if that fails.
 - `!command` runs a command and tells the model what it printed.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
 - Set a goal with `/goal <objective>` or `/goal --budget <tokens> <objective>`.
   Use `/goal edit` to revise and pause it. Use `/goal`, `/goal pause`, `/goal resume`
   and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
-  is complete or blocked, or a usage limit is reached; in the chat that is one turn.
+  is complete or blocked, or a usage limit is reached; in the chat that is one turn, and
+  the goal panel says why it went on. Stopping it pauses the goal, as in the terminal.
+  One set while another agent had the conversation waits, paused, for `/goal resume`.
+- Pick `Persistent` as the reasoning effort for a model that lists it (GPT-6.3 Astra):
+  Codex then works on one task for up to a day. It is the terminal's `/persistent`.
 - Approve a command, a host or an MCP tool for good where Codex offers that: it keeps
   the rule itself (`rules/default.rules`, `config.toml`). With `Approve for me` Codex
   reviews what it would ask. What it turns down is told with its reason, and `/approve`

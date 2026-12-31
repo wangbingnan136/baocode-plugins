@@ -40,7 +40,7 @@ import {
   openCodex,
   redactDiagnostics,
 } from "./connection.ts";
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { workspaceDiff } from "./workspace_diff.ts";
 import { fileDiff } from "./items.ts";
@@ -78,7 +78,10 @@ import { listedHomes, separateArgs, sharedHookKey, threadsHome } from "./separat
 import { codexStatusHooks, rateLimitWindows } from "./status.ts";
 import { CodexClient, CodexRpcError } from "./client.ts";
 import { codexServerName, prepareCodexMcpConfig, type CodexMcpConfig } from "./mcp.ts";
-import { goalNote, keptGoal, parseGoalCommand, type CodexGoal } from "./goal.ts";
+import { goalCheck, goalNote, keptGoal, parseGoalCommand, type CodexGoal } from "./goal.ts";
+import {
+  parseModelArgs, presetCard, presetName, presetProblem, PRESETS_USAGE, SLOTS, type Preset, type PresetPick, type Presets,
+} from "./presets.ts";
 import { approvalOf, deniedNotice } from "./reviews.ts";
 import {
   buildSessionCommands,
@@ -687,8 +690,10 @@ class CodexSession implements KernelSession {
   /** The goal of this conversation, as Codex last told. */
   private goal: CodexGoal | null = null;
   private goalSynced = false;
-  /** It is one another agent was at: Codex hears of it with the next message. */
+  /** It is one another agent was at: Codex hears of it once it is resumed. */
   private goalToSet = false;
+  /** Codex was told to leave the goal, and has not answered yet. */
+  private goalPausing = false;
   /** What the automatic review turned down in this conversation. */
   private denied: Record<string, unknown>[] = [];
   private readonly usedApprovals = new Set<unknown>();
@@ -1323,12 +1328,19 @@ class CodexSession implements KernelSession {
 
     try {
       let command = turn.text.trim();
-      const preset = /^\/presets\s+run\s+([1-9])$/i.exec(command);
-      if (preset && this.runsShell) {
-        const text = await this.readPreset(preset[1]!);
-        if (!text) throw new Error("This preset is empty.");
-        command = text;
-        turn = { ...turn, text };
+      const asked = parseCommand(command);
+      if (asked?.name === "presets" && this.runsShell) {
+        const client = await this.ensureConnected(emit);
+        if (this.activeTurnId !== turn.id) return;
+        const answer = await this.presets(client, asked.args);
+        if (this.activeTurnId !== turn.id) return;
+        emit.notice(`${turn.id}:presets`, "command", "run" in answer ? `▶ ${answer.run}` : answer.said);
+        if ("said" in answer) {
+          this.endTurn(turn.id, false);
+          return;
+        }
+        command = answer.run;
+        turn = { ...turn, text: answer.run };
       }
       const typed = parseCommand(command);
       if (this.voiceThread && typed?.name !== "voice") {
@@ -1427,9 +1439,16 @@ class CodexSession implements KernelSession {
           this.goalChanged(goal);
         }
       }
+      // Else a question asked after switching agents sets Codex to work on it, turn after turn.
+      if (this.goalToSet && this.goal?.status === "active" && !goalCmd) {
+        this.goalChanged({ ...this.goal, status: "paused" }, {
+          en: "It was set before the switch to Codex, so it does not start by itself. ",
+          zh: "它是换到 Codex 之前设的，所以不会自己开跑。",
+        });
+      }
       const resumesGoal = goalCmd?.action === "resume" && this.goal !== null && this.goal.status !== "complete";
       const objective = goalCmd?.action === "set" ? goalCmd.objective
-        : this.goalToSet && (resumesGoal || this.goal?.status === "active") ? this.goal?.objective : undefined;
+        : this.goalToSet && resumesGoal ? this.goal?.objective : undefined;
       if (goalCmd?.action === "invalid") throw new Error("Use /goal budget <positive number | off> or /goal --budget <tokens> <objective>.");
       if (goalCmd?.action === "budget" && this.goal) {
         const { goal } = await client.request<{ goal: CodexGoal }>("thread/goal/set", {
@@ -1637,14 +1656,108 @@ class CodexSession implements KernelSession {
     return this.personalSession && !this.remoteWorkspace;
   }
 
-  private async readPreset(slot: string): Promise<string> {
-    const path = join(this.ctx.host.pluginDataDir, "presets", slot + ".txt");
-    const text = await readFile(path, "utf8").catch((err) => {
-      if (err.code !== "ENOENT") throw err;
-      return "";
+  private async readPresets(client: CodexClient): Promise<Presets> {
+    const { config } = await client.request<{ config?: { tui?: { presets?: Presets } } }>("config/read", { includeLayers: false });
+    const presets = { ...config?.tui?.presets };
+    // 0.2.19 kept plain prompts in files of its own.
+    for (const slot of SLOTS) {
+      if (presets[slot]) continue;
+      const input = await readFile(this.oldPreset(slot), "utf8").catch(() => "");
+      if (!presetProblem(input)) presets[slot] = { input };
+    }
+    return presets;
+  }
+
+  private oldPreset(slot: string): string {
+    return join(this.ctx.host.pluginDataDir, "presets", slot + ".txt");
+  }
+
+  /** Puts `preset` in the slot, or empties it. Kept only if Codex can read it back: with one it cannot, it does not start. */
+  private async writePreset(client: CodexClient, slot: string, preset: Preset | null, before: Presets): Promise<void> {
+    const write = (value: Preset | null) => client.request("config/batchWrite", {
+      edits: [{
+        keyPath: `tui.presets.${slot}`, value: value && { input: value.input, label: value.label ?? "" }, mergeStrategy: "replace",
+      }],
     });
-    if (/^\s*[!/]/.test(text) || text.length > 32_768) throw new Error("Only plain prompt presets can be run.");
-    return text;
+    await write(preset);
+    await rm(this.oldPreset(slot), { force: true });
+    const now = await this.readPresets(client).catch(() => null);
+    if (now && now[slot]?.input === preset?.input) return;
+    await write(before[slot] ?? null);
+    throw new Error(resolveLocalized({
+      en: "Codex could not read that back, so its settings were left as they were.",
+      zh: "Codex 读不回这一条，已经把它的设置恢复原样。",
+    }, this.ctx.host.locale));
+  }
+
+  /** `/presets`: the text to run, or else what to say. */
+  private async presets(client: CodexClient, args: string): Promise<{ run: string } | { said: string }> {
+    const { locale = "en" } = this.ctx.host;
+    const say = (en: string, zh: string) => ({ said: resolveLocalized({ en, zh }, locale) });
+    const saved = await this.readPresets(client);
+    const keep = async (text: string, slot?: string, label?: string | null) => {
+      const input = text.replace(/\r\n?/g, "\n").trim();
+      const problem = presetProblem(input);
+      if (problem) return say("Not saved. " + problem.en, "没有保存。" + problem.zh);
+      // The terminal may have saved one while the card was up.
+      const now = await this.readPresets(client);
+      slot ??= SLOTS.find((free) => !now[free]);
+      if (!slot) return say("All ten are taken. Delete one first.", "10 个位置都满了，先删掉一条。");
+      await this.writePreset(client, slot, { input, label }, now);
+      const name = presetName({ input, label });
+      return say(`Saved: ${name}\n\nIt is on the \`/presets\` card, and \`/presets ${slot}\` runs it at once.`,
+        `已保存：${name}\n\n发 \`/presets\` 点它就行，或者直接发 \`/presets ${slot}\`。`);
+    };
+    let pick: PresetPick | undefined;
+    if (args) {
+      const [, verb, slot, text] = /^(?:(run|set|remove)\s+)?(\d)(?:\s+([^]+))?$/.exec(args) ?? [];
+      if (!slot || (verb === "set") !== (text !== undefined)) return { said: PRESETS_USAGE };
+      if (verb === "set") return keep(text!, slot);
+      if (!saved[slot]) return say(`Preset ${slot} is empty.`, `${slot} 号还没有存东西。`);
+      pick = verb === "remove" ? { remove: slot } : { run: slot };
+    } else {
+      const { model, effort, fast } = this.modelInUse();
+      const command = `/model ${model}${effort ? ` --reasoning=${effort}` : ""} --speed=${fast}`;
+      pick = await this.choose(presetCard(saved, command, locale));
+      if (pick === "edit" || pick === "remove") pick = await this.choose(presetCard(saved, command, locale, pick));
+    }
+    const write = (title: LocalizedText, defaultValue?: string) => this.ctx.host.promptInput?.({
+      title, defaultValue, placeholder: { en: "A prompt, or a command like /compact", zh: "写提示词，或 /compact 这样的命令" },
+    });
+    if (pick === "new") {
+      const text = await write({ en: "New preset", zh: "新建常用提示词" });
+      pick = text?.trim() ? { save: text } : undefined;
+    }
+    if (!pick || typeof pick === "string") return say("Nothing changed.", "没有改动。");
+    if ("run" in pick) return { run: saved[pick.run]!.input.trim() };
+    if ("remove" in pick) {
+      await this.writePreset(client, pick.remove, null, saved);
+      const name = presetName(saved[pick.remove]!);
+      return say(`Deleted: ${name}`, `已删除：${name}`);
+    }
+    if ("save" in pick) return keep(pick.save);
+    const { input, label } = saved[pick.edit]!;
+    // shortcut: the app's text box has one line and would join these, until it takes several.
+    if (input.includes("\n")) {
+      return say(`It has several lines. Send \`/presets set ${pick.edit} <the new text>\`.`,
+        `这条有好几行，请发 \`/presets set ${pick.edit} 新的内容\` 来改。`);
+    }
+    const next = await write({ en: "Edit the preset", zh: "修改常用提示词" }, input);
+    return next == null || next.trim() === input.trim() ? say("Nothing changed.", "没有改动。") : keep(next, pick.edit, label);
+  }
+
+  /** Puts up a card of ours; nothing once it is dismissed, or the turn is stopped. */
+  private choose({ question, pick }: ReturnType<typeof presetCard>): Promise<PresetPick | undefined> {
+    return new Promise((done) => this.interactions!.ask([question], (said) => done(said && pick(said[0]!))));
+  }
+
+  private modelInUse(): { model: string; effort?: string; fast: string } {
+    const model = this.selectedModel;
+    return {
+      model,
+      ...(this.effortOptionsByModel[model]?.length === 0 ? {} : { effort: this.effortByModel[model] ?? this.selectedEffort }),
+      fast: this.speedOn(model, this.fastByModel[model] ?? this.selectedFast),
+    };
   }
 
   /** What the CLI answers by itself; nothing for a message, a skill or another command. */
@@ -1680,14 +1793,25 @@ class CodexSession implements KernelSession {
         say("Change permissions below the composer.", "请在输入框下方更改权限。")].join("\n\n");
     }
     if (name === "model" || name === "effort" || name === "fast") {
-      const options = name === "model" ? this.models : name === "effort"
-        ? this.effortOptionsByModel[this.selectedModel] ?? DEFAULT_EFFORTS
-        : [{ id: "standard" }, ...(this.fastOptionsByModel[this.selectedModel] ?? [])];
-      const id = name === "fast" ? args === "on" || !args ? "fast" : args === "off" ? "standard" : normalizeSpeed(args) : args;
-      if ((args || name === "fast") && !options.some((opt) => opt.id === id)) return say("Unavailable. Choose from ", "不可用，请选择 ") + options.map((opt) => opt.id).join(", ");
-      if (args || name === "fast") this.pick(name, id);
-      const selected = name === "model" ? this.selectedModel : name === "effort" ? this.selectedEffort : this.selectedFast;
-      return `**${selected}**\n\n` + options.map((opt) => opt.id).join(" · ");
+      const picks = name === "model" ? parseModelArgs(args)
+        : name === "fast" ? { fast: args === "on" || !args ? "fast" : args === "off" ? "standard" : args }
+        : args ? { effort: args } : {};
+      if (!picks) return "`/model <id> --reasoning=<level> --speed=<tier>`";
+      if (picks.fast) picks.fast = normalizeSpeed(picks.fast);
+      const model = picks.model ?? this.selectedModel;
+      const options = {
+        model: this.models,
+        effort: this.effortOptionsByModel[model] ?? DEFAULT_EFFORTS,
+        fast: [{ id: "standard" }, ...(this.fastOptionsByModel[model] ?? [])],
+      };
+      const ids = (kind: keyof typeof options) => options[kind].map((opt) => opt.id);
+      const wanted = (["model", "effort", "fast"] as const).filter((kind) => picks[kind]);
+      const missing = wanted.find((kind) => !ids(kind).includes(picks[kind]!));
+      if (missing) return say("Unavailable. Choose from ", "不可用，请选择 ") + ids(missing).join(", ");
+      for (const kind of wanted) this.pick(kind, picks[kind]!);
+      const now = this.modelInUse();
+      return wanted.length > 1 ? `**${[now.model, now.effort, now.fast].filter(Boolean).join(" · ")}**`
+        : `**${name === "model" ? now.model : name === "effort" ? this.selectedEffort : this.selectedFast}**\n\n` + ids(name).join(" · ");
     }
     if (name === "diff") return this.ctx.cwd ? workspaceDiff(this.ctx.cwd, args, zh) : say("No workspace.", "尚未打开工作区。");
     if (name === "cd") {
@@ -1744,32 +1868,7 @@ class CodexSession implements KernelSession {
       await this.rawControl("voice/stop", { threadId });
       return say("Voice stopped.", "语音已停止。");
     }
-    if (name === "presets") {
-      if (!args) {
-        const rows: string[] = [];
-        for (let i = 1; i <= 9; i++) {
-          const saved = await this.readPreset(String(i));
-          if (saved) rows.push(`${i}. ${saved.replace(/\s+/g, " ").slice(0, 80)}`);
-        }
-        return rows.join("\n") || "`/presets set <1–9> <prompt>`";
-      }
-      const [, verb, slot, text] = /^(set|remove) ([1-9])(?:\s+([^]+))?$/.exec(args) ?? [];
-      if (!slot || (verb === "remove" && text) || (verb === "set" && (!text || /^[!/]/.test(text) || text.length > 32_768))) {
-        return say("Use plain text in a numbered slot.", "请使用 1–9 的编号和普通提示词。");
-      }
-      const dir = join(this.ctx.host.pluginDataDir, "presets");
-      const dest = join(dir, slot + ".txt");
-      if (verb === "remove") await rm(dest, { force: true });
-      else {
-        await mkdir(dir, { recursive: true, mode: 0o700 });
-        const temp = join(dir, crypto.randomUUID());
-        try {
-          await writeFile(temp, text!, { mode: 0o600, flag: "wx" });
-          await rename(temp, dest);
-        } finally { await rm(temp, { force: true }); }
-      }
-      return say("Preset updated.", "预设已更新。");
-    }
+    if (name === "presets") return PRESETS_USAGE; // One preset that names another.
     if (name === "worktree") {
       if (!this.ctx.cwd) return say("No workspace.", "当前没有工作区。");
       const create = args === "new confirm";
@@ -1893,7 +1992,7 @@ class CodexSession implements KernelSession {
    * one turn here. Whether the last was cut short.
    */
   private async turnsOver(turnId: string, over: Promise<boolean>): Promise<boolean> {
-    for (;;) {
+    for (let round = 1; ; round++) {
       const interrupted = await over;
       // In plan mode it does not go on by itself.
       const goesOn = () =>
@@ -1910,6 +2009,7 @@ class CodexSession implements KernelSession {
       }
       this.between = false;
       if (this.turnsBegun === begun) return false;
+      if (goesOn()) this.goalGoesOn(round); // Else stopped just now: the pause is the last word on record.
     }
   }
 
@@ -1961,17 +2061,47 @@ class CodexSession implements KernelSession {
   }
 
   /** Keeps how the goal stands beside the conversation, where the app's goal panel reads it. */
-  private goalChanged(goal: CodexGoal | null): void {
+  private goalChanged(goal: CodexGoal | null, why = { en: "", zh: "" }): void {
     const before = this.goal;
     this.goal = goal;
     if (before?.status === goal?.status && before?.objective === goal?.objective && before?.tokenBudget === goal?.tokenBudget) return;
     if (!goal && before!.status === "complete") return; // Made way for the next.
     const { objective } = goal ?? before!;
-    const note = goalNote(objective, goal, this.ctx.host.locale);
+    const { locale } = this.ctx.host;
+    this.recordGoal(goalNote(objective, goal, locale), objective, !goal ? "cleared" : goal.status === "active" ? "set" : "active");
+    if (goal?.status === "paused") {
+      this.currentEmit.notice(`goal-paused:${Date.now()}`, "command", resolveLocalized({
+        en: `Goal paused: ${objective}\n\n${why.en}Resume or clear it in the goal bar above the message box.`,
+        zh: `目标已暂停：${objective}\n\n${why.zh}要接着做，点输入框上方目标栏的 ▶；不做了，展开它点「清除目标」。`,
+      }, locale));
+    }
+  }
+
+  /** The app reads the record again as it hears "Goal set/active/cleared: …", which it shows nowhere. */
+  private recordGoal(note: Record<string, unknown>, objective: string, word: "set" | "active" | "cleared"): void {
     this.ctx.host.storeNote?.(this.ctx.instanceId, note, "append");
-    // The app reads the record as it hears one of the first two, shown in the panel alone.
-    const word = !goal ? "cleared" : { active: "set", paused: "paused" }[goal.status as string];
-    if (word) this.currentEmit.notice(`goal:${Date.now()}`, "command", `Goal ${word}: ${objective}`);
+    this.currentEmit.notice(`goal:${Date.now()}`, "command", `Goal ${word}: ${objective}`);
+  }
+
+  /** Has the goal panel say why work goes on after an answer: only Codex can tell that the goal is met. */
+  private goalGoesOn(round: number): void {
+    if (this.goal) this.recordGoal(goalCheck(this.goal.objective, round, this.ctx.host.locale), this.goal.objective, "active");
+  }
+
+  /** Stopped, Codex leaves its goal until it is resumed, as in the terminal: else the next message sets it going again. */
+  private pauseStoppedGoal(): void {
+    const { client, threadId, goal } = this;
+    if (goal?.status !== "active" || !client || !threadId) return;
+    if (!this.goalToSet) {
+      this.goalPausing = true;
+      this.trackPendingInterrupt(
+        client.request("thread/goal/set", { threadId, origin: "user", status: "paused" }, 5_000).then(
+          () => {},
+          (err) => this.ctx.host.log("warn", "Codex did not pause its goal", { error: String(err) }),
+        ).finally(() => { this.goalPausing = false; }),
+      );
+    }
+    this.goalChanged({ ...goal, status: "paused" });
   }
 
   /** Another agent may have had the conversation since: its record and Codex's goal are made one. */
@@ -2149,6 +2279,7 @@ class CodexSession implements KernelSession {
     } else {
       this.sendInterrupt(serverTurnId);
     }
+    this.pauseStoppedGoal();
     this.endTurn(turnId, true);
   }
 
@@ -3683,8 +3814,11 @@ class CodexSession implements KernelSession {
     // The thread being taken up again counts: Codex may go on toward its goal at once.
     const ours = !eventThreadId || eventThreadId === (this.threadId ?? this.resumeId);
     if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+      const goal = (params.goal as CodexGoal | undefined) ?? null;
+      // One that was on its way as the stop was pressed.
+      if (this.goalPausing && goal?.status === "active") return;
       // Clearing the old native goal can notify us after syncGoal staged its replacement.
-      if (ours && this.goalSynced && !this.goalToSet) this.goalChanged((params.goal as CodexGoal | undefined) ?? null);
+      if (ours && this.goalSynced && !this.goalToSet) this.goalChanged(goal);
       return;
     }
     const starts = method === "turn/started" && ours;

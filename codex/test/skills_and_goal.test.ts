@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,7 +55,8 @@ const goOn = (tid) => setTimeout(() => {
     goal = { ...goal, status: "complete", tokensUsed: 500, timeUsedSeconds: 7 };
     tellGoal(tid);
   }
-  over(tid);
+  if (process.env.SLOW_OWN_TURNS) setTimeout(() => over(tid), 60);
+  else over(tid);
 }, 5);
 let skillsPhase = 0;
 
@@ -131,6 +132,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       over(params.threadId);
       break;
     case "turn/interrupt":
+      if (process.env.LATE_GOAL_NEWS && goal) tellGoal(params.threadId);
       reply({});
       if (params?.threadId && params?.turnId) {
         const finish = () => over(params.threadId, "interrupted", params.turnId);
@@ -694,9 +696,25 @@ describe("Codex's own goals", () => {
     expect(kept(env)[2]).toMatchObject({ condition: "And the docs", met: false, sentinel: true });
   });
 
-  test("a stop holds, and it pauses, resumes and clears", async () => {
+  test("each time it goes on after an answer, the goal panel has why", async () => {
+    const env = await setupFixture({ extraEnv: { SLOW_OWN_TURNS: "1" } });
+    await env.session.send({ id: "goal", text: "/goal All tests pass" }, env.emit);
+    expect(kept(env)).toMatchObject([
+      { met: false, sentinel: true },
+      { condition: "All tests pass", met: false, reason: expect.stringContaining("Round 1 ended") },
+      { met: true },
+    ]);
+    // Not set anew: the panel's clock goes on.
+    expect(kept(env)[1]).not.toHaveProperty("sentinel");
+    // The app reads the record at each of these, also as the goal is met with more still to come.
+    expect(env.notices().map((n) => n.text)).toEqual([
+      "Goal set: All tests pass", "Goal active: All tests pass", "Goal active: All tests pass",
+    ]);
+  });
+
+  test("a stop pauses it, as in the terminal; it resumes and clears", async () => {
     // Deliver the first stop acknowledgement after the resumed turn starts.
-    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1", DELAY_FIRST_INTERRUPT: "1" } });
+    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1", DELAY_FIRST_INTERRUPT: "1", LATE_GOAL_NEWS: "1" } });
     const own = (n: number) => waitUntil(() => env.requests("turn/interrupt").length === n);
     const goal = env.session.send({ id: "goal", text: "/goal Fly" }, env.emit);
     await waitUntil(() => env.requests("thread/goal/set").length === 1);
@@ -713,12 +731,18 @@ describe("Codex's own goals", () => {
     await own(1);
     expect(env.requests("turn/interrupt")[0].params.turnId).toBe("own-1");
     expect(over(env, "goal")).toEqual([true]);
-    await env.session.send({ id: "pause", text: "/goal pause" }, env.emit);
-    expect(kept(env).at(-1)).toMatchObject({ met: false, paused: true });
+    await waitUntil(() => env.requests("thread/goal/set").length === 2);
+    expect(env.requests("thread/goal/set")[1].params).toEqual({ threadId: "thread-1", origin: "user", status: "paused" });
+    // A question is answered, and that is all; pausing it again changes nothing.
     await env.session.send({ id: "question", text: "Why not?" }, env.emit);
+    await env.session.send({ id: "pause", text: "/goal pause" }, env.emit);
+    await Bun.sleep(60);
     expect(over(env, "question")).toEqual([false]);
+    expect(env.requests("turn/interrupt")).toHaveLength(1);
+    expect(kept(env)).toMatchObject([{ sentinel: true }, { reason: expect.stringContaining("Round 1") }, { met: false, paused: true }]);
+    expect(env.notices().filter((n) => n.text.startsWith("Goal paused: Fly"))).toHaveLength(1);
     const again = env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
-    await waitUntil(() => kept(env).length === 3);
+    await waitUntil(() => kept(env).length >= 4);
     await Bun.sleep(60);
     expect(over(env, "resume")).toEqual([]);
     await env.session.cancel!();
@@ -731,16 +755,44 @@ describe("Codex's own goals", () => {
     expect(env.notices().at(-1)?.text).toBe("Goal cleared: Fly");
   });
 
-  test("one another agent was at is handed over with the next message", async () => {
+  test("stopped just as the next round begins, it stays paused", async () => {
+    const env = await setupFixture({ extraEnv: { STALL_OWN_TURNS: "1" } });
+    const { sleep } = Bun;
+    let stopped = false;
+    // Between two rounds the session naps: the next has begun by the end of it, and stop is pressed.
+    const nap = spyOn(Bun, "sleep").mockImplementation(async (ms) => {
+      await sleep(ms as number);
+      if (stopped || env.requests("thread/goal/set").length === 0) return;
+      stopped = true;
+      await sleep(40);
+      await env.session.cancel!();
+    });
+    try {
+      await env.session.send({ id: "goal", text: "/goal Fly" }, env.emit);
+      await sleep(60);
+    } finally {
+      nap.mockRestore();
+    }
+    expect(stopped).toBe(true);
+    expect(kept(env)).toMatchObject([{ sentinel: true }, { met: false, paused: true }]);
+  });
+
+  test("one another agent was at waits, paused, until it is resumed", async () => {
     const initialChain = [goalRecord("Ship v1", { sentinel: true })];
     const env = await setupFixture({ initialChain });
     await env.session.send({ id: "ask", text: "/goal" }, env.emit);
     expect(env.notices().at(-1)?.text).toBe("Goal active: Ship v1");
+    await env.session.send({ id: "question", text: "Is it done?" }, env.emit);
+    expect(env.requests("turn/start").map((r) => r.params.input[0].text)).toEqual(["Is it done?"]);
     expect(env.requests("thread/goal/set")).toEqual([]);
-    await env.session.send({ id: "on", text: "Go on" }, env.emit);
-    expect(env.requests("turn/start")[0].params.input[0].text).toBe("Go on");
-    expect(env.requests("thread/goal/set")[0].params.objective).toBe("Ship v1");
-    expect(kept(env)).toMatchObject([{ met: true }]);
+    expect(kept(env)).toMatchObject([{ condition: "Ship v1", met: false, paused: true }]);
+    expect(env.notices().at(-1)?.text).toContain("before the switch to Codex");
+    // Told once.
+    await env.session.send({ id: "more", text: "And now?" }, env.emit);
+    expect(kept(env)).toHaveLength(1);
+    await env.session.send({ id: "resume", text: "/goal resume" }, env.emit);
+    expect(env.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Ship v1", status: "active" });
+    expect(kept(env).at(-1)).toMatchObject({ condition: "Ship v1", met: true, tokens: 500 });
 
     const other = await setupFixture({ initialChain });
     await other.session.send({ id: "clear", text: "/goal clear" }, other.emit);
@@ -766,7 +818,7 @@ describe("Codex's own goals", () => {
     expect(fresh.notices().at(-1)?.text).toBe("Goal active: Updated");
     expect(fresh.requests("thread/goal/set")).toEqual([]);
     expect(kept(fresh)).toEqual([]);
-    await fresh.session.send({ id: "follow", text: "Continue" }, fresh.emit);
+    await fresh.session.send({ id: "follow", text: "/goal resume" }, fresh.emit);
     expect(fresh.requests("thread/goal/set")[0].params).toMatchObject({ objective: "Updated", status: "active" });
   });
 

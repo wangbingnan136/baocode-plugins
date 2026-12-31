@@ -149,9 +149,17 @@ test("leaving a plan restores Ask mode instead of increasing permissions", async
 });
 
 test("all terminal menu entries stay out of ordinary model prompts", async () => {
-  const { type, toModel } = await chat();
-  const commands = "permissions ide config keymap vim setup-default-sandbox agents subagents apps plugins hooks clear rename archive delete copy diff exit experimental approve memories skills import feedback logout mcp mention model presets fast daybreak voice plan goal ps stop fork app side raw resume new quit status usage debug-config statusline title theme pets tui export recap cd pwd worktree daemon warnings btw pet cwd ultrafast clean skill approvals";
-  for (const name of commands.split(" ")) await type("/" + name);
+  const { type, toModel, events, session } = await chat();
+  const commands = "permissions ide config keymap vim setup-default-sandbox agents subagents apps plugins hooks clear rename archive delete copy diff exit experimental approve memories skills import feedback logout mcp mention model presets fast daybreak voice plan goal ps stop fork app side raw resume new quit status usage debug-config statusline title theme pets tui export recap cd pwd worktree daemon warnings btw pet cwd ultrafast persistent rc clean skill approvals";
+  for (const name of commands.split(" ")) {
+    const typed = type("/" + name);
+    if (name === "presets") {
+      const card = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request.id] : []))[0];
+      await until(() => card() !== undefined);
+      await session.answer!(card()!, { type: "question", picks: [], skipped: true });
+    }
+    await typed;
+  }
   expect(toModel()).toEqual([]);
   await type("/plan Give me a plan");
   expect(toModel()).toEqual(["Give me a plan"]);

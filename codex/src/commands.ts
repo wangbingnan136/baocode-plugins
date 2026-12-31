@@ -47,9 +47,16 @@ interface Plugin {
   interface: { displayName?: string | null; shortDescription?: string | null } | null;
 }
 
+/** The most used first: the app's menu shows eight at a time. */
 export const COMMANDS: [name: string, description: LocalizedText, argumentHint?: string][] = [
-  ["help", { en: "Show Codex commands", zh: "查看 Codex 命令" }],
+  ["compact", { en: "Summarize the conversation", zh: "压缩对话" }],
+  ["goal", { en: "Set a goal Codex keeps working toward until it is met", zh: "设个目标，Codex 会一直做到达成" }, "<objective | edit | pause | resume | clear | budget>"],
   ["plan", { en: "Switch to planning or plan a task", zh: "切换到计划模式，或规划任务" }, "[task | off]"],
+  ["review", { en: "Review uncommitted changes, a branch or a commit", zh: "审查未提交的改动、分支或某次提交" }, "[--base <branch> | --commit <sha> | instructions]"],
+  ["presets", { en: "Run or save prompts and commands you use often", zh: "常用提示词和命令：点一下就运行，也能新建" }, "[0–9]"],
+  ["status", { en: "Show model, permissions, context and conversation", zh: "查看模型、权限、上下文和对话信息" }],
+  ["recap", { en: "Sum up the conversation without shortening it", zh: "回顾一下对话，不压缩" }],
+  ["help", { en: "Show Codex commands", zh: "查看 Codex 命令" }],
   ["usage", { en: "Show account limits and tokens", zh: "查看额度与用量" }, "[daily | weekly | cumulative | reset]"],
   ["apps", { en: "List apps and inspect tools", zh: "查看应用及其工具" }, "[app-id | installed]"],
   ["mcp", { en: "Inspect MCP servers and tools", zh: "查看 MCP 服务和工具" }, "[login | reconnect | enable | disable <name>]"],
@@ -70,16 +77,10 @@ export const COMMANDS: [name: string, description: LocalizedText, argumentHint?:
   ["export", { en: "Save conversation text as Markdown", zh: "将对话文本导出为 Markdown" }],
   ["warnings", { en: "Show recent Codex warnings", zh: "查看最近的 Codex 警告" }],
   ["import", { en: "Preview an import and select one item", zh: "预览可导入的项目并选择一项" }, "[confirm <number>]"],
-  ["presets", { en: "Save or recall a prompt from a local slot", zh: "保存或调用本机常用提示词" }, "[set <1–9> <text> | run <1–9> | remove <1–9>]"],
   ["worktree", { en: "Browse Git worktrees or create a detached checkout", zh: "查看 Git 工作树或创建独立副本" }, "[list | new confirm]"],
-  ["goal", { en: "Set a goal Codex keeps working toward until it is met", zh: "设个目标，Codex 会一直做到达成" }, "<objective | edit | pause | resume | clear | budget>"],
   ["skill", { en: "List or invoke an available skill", zh: "列出或使用技能" }, "[name] [args]"],
-  ["review", { en: "Review uncommitted changes, a branch or a commit", zh: "审查未提交的改动、分支或某次提交" }, "[--base <branch> | --commit <sha> | instructions]"],
-  ["compact", { en: "Summarize the conversation", zh: "压缩对话" }],
-  ["recap", { en: "Sum up the conversation without shortening it", zh: "回顾一下对话，不压缩" }],
   ["init", { en: "Write an AGENTS.md for this project", zh: "为项目写一份 AGENTS.md" }],
   ["diff", { en: "View local Git changes", zh: "查看本地 Git 差异" }, "[--staged | --stat]"],
-  ["status", { en: "Show model, permissions, context and conversation", zh: "查看模型、权限、上下文和对话信息" }],
   ["approve", { en: "Allow what the automatic review turned down", zh: "放行自动审批拦下的操作" }, "[number]"],
   ["ps", { en: "List background terminals", zh: "列出后台终端" }],
   ["stop", { en: "Stop all background terminals", zh: "停掉所有后台终端" }],
@@ -104,6 +105,10 @@ export const sessionCommands = (locale: string): KernelCommand[] =>
 /** What the CLI has a command for and the app a place of its own, or only a terminal needs. */
 const ELSEWHERE: [names: string, where: LocalizedText][] = [
   ["ultrafast", { en: "Use /fast ultrafast if listed.", zh: "支持此档位的模型可用 /fast ultrafast。" }],
+  ["persistent", {
+    en: "It is a reasoning effort here: pick Persistent in the model menu, for a model that lists it.",
+    zh: "这里它是「推理强度」里的一档：在模型菜单里选 Persistent（模型支持才有）。",
+  }],
   ["resume archive delete", { en: "Conversations are in the sidebar.", zh: "对话在左边的侧栏里管理。" }],
   ["logout", { en: "Sign out in Plugins → Codex.", zh: "在「插件 → Codex」里退出登录。" }],
   ["setup-default-sandbox ide daybreak app feedback", {
@@ -112,7 +117,7 @@ const ELSEWHERE: [names: string, where: LocalizedText][] = [
   }],
   ["side", { en: "It is `/btw` here.", zh: "这里用 `/btw`。" }],
   [
-    "theme vim keymap statusline title pets pet tui config raw copy exit quit daemon",
+    "theme vim keymap statusline title pets pet tui config raw copy exit quit daemon rc",
     { en: "Only Codex's terminal has a use for it.", zh: "这是 Codex 终端界面自己的命令，这里用不到。" },
   ],
 ];

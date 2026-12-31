@@ -78,6 +78,18 @@ export function goalNote(
   };
 }
 
+/** The record of a round that ended with the goal still on, and the next one begun: why, for the panel. */
+export function goalCheck(objective: string, round: number, locale: string): Record<string, unknown> {
+  const reason = {
+    en: `Round ${round} ended, but Codex does not count the goal as met and began round ${round + 1} by itself. Pause or clear the goal to stop it.`,
+    zh: `第 ${round} 轮答完了，但 Codex 认为目标还没达成，自己接着做第 ${round + 1} 轮。想停，点暂停或「清除目标」。`,
+  };
+  return {
+    type: "attachment",
+    attachment: { type: "goal_status", condition: objective, met: false, reason: resolveLocalized(reason, locale) },
+  };
+}
+
 /** The goal last on record, whichever agent had it; `over` once met, given up on or cleared. */
 export function keptGoal(
   chain: readonly Record<string, unknown>[],
