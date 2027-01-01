@@ -1,0 +1,69 @@
+import { dlopen } from "bun:ffi";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const { flock } = dlopen("/usr/lib/libSystem.B.dylib", {
+  flock: { args: ["int", "int"], returns: "int" },
+}).symbols;
+
+// Order local callers across all Dialog instances. Only the first competes with other ACP processes.
+const waiting = new Set<symbol>();
+
+export class WindowBusy extends Error {}
+
+// An empty, locked file lets different ACP processes recognize a live, verified send.
+// A crash releases the lock. An old filename alone never authorizes switching chats.
+function marker(chat: string, text: string) {
+  const id = createHash("sha256").update(chat).update("\0").update(text).digest("hex");
+  return join(tmpdir(), `geminidock-${process.getuid!()}-${id}.live`);
+}
+
+function markerFd(path: string, create: boolean) {
+  try {
+    const fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK |
+      (create ? constants.O_CREAT : 0), 0o600);
+    const stat = fstatSync(fd);
+    if (stat.isFile() && stat.uid === process.getuid!() && stat.nlink === 1 && !(stat.mode & 0o077)) return fd;
+    closeSync(fd);
+  } catch { /* No verified owner. Keep the window in place. */ }
+}
+
+export function trackReply(chat: string, text: string) {
+  const path = marker(chat, text);
+  const fd = markerFd(path, true);
+  if (fd === undefined) return;
+  if (flock(fd, 2 | 4) !== 0) { closeSync(fd); return; }
+  return () => {
+    try { unlinkSync(path); } catch { /* The lock, not the file, proves liveness. */ }
+    closeSync(fd);
+  };
+}
+
+export function trackedReply(chat: string, text: string) {
+  const fd = markerFd(marker(chat, text), false);
+  if (fd === undefined) return false;
+  try { return flock(fd, 2 | 4) !== 0; } finally { closeSync(fd); }
+}
+
+/** Only acquisition may retry. Never repeat a partially completed UI action. */
+export async function withWindow<T>(work: () => Promise<T>, waitMs = 0, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const fd = openSync(join(tmpdir(), `geminidock-${process.getuid!()}.lock`), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  const ticket = Symbol();
+  waiting.add(ticket);
+  try {
+    const end = performance.now() + waitMs;
+    while (waiting.values().next().value !== ticket || flock(fd, 2 | 4) !== 0) {
+      if (performance.now() >= end) throw new WindowBusy("等待 Gemini 窗口超时，本次操作尚未执行。");
+      await Bun.sleep(40);
+      signal?.throwIfAborted();
+    }
+    waiting.delete(ticket);
+    return await work();
+  } finally {
+    waiting.delete(ticket);
+    closeSync(fd);
+  }
+}

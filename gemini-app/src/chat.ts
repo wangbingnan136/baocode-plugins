@@ -1,0 +1,335 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { KernelSessionContext, KernelTurn } from "@baocode/kernel-sdk";
+
+import { MEDIA, sharedServers, shareSkills } from "./abilities";
+import { type GeminiApp, GeminiError, PATIENCE_MS, until } from "./app";
+import { opening } from "./opening";
+import type { Dialog } from "./dialog";
+import { collect, match } from "./media";
+import { type Card, type Reply, readReply } from "./reply";
+import type { Row, Store } from "./store";
+import { trackReply } from "./window-lock";
+
+/** What every conversation shares: one Gemini window and one file of chats. */
+export interface Gemini {
+  app: GeminiApp;
+  reviewer(model: string): Pick<Dialog, "turn" | "reported">;
+  store(): Promise<Store>;
+  /** Where Gemini copies a chat's folders to before it changes anything in them. */
+  backup(chat: string): string;
+}
+
+/** What goes to Gemini: a message of the user's, or a colleague's errand or report. */
+export type Letter = Pick<KernelTurn, "text" | "notes" | "images">;
+
+const POLL_MS = 80;
+const QUIET_MS = 3 * 60_000;
+/** Gemini answers its helpers' reports in a message of its own, a moment after the last is done. */
+const REPORT_MS = 3000;
+
+const words = (text: string) => text.replace(/\s+/g, " ").trim();
+
+const textOf = ({ text, notes = [] }: Letter) => [text, ...notes].join("\n\n");
+
+/** Gemini takes files, not data. */
+function saveImages(images: { data: string; mediaType: string }[]): { files: string[]; remove(): void } {
+  if (!images.length) return { files: [], remove() {} };
+  const folder = mkdtempSync(join(tmpdir(), "gemini-app-"));
+  const files = images.map(({ data, mediaType }, index) => {
+    const file = join(folder, `image-${index + 1}.${mediaType.split("/")[1] ?? "png"}`);
+    writeFileSync(file, Buffer.from(data, "base64"));
+    return file;
+  });
+  return { files, remove: () => rmSync(folder, { recursive: true, force: true }) };
+}
+
+/** A chat in Gemini, and what it is at work on there. */
+export class Chat {
+  /** Keep follow-ups on the model selected when the current turn began. */
+  private activeModel?: string;
+  /** Goes off when the user stops that. */
+  private signal = AbortSignal.abort();
+  /** The request under way, and which of Gemini's messages since the letter it is in. */
+  private request: { id: string; message: number; version: string; card: Card; allow?: boolean } | null = null;
+  /** Letters on their way to Gemini that belong to what it is at work on. */
+  private joining = 0;
+
+  constructor(
+    private readonly ctx: KernelSessionContext,
+    private readonly gemini: Gemini,
+    /** Null until Gemini has its first message. */
+    public id: string | null,
+    /** Goes before what the user is told of a colleague's chat; empty for their own. */
+    private readonly who = "",
+  ) {}
+
+  /** Sends a letter, in a new chat if there is none yet, and gives it back as Gemini saved it; null when stopped before. */
+  async send(letter: Letter, model: string, signal: AbortSignal, background = false): Promise<Row | null> {
+    const { app } = this.gemini;
+    this.signal = signal;
+    const store = await this.gemini.store();
+    return app.exclusive(async () => {
+      if (signal.aborted) return null;
+      if (background) app.checkReviewWindow(true);
+      if (this.id) await this.show(store);
+      const text = this.id ? textOf(letter) : await this.begin(letter);
+      if (signal.aborted) return null;
+      await app.pickModel(model, signal);
+      const sent = await this.deliver(text, letter, store, signal, model, false, background);
+      if (!sent) return null;
+      this.id = sent.chat;
+      this.activeModel = model;
+      return sent;
+    }, signal);
+  }
+
+  /** Has Gemini take in a letter with what it is at work on; false when that has to wait. */
+  async steer(letter: Letter): Promise<boolean> {
+    const { signal } = this;
+    this.joining++;
+    try {
+      const store = await this.gemini.store();
+      return await this.gemini.app.exclusive(async () => {
+        // It may be done, or have come to a request the user has to answer first, while others had the window.
+        if (!this.activeModel || signal !== this.signal || signal.aborted || this.request) return false;
+        await this.show(store);
+        if (this.request) return false;
+        return (await this.deliver(textOf(letter), letter, store, signal, this.activeModel, true)) !== null;
+      }, signal);
+    } finally {
+      this.joining--;
+    }
+  }
+
+  /** Has Gemini stop what it is at work on. */
+  async stop(): Promise<void> {
+    const { app } = this.gemini;
+    await app.exclusive(async () => {
+      // A letter on its way when the user stopped is out by now.
+      if (!this.activeModel) return;
+      this.activeModel = undefined;
+      await this.show(await this.gemini.store());
+      await app.stop();
+    });
+  }
+
+  /** Gives the files of what Gemini drew and composed in answer to the last message; null for what was not saved. */
+  async save(sent: Row): Promise<(string | null)[]> {
+    const { app } = this.gemini;
+    const store = await this.gemini.store();
+    const folder = join(this.ctx.host.dataDir, "images");
+    const rows = store.following(sent);
+    const answer = rows.slice(rows.findLastIndex((row) => row.fromUser) + 1).map((row) => readReply(row.message));
+    const media = answer.flatMap((reply) => reply.media);
+    const { pictures, tracks } = collect(answer.flatMap((reply) => reply.files), MEDIA, folder);
+    const count = media.filter((each) => !each.track).length;
+    if (pictures.length >= count) return match(media, pictures, tracks);
+    const saved = await app.exclusive(async () => {
+      await this.show(store);
+      return app.savePictures(count, folder, this.signal);
+    });
+    return match(media, saved, tracks);
+  }
+
+  answer(id: string, answer: { type?: unknown; decision?: unknown }): void {
+    if (this.request?.id !== id) return;
+    this.request.allow = answer.type === "approval" && (answer.decision === "allowOnce" || answer.decision === "allowAlways");
+  }
+
+  /**
+   * Follows what Gemini makes of a letter until it is done, and gives back all its messages; null when stopped. `tell`
+   * gets each of them as it grows. When Gemini is done, `next` gets those it has not had yet, and may promise another
+   * letter, which then belongs to it too.
+   */
+  async follow(
+    sent: Row,
+    tell: (index: number, reply: Reply) => void,
+    next: (replies: Reply[]) => Promise<string> | null = () => null,
+  ): Promise<Reply[] | null> {
+    const { app } = this.gemini;
+    const { emit } = this.ctx;
+    const store = await this.gemini.store();
+    const replies: Reply[] = [];
+    const versions: string[] = [];
+    let known = "";
+    /** Which of Gemini's messages was the latest that another will follow. */
+    let answered = -1;
+    let failure: unknown;
+    const release = trackReply(sent.chat, sent.message.text(3));
+    try {
+      for (let changedAt = Date.now(), told = false; !this.signal.aborted; await Bun.sleep(POLL_MS)) {
+        if (failure) throw failure;
+        const rows = store.following(sent);
+        const versionOf = (row: Row) => `${row.id}:${row.version}`;
+        if (known !== (known = rows.map(versionOf).join())) [changedAt, told] = [Date.now(), false];
+        const quiet = Date.now() - changedAt;
+
+        // Gemini also saves messages of the user's that they never wrote, for answers to requests and helpers' reports. So
+        // where the task stands is for its own latest message to say. It may number them anew, or put a new row in the
+        // place of one, so they are told apart by their order alone.
+        const own = rows.filter((row) => !row.fromUser);
+        if (own.length < replies.length) replies.length = versions.length = own.length;
+        for (const [index, row] of own.entries()) {
+          if (versions[index] === versionOf(row)) continue;
+          versions[index] = versionOf(row);
+          tell(index, (replies[index] = readReply(row.message)));
+        }
+
+        const { request } = this;
+        // Answered here, or in Gemini's window, where the answer is a message of its own.
+        if (request && own[request.message] !== rows.at(-1)) {
+          answered = request.message;
+          this.settle();
+        } else if (request && request.version !== versions[request.message]) {
+          // A replacement at the same position must earn its own approval.
+          this.settle();
+        } else if (request?.allow !== undefined) {
+          const { allow, card } = request;
+          const current = () => {
+            if (this.signal.aborted || this.request !== request) return false;
+            const last = store.following(sent).at(-1);
+            return !!last && versionOf(last) === request.version;
+          };
+          const applied = await app.exclusive(async () => {
+            if (!current()) return false;
+            await this.show(store);
+            if (!current()) return false;
+            return app.answer(card, allow, current, this.signal);
+          }, this.signal);
+          this.settle();
+          if (!applied) continue;
+          answered = request.message;
+          changedAt = Date.now();
+        }
+
+        const latest = own.length - 1;
+        const reply = replies[latest];
+        // Gemini may call the task done well before its words are there, so only a finished message counts. One whose
+        // request has its answer, or that another letter comes after, is followed by another.
+        if (reply?.finished && own[latest] === rows.at(-1) && !this.request && !this.joining && latest > answered) {
+          const helpers = replies.flatMap((each) => each.helpers);
+          if (reply.state === "waiting") {
+            if (!reply.card) {
+              emit.notice(`${sent.id}:question`, "info", this.who + app.say("Gemini is asking something only its window can show.", "Gemini 在问你一个问题，但只能在它自己的窗口里显示和回答。"));
+              return replies;
+            }
+            this.ask(latest, versions[latest]!, reply.card);
+          } else if (reply.state === "done" && helpers.every((helper) => helper.done) && quiet >= (helpers.length ? REPORT_MS : 0)) {
+            const letter = next(replies.slice(answered + 1));
+            if (!letter) return replies;
+            answered = latest;
+            this.join(letter).catch((error) => (failure = error));
+          }
+        }
+        if (quiet > QUIET_MS && !told && !this.request && !this.joining) {
+          told = true;
+          emit.notice(
+            `${sent.id}:quiet:${changedAt}`,
+            "info",
+            this.who + app.say("Nothing new from Gemini for 3 minutes. Still waiting; you can also stop and send again.", "Gemini 已经 3 分钟没有新动静了，还在等。你也可以停止后重新发送。"),
+          );
+        }
+      }
+      return null;
+    } finally {
+      release?.();
+      this.settle();
+      if (!this.signal.aborted) this.activeModel = undefined;
+    }
+  }
+
+  /** Hands Gemini a letter once it is there and Gemini can take it. */
+  private async join(letter: Promise<string>): Promise<void> {
+    this.joining++;
+    try {
+      const text = await letter;
+      while (this.activeModel && !this.signal.aborted && !(await this.steer({ text }))) await Bun.sleep(POLL_MS);
+    } finally {
+      this.joining--;
+    }
+  }
+
+  /** Puts a text into the chat on show, and gives it back as Gemini saved it. */
+  private async deliver(text: string, { images = [] }: Letter, store: Store, signal: AbortSignal, model: string, atOnce = false, background = false): Promise<Row | null> {
+    if (signal.aborted) return null;
+    const { app } = this.gemini;
+    const attached = saveImages(images);
+    try {
+      // Opening a chat may have brought in older messages, so look only from here on.
+      const before = store.latest();
+      const draft = await app.submit(text, attached.files, atOnce, signal, undefined, { model, background });
+      if (draft === null) return null;
+      // Until Gemini has saved the message its window has to stay on it.
+      const sent = await until(
+        () => store.saved(before, this.id).findLast((row) => row.fromUser && words(row.message.text(3)) === words(text)),
+        PATIENCE_MS,
+      );
+      if (!sent) throw new GeminiError(app.say("Gemini did not send the message.", "Gemini 没有把这条消息发出去。"));
+      if (draft && !(await app.leaveDraft(draft, this.id !== null).catch(() => false))) {
+        this.ctx.emit.notice(`${sent.id}:draft`, "info", app.say(
+          "Message sent. Could not restore the previous Gemini draft; the current input was left alone.",
+          "消息已发送。原草稿未能恢复，未覆盖 Gemini 当前输入。",
+        ));
+      }
+      return sent;
+    } finally {
+      attached.remove();
+    }
+  }
+
+  /** Opens a new chat and gives back its first message. */
+  private async begin({ text, notes = [] }: Letter): Promise<string> {
+    const { app } = this.gemini;
+    const { brief, cwd: folder, mcpServers = [], host } = this.ctx;
+    let skills = (brief?.skills ?? []).filter((skill) => skill.path);
+    const [connected, skillsFolder] = await Promise.all([
+      app.startTask(folder),
+      shareSkills(skills).catch((error) => {
+        host.log?.("warn", "Skills could not be shared with Gemini", { error: String(error) });
+        skills = [];
+        return "";
+      }),
+    ]);
+    const servers = sharedServers(mcpServers.map((server) => server.name));
+    const rules = brief?.files ?? [];
+    const colleague = this.who !== "";
+    const about = { text, notes, folder, connected, rules, servers, skills, skillsFolder, media: MEDIA, colleague };
+    return opening(about, app.say("", "zh") === "zh");
+  }
+
+  private ask(message: number, version: string, card: Card): void {
+    const id = crypto.randomUUID();
+    this.request = { id, message, version, card };
+    const [detail] = card.details;
+    this.ctx.emit.interactionRequested({
+      type: "approval",
+      id,
+      title: this.who + card.title,
+      toolName: "Gemini",
+      ...(card.warning ? { reason: card.warning } : {}),
+      // Only a named particular is something to run; without a name it is more of the text.
+      preview: detail?.name
+        ? { type: "command", command: detail.value, description: card.text }
+        : { type: "text", text: [card.text, ...card.details.map((each) => each.value)].join("\n\n") },
+    });
+  }
+
+  private settle(): void {
+    if (!this.request) return;
+    this.ctx.emit.interactionResolved(this.request.id);
+    this.request = null;
+  }
+
+  private async show(store: Store): Promise<void> {
+    const { app } = this.gemini;
+    const name = store.name(this.id!);
+    if (!name) {
+      throw new GeminiError(
+        app.say("Gemini no longer has this chat. Start a new conversation.", "Gemini 里已经没有这个对话了，请新开一个对话。"),
+      );
+    }
+    await app.show(this.id!, name.alone ? name.title : null);
+  }
+}

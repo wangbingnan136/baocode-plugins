@@ -1,0 +1,120 @@
+import { expect, test } from "bun:test";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { sharedServers, shareSkills } from "../src/abilities";
+import { buttonFor } from "../src/app";
+import { opening } from "../src/opening";
+import { quotaOf, resetTime } from "../src/quota";
+import { Store } from "../src/store";
+import { FakeGemini } from "./fake_gemini";
+
+test("tells what follows a message in Gemini's own order, and chats of the same name apart", () => {
+  const gemini = new FakeGemini();
+  gemini.name("c_1", "测试");
+  gemini.name("c_2", "测试");
+  gemini.name("c_3", "别的");
+  const first = gemini.add("c_1", true, [[3, "你好"]]);
+  const second = gemini.add("c_1", false, [[3, "在"]]);
+  gemini.add("c_2", false, [[3, "另一个对话"]]);
+  // Saved before all others, though it comes last in its chat.
+  gemini.add("c_1", false, [[3, "还在"]], 1);
+  const store = new Store(gemini.path, gemini.key);
+
+  const [sent] = store.saved(first - 1, "c_1");
+  const read = () => store.following(sent!).map((row) => [row.message.text(3), row.version]);
+  expect(read()).toEqual([["在", 1], ["还在", 1]]);
+  gemini.renumber("c_1");
+  gemini.change(second, [[3, "在的"]]);
+  expect(read()).toEqual([["在的", 2], ["还在", 1]]);
+  expect(store.lastPair("c_1").map(row => row.message.text(3))).toEqual(["在的", "还在"]);
+  expect(store.lastPair("c_3")).toEqual([]);
+  expect(store.saved(first, null).map((row) => row.chat).sort()).toEqual(["c_1", "c_2"]);
+  expect(store.saved(first, "c_1").map((row) => row.fromUser)).toEqual([false]);
+
+  expect(store.name("c_1")).toEqual({ title: "测试", alone: false });
+  expect(store.name("c_3")).toEqual({ title: "别的", alone: true });
+  expect(store.name("c_9")).toBeNull();
+  expect(() => new Store(gemini.path, Buffer.alloc(32)).saved(0, "c_1")[0]!.message).toThrow();
+});
+
+test("a new chat gets the user's words first, then the folder, the user's own rules and what Gemini can use", () => {
+  const rules = [
+    { path: "/Users/me/.claude/CLAUDE.md", text: "说人话。\n" },
+    { path: "/Users/me/.claude/projects/x/memory/MEMORY.md", text: "- 笔记清单" },
+  ];
+  const nothing = { notes: [], connected: false, rules: [], servers: [], skills: [], skillsFolder: "", media: "/media", colleague: false };
+  const text = opening({ ...nothing, text: "修个错", notes: ["之前聊过的"], folder: "/project", rules }, true);
+  expect(text).toMatch(/^修个错\n\n之前聊过的\n\n---\n\n工作文件夹：\/project[^]*说人话。\n\n你自带的子智能体/);
+  expect(text).not.toContain("笔记清单");
+  expect(text).toContain("mp3 或每张原图传到这台 Mac 的 /media/");
+  const errand = opening({ ...nothing, text: "挑错", colleague: true }, true);
+  expect(errand).toMatch(/^挑错\n\n---\n\n你是同事/);
+  expect(errand).not.toContain("/media/");
+
+  const skills = [{ name: "quota", description: "查\n额度" }, { name: "long", description: "长".repeat(300) }, { name: "bare" }];
+  const offered = opening({ ...nothing, text: "你好", rules, servers: ["exa", "ssh"], skills, skillsFolder: "/skills" }, true);
+  expect(offered).toContain("先加载它们的工具：exa、ssh");
+  expect(offered).toContain("/skills/<名字>/SKILL.md");
+  expect(offered.split("\n").slice(-3)).toEqual(["- quota: 查 额度", `- long: ${"长".repeat(200)}…`, "- bare"]);
+});
+
+test("copies the skills to where Gemini may read them, and again once they change", async () => {
+  const [from, to] = [mkdtempSync(join(tmpdir(), "skills-")), mkdtempSync(join(tmpdir(), "shared-"))];
+  mkdirSync(join(from, "real/scripts"), { recursive: true });
+  symlinkSync(join(from, "real"), join(from, "link"));
+  const skill = { name: "quota", path: join(from, "link/SKILL.md") };
+  for (const words of ["第一版", "第二版"]) {
+    writeFileSync(join(from, "real/SKILL.md"), words);
+    writeFileSync(join(from, "real/scripts/run.sh"), words);
+    expect(await shareSkills([skill], to)).toBe(to);
+    expect(lstatSync(join(to, "quota")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(to, "quota/SKILL.md"), "utf8")).toBe(words);
+    expect(readFileSync(join(to, "quota/scripts/run.sh"), "utf8")).toBe(words);
+  }
+});
+
+test("names only the servers that Gemini has started and the user has on", () => {
+  const folder = mkdtempSync(join(tmpdir(), "servers-"));
+  const [servers, tools] = [join(folder, "mcp_config.json"), join(folder, "cache.json")];
+  const hash = (name: string) => new Bun.CryptoHasher("sha256").update(name).digest("hex");
+  writeFileSync(servers, JSON.stringify({ mcpServers: { exa: { serverUrl: "x" }, off: { disabled: true }, broken: {}, other: {} } }));
+  writeFileSync(tools, JSON.stringify({ servers: { [hash("exa")]: {}, [hash("off")]: {}, [hash("other")]: {} } }));
+  expect(sharedServers(["baocode", "exa", "off", "broken"], servers, tools)).toEqual(["exa"]);
+  expect(sharedServers(["exa"], servers, "/nowhere")).toEqual([]);
+});
+
+test("tells how much of the limits is left and when they start over, in either language", () => {
+  const now = new Date(2026, 11, 31, 11, 20);
+  const at = (...date: [number, number, number, number, number]) => new Date(...date).toISOString();
+  const english = ["Updated just now", "Current usage", "1% used", "Resets at 15:15", "Weekly limit", "40% used", "Resets Jan 5 at 18:15", "0 credits remaining"];
+  expect(quotaOf(english, now)!.groups[0]!.buckets).toMatchObject([
+    { id: "5h", remainingFraction: 0.99, resetTime: at(2026, 11, 31, 15, 15) },
+    { id: "weekly", remainingFraction: 0.6, resetTime: at(2027, 0, 5, 18, 15) },
+  ]);
+  // BaoCode shows a limit only next to the models it is told that limit is for.
+  expect(quotaOf(english, now)!.groups[0]!.description).toBe("Neon, Carbon, Helium");
+  const chinese = ["当前用量", "已使用 2%", "重置时间：10:15", "每周限额", "已使用 0%", "重置时间：1月5日18:15"];
+  expect(quotaOf(chinese, now)!.groups[0]!.buckets).toMatchObject([
+    { remainingFraction: 0.98, resetTime: at(2027, 0, 1, 10, 15) },
+    { remainingFraction: 1, resetTime: at(2027, 0, 5, 18, 15) },
+  ]);
+  expect(resetTime("Resets at 3:05 PM", now)).toBe(at(2026, 11, 31, 15, 5));
+  expect(resetTime("Resets at 12:30 AM", now)).toBe(at(2027, 0, 1, 0, 30));
+  expect(resetTime("soon", now)).toBeNull();
+  expect(quotaOf(["Loading"], now)).toBeNull();
+});
+
+test("presses the button that allows a thing this once, also when Gemini words the card itself", () => {
+  const card = { title: "", text: "", allow: "允许", refuse: "跳过", choices: 2, details: [] };
+  expect([true, false].map((allow) => buttonFor(["跳过", "允许"], card, allow))).toEqual([1, 0]);
+  expect([true, false].map((allow) => buttonFor(["Cancel", "Allow"], card, allow))).toEqual([1, 0]);
+  // An older card's buttons may still be there.
+  expect([true, false].map((allow) => buttonFor(["Done", "Cancel", "Allow"], card, allow))).toEqual([2, 1]);
+  const lasting = { ...card, allow: "Allow once", refuse: "Don't allow", choices: 3 };
+  expect([true, false].map((allow) => buttonFor(["Don't allow", "Allow once", "Always allow"], lasting, allow))).toEqual([1, 0]);
+  expect([true, false].map((allow) => buttonFor(["不允许", "允许一次", "始终允许"], lasting, allow))).toEqual([1, 0]);
+  expect(buttonFor([], card, true)).toBe(-1);
+  expect(buttonFor(["Allow"], card, true)).toBe(-1);
+});
