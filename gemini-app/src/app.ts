@@ -1,11 +1,13 @@
 import { homedir } from "node:os";
 
-import { Element, isTrusted } from "./ax";
+import type { Element } from "./ax";
 import { keep } from "./media";
 import { matchesPicker, modelNames } from "./model";
 import type { Card } from "./reply";
 import { WindowBusy, withWindow } from "./window-lock";
 
+// Catalog discovery can load the entry point on hosts without macOS frameworks.
+const ax: typeof import("./ax") | undefined = process.platform === "darwin" ? require("./ax") : undefined;
 const BUNDLE_ID = "com.google.GeminiMacOS";
 // The few controls Gemini gives no identifier, by what its languages call them.
 const FOLDERS = ["文件夹", "Folders", "資料夾", "フォルダ"];
@@ -112,7 +114,8 @@ export class GeminiApp {
 
   /** Why Gemini cannot be worked, or null. */
   problem(): string | null {
-    if (!isTrusted()) {
+    if (!ax) return this.say("Gemini App requires a local Mac.", "Gemini App 仅支持本机 Mac。");
+    if (!ax.isTrusted()) {
       return this.say(
         "Allow this app under System Settings → Privacy & Security → Accessibility. If it is already on, remove it with “−” and add it again.",
         "请在「系统设置 → 隐私与安全性 → 辅助功能」里允许本应用。如果开关已经亮着，先用“−”删掉，再重新添加。",
@@ -310,11 +313,12 @@ export class GeminiApp {
   }
 
   /** Stops the reply in the chat on show; false when there is none. */
-  async stop(): Promise<boolean> {
+  async stop(expected?: string): Promise<boolean> {
     const box = this.composer();
     if (!box) return false;
     const stop = await until(() => this.control("stop_button"), 5000);
-    return !!stop && box.is(this.composer()) && stop.perform();
+    if (!stop || !box.is(this.composer()) || (expected && !this.selected(expected)) || !stop.perform()) return false;
+    return !!await until(() => !this.control("stop_button"), 5000) && (!expected || !!this.selected(expected));
   }
 
   /** Answers the request for leave in the chat on show; allows a thing this once only. */
@@ -426,9 +430,10 @@ export class GeminiApp {
   }
 
   private window(): Element | null {
+    if (!ax) return null;
     if (!isRunning(this.pid)) {
       this.pid = Number(Bun.spawnSync(["/usr/bin/pgrep", "-x", "Gemini"]).stdout.toString().split("\n")[0]);
-      this.app = this.pid ? Element.application(this.pid) : null;
+      this.app = this.pid ? ax.Element.application(this.pid) : null;
     }
     // Its settings are a window too, titled after their page, one of which is on Gemini's voice.
     return this.app?.elements("AXWindows").find((window) => /^Gemini( \S |$)/.test(window.text("AXTitle"))) ?? null;
@@ -509,6 +514,25 @@ export class GeminiApp {
       return "stop";
     });
     return found;
+  }
+
+  /** The chat on show. Once a message is `out`, a Gemini too busy to answer must not pass for one without a sidebar. */
+  selected(expected?: string, existing?: Set<string>, out = false): string | null {
+    if (expected) return this.sidebarRow(expected)?.flag("AXSelected") ? expected : null;
+    const panes = this.halves();
+    if (panes.length < 2 && out) return null;
+    if (panes.length < 2) throw new GeminiError("请打开 Gemini 主窗口和侧边栏。");
+    const selected: string[] = [];
+    panes[0]!.walk((item) => {
+      const id = item.id;
+      if (!id.startsWith("sidebar.conversation.")) return;
+      const chat = id.slice("sidebar.conversation.".length);
+      existing?.add(chat);
+      if (item.flag("AXSelected")) selected.push(chat);
+      return false;
+    });
+    if (selected.length > 1) throw new GeminiError("无法确认唯一的 Gemini 对话，已停止。");
+    return selected[0] ?? null;
   }
 
   /** The chat's row, if the sidebar is open and lists it. */

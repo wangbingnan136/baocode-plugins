@@ -29,3 +29,10 @@ test("the new chat setting or a thinking level selects chat mode, and a resumed 
   expect(useEditor("task-1", "code", "high")).toBe(false);
   expect(useEditor("code-1", "task", "default")).toBe(true);
 });
+
+test("each App model advertises real chat levels only, independently of the CLI", () => {
+  for (const { id } of picker.models) {
+    expect(picker.effortsByModel[id]).toEqual(picker.defaultEfforts);
+    expect(picker.effortsByModel[id].some(e => e.id === "xhigh")).toBe(false);
+  }
+});

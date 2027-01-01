@@ -4,9 +4,11 @@ import { contextChoices, sizes, threshold } from "./handoff";
 import { modelNames } from "./model";
 
 // The composer asks for this before it has created a session or chosen a mode.
+const levels = efforts.map(({ value, name }) => ({ id: value, label: name }));
 export const picker = {
   models: modelNames.map(name => ({ id: name, label: name })),
-  defaultEfforts: efforts.map(({ value, name }) => ({ id: value, label: name })),
+  defaultEfforts: levels,
+  effortsByModel: Object.fromEntries(modelNames.map(name => [name, levels])),
   defaultContexts: contextChoices,
 };
 

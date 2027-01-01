@@ -87,25 +87,6 @@ export class Dialog extends GeminiApp {
     super(zh);
   }
 
-  /** The chat on show. Once a message is `out`, a Gemini too busy to answer must not pass for one without a sidebar. */
-  private selected(expected?: string, existing?: Set<string>, out = false): string | null {
-    if (expected) return this.sidebarRow(expected)?.flag("AXSelected") ? expected : null;
-    const panes = this.halves();
-    if (panes.length < 2 && out) return null;
-    if (panes.length < 2) throw new GeminiError("请打开 Gemini 主窗口和侧边栏。");
-    const selected: string[] = [];
-    panes[0]!.walk((item) => {
-      const id = item.id;
-      if (!id.startsWith("sidebar.conversation.")) return;
-      const chat = id.slice("sidebar.conversation.".length);
-      existing?.add(chat);
-      if (item.flag("AXSelected")) selected.push(chat);
-      return false;
-    });
-    if (selected.length > 1) throw changed();
-    return selected[0] ?? null;
-  }
-
   private idle(leavingFor?: string | null, review = false) {
     const problem = this.problem();
     if (problem) throw new GeminiError(problem);
@@ -235,7 +216,7 @@ export class Dialog extends GeminiApp {
       chat = selected;
       const busy = !!this.control("stop_button");
       if (signal.aborted && busy) {
-        if (!this.selected(chat) || !(await this.stop()) || !(await until(() => !this.control("stop_button"), 5000)) || !this.selected(chat)) throw changed();
+        if (!this.selected(chat) || !(await this.stop(chat))) throw changed();
         return null;
       }
       if (store) {
@@ -281,17 +262,22 @@ export class Dialog extends GeminiApp {
     for (const end = Date.now() + (finalOnly ? 600_000 : 180_000); Date.now() < end; await Bun.sleep(80)) {
       const row = current();
       if (signal.aborted) {
-        await this.exclusive(async () => {
+        const completed = (message: Row["message"]) => ({
+          chat, digest: digest([...previous, { question: text, answer: message.text(3).trimEnd(), complete: true }]),
+        });
+        if (row?.message.number(32) === 2) return completed(row.message);
+        return this.exclusive(async () => {
           if (finalOnly) this.checkReviewWindow();
           if (!this.selected(chat)) {
             this.idle(chat);
             await this.show(chat, null);
           }
           if (!this.selected(chat) || this.messages().at(-1)?.question !== text) throw changed();
-          if (current()?.message.number(32) === 2) return;
-          if (!(await this.stop()) || !(await until(() => !this.control("stop_button"), 5000)) || !this.selected(chat)) throw changed();
+          const latest = current();
+          if (latest?.message.number(32) === 2) return completed(latest.message);
+          if (!(await this.stop(chat))) throw changed();
+          return null;
         });
-        return null;
       }
       if (!row || version === `${row.id}:${row.version}`) continue;
       version = `${row.id}:${row.version}`;

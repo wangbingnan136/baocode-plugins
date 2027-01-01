@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KernelSessionContext, KernelTurn } from "@baocode/kernel-sdk";
 
-import { MEDIA, sharedServers, shareSkills } from "./abilities";
+import { MEDIA, sessionRules, sessionServers, shareSkills } from "./abilities";
 import { type GeminiApp, GeminiError, PATIENCE_MS, until } from "./app";
 import { opening } from "./opening";
 import type { Dialog } from "./dialog";
@@ -68,6 +68,7 @@ export class Chat {
   /** Sends a letter, in a new chat if there is none yet, and gives it back as Gemini saved it; null when stopped before. */
   async send(letter: Letter, model: string, signal: AbortSignal, background = false): Promise<Row | null> {
     const { app } = this.gemini;
+    if (this.activeModel) throw new GeminiError("上一条任务还未确认停止，请先检查 Gemini。");
     this.signal = signal;
     const store = await this.gemini.store();
     return app.exclusive(async () => {
@@ -109,9 +110,9 @@ export class Chat {
     await app.exclusive(async () => {
       // A letter on its way when the user stopped is out by now.
       if (!this.activeModel) return;
-      this.activeModel = undefined;
       await this.show(await this.gemini.store());
-      await app.stop();
+      if (!(await app.stop(this.id!))) throw new GeminiError("未能确认停止，请检查原对话后重试。");
+      this.activeModel = undefined;
     });
   }
 
@@ -262,11 +263,15 @@ export class Chat {
       const draft = await app.submit(text, attached.files, atOnce, signal, undefined, { model, background });
       if (draft === null) return null;
       // Until Gemini has saved the message its window has to stay on it.
-      const sent = await until(
-        () => store.saved(before, this.id).findLast((row) => row.fromUser && words(row.message.text(3)) === words(text)),
-        PATIENCE_MS,
-      );
-      if (!sent) throw new GeminiError(app.say("Gemini did not send the message.", "Gemini 没有把这条消息发出去。"));
+      const sent = await until(() => {
+        // A different window can submit exactly the same prompt. Never search across chats.
+        const id = this.id ?? app.selected(undefined, undefined, true);
+        if (!id) return null;
+        const matches = store.saved(before, id).filter(row => row.fromUser && words(row.message.text(3)) === words(text));
+        if (matches.length > 1) throw new GeminiError("有多条相同的消息，无法确认本轮归属。请检查原对话。");
+        return matches[0];
+      }, PATIENCE_MS);
+      if (!sent) throw new GeminiError(app.say("Could not verify delivery. Check Gemini before retrying.", "未能核验发送结果，请先查看 Gemini 原对话，避免重复发送。"));
       if (draft && !(await app.leaveDraft(draft, this.id !== null).catch(() => false))) {
         this.ctx.emit.notice(`${sent.id}:draft`, "info", app.say(
           "Message sent. Could not restore the previous Gemini draft; the current input was left alone.",
@@ -282,8 +287,8 @@ export class Chat {
   /** Opens a new chat and gives back its first message. */
   private async begin({ text, notes = [] }: Letter): Promise<string> {
     const { app } = this.gemini;
-    const { brief, cwd: folder, mcpServers = [], host } = this.ctx;
-    let skills = (brief?.skills ?? []).filter((skill) => skill.path);
+    const { brief, cwd: folder, host } = this.ctx;
+    let skills = brief?.ownPrompt || this.ctx.workspace?.ownPrompt ? [] : (brief?.skills ?? []).filter((skill) => skill.path);
     const [connected, skillsFolder] = await Promise.all([
       app.startTask(folder),
       shareSkills(skills).catch((error) => {
@@ -292,8 +297,8 @@ export class Chat {
         return "";
       }),
     ]);
-    const servers = sharedServers(mcpServers.map((server) => server.name));
-    const rules = brief?.files ?? [];
+    const servers = sessionServers(this.ctx);
+    const rules = sessionRules(this.ctx);
     const colleague = this.who !== "";
     const about = { text, notes, folder, connected, rules, servers, skills, skillsFolder, media: MEDIA, colleague };
     return opening(about, app.say("", "zh") === "zh");

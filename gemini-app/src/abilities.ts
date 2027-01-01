@@ -1,9 +1,10 @@
 // What Gemini can use on this Mac besides its own tools, once it is told: the user's skills and MCP servers.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import type { KernelSessionContext } from "@baocode/kernel-sdk";
+import { readFileSync, lstatSync, realpathSync, mkdirSync } from "node:fs";
 import { cp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** A skill as BaoCode hands it over; `path` is that of its SKILL.md. */
 export interface Skill {
@@ -13,7 +14,7 @@ export interface Skill {
 }
 
 /** Gemini reads what is here without asking the user to connect a folder in every chat. */
-const SHARED = join(tmpdir(), "baocode-gemini-app", "skills");
+const SHARED = join(tmpdir(), "baocode-gemini-app", "skills-v2");
 /** It may write here without asking, too. */
 export const MEDIA = join(tmpdir(), "baocode-gemini-app", "media");
 /** The servers Gemini starts itself. Antigravity reads the same file. */
@@ -21,12 +22,38 @@ const SERVERS = join(homedir(), ".gemini/config/mcp_config.json");
 /** What Gemini knows of the tools of each server it has started, by a hash of the server's name. */
 const TOOLS = join(homedir(), "Library/Application Support/com.google.GeminiMacOS/Data/file-backed-mcp-operations-cache.json");
 
-/** Copies the skills to where Gemini can read them, and tells where. */
+/** Use only instructions passed to this session. The host's system prompt describes another agent's tools. */
+export function sessionRules({ brief, workspace }: Pick<KernelSessionContext, "brief" | "workspace">) {
+  const rules = brief?.ownPrompt || workspace?.ownPrompt ? [] :
+    (brief?.files ?? []).filter(file => basename(file.path) !== "MEMORY.md" && file.text.trim());
+  const instructions = (brief?.instructions || workspace?.instructions)?.trim();
+  if (!instructions || rules.some(file => file.text.trim() === instructions)) return rules;
+  return [...rules, { path: "", text: instructions }];
+}
+
+/** Resolve links to whole skills, but never follow a nested link into unrelated files. */
 export async function shareSkills(skills: Skill[], folder = SHARED): Promise<string> {
-  await Promise.all(
-    // Most are links to a folder of the user's, where Gemini would be refused. Bun replaces older copies only when told.
-    skills.map(({ name, path }) => cp(dirname(path!), join(folder, name), { recursive: true, dereference: true, force: true })),
-  );
+  if (!skills.length) return folder;
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const root = lstatSync(folder);
+  if (!root.isDirectory() || root.uid !== process.getuid!()) throw Error("Invalid skills directory");
+  await Promise.all(skills.map(async ({ name, path }) => {
+    if (!path || basename(path) !== "SKILL.md" || !/^[\p{L}\p{N}_][\p{L}\p{N}._:-]*$/u.test(name)) {
+      throw Error("Invalid skill name or path");
+    }
+    const source = realpathSync(dirname(path));
+    if (source === dirname(source) || source === homedir() || !lstatSync(path).isFile()) throw Error("Invalid skill source");
+    await cp(source, join(folder, name), {
+      recursive: true, force: true,
+      filter(file, target) {
+        const stat = lstatSync(file);
+        const dest = lstatSync(target, { throwIfNoEntry: false });
+        if (dest && (!dest.isDirectory() && (!dest.isFile() || dest.nlink !== 1))) return false;
+        if (file !== source && /^(?:[.]|node_modules$)|[.](?:pem|key|p12|pfx)$/i.test(basename(file))) return false;
+        return stat.isDirectory() || (stat.isFile() && stat.nlink === 1);
+      },
+    });
+  }));
   return folder;
 }
 
@@ -45,4 +72,10 @@ export function sharedServers(on: string[], servers = SERVERS, tools = TOOLS): s
   } catch {
     return [];
   }
+}
+
+/** Only announce servers enabled in this workspace that Gemini itself has started. */
+export function sessionServers(ctx: Pick<KernelSessionContext, "workspace" | "mcpServers">) {
+  if (ctx.workspace?.userServers === false || !ctx.mcpServers?.length) return [];
+  return sharedServers([...new Set(ctx.mcpServers.map(server => server.name))]);
 }

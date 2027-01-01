@@ -9,7 +9,7 @@ import { taskHistory, type TaskScope } from "./task-history";
 // Keep only counts from the last scan of this store. Gemini can edit, replace or renumber earlier rows.
 const counts = new WeakMap<Store, Map<string, number>>();
 
-function usage(store: Store, rows: Row[]) {
+export function usage(store: Store, rows: Row[]) {
   const prior = counts.get(store);
   const next = new Map<string, number>();
   let total = 0;

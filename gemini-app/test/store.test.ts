@@ -118,3 +118,34 @@ test("presses the button that allows a thing this once, also when Gemini words t
   expect(buttonFor([], card, true)).toBe(-1);
   expect(buttonFor(["Allow"], card, true)).toBe(-1);
 });
+
+test("sharing a skill cannot copy nested links, credentials or write outside its destination", async () => {
+  const root = mkdtempSync(join(tmpdir(), "gemini-skill-"));
+  const to = join(root, "shared"), from = join(root, "source");
+  mkdirSync(from);
+  mkdirSync(to);
+  const path = join(from, "SKILL.md");
+  writeFileSync(path, "rule");
+  writeFileSync(join(from, ".env"), "private");
+  writeFileSync(join(root, "outside"), "unrelated");
+  symlinkSync(join(root, "outside"), join(from, "unrelated"));
+  await expect(shareSkills([{ name: "../escape", path }], to)).rejects.toThrow();
+  expect(lstatSync(join(root, "escape"), { throwIfNoEntry: false })).toBeUndefined();
+  await shareSkills([{ name: "ok", path }], to);
+  expect(readFileSync(join(to, "ok/SKILL.md"), "utf8")).toBe("rule");
+  for (const entry of ["unrelated", ".env"]) {
+    expect(lstatSync(join(to, "ok", entry), { throwIfNoEntry: false })).toBeUndefined();
+  }
+});
+
+test("host-provided rules are shared by both modes without unrelated prompts or memory indexes", async () => {
+  const { sessionRules } = await import("../src/abilities");
+  const brief = { files: [
+    { path: "/project/AGENTS.md", text: "preserve tests" },
+    { path: "/project/GEMINI.md", text: "use bun" },
+    { path: "/notes/MEMORY.md", text: "index" },
+  ], skills: [], instructions: "中文", systemPrompt: "internal prompt", appendedSystemPrompt: "internal appendix" };
+  const rules = sessionRules({ brief } as any);
+  expect(rules.map(f => f.text)).toEqual(["preserve tests", "use bun", "中文"]);
+  expect(sessionRules({ brief: { ...brief, ownPrompt: true } } as any).map(f => f.text)).toEqual(["中文"]);
+});

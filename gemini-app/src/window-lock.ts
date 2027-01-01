@@ -4,9 +4,10 @@ import { closeSync, constants, fstatSync, openSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const { flock } = dlopen("/usr/lib/libSystem.B.dylib", {
+const libc = process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
+const flock = (process.platform === "darwin" || process.platform === "linux") ? dlopen(libc, {
   flock: { args: ["int", "int"], returns: "int" },
-}).symbols;
+}).symbols.flock : () => { throw new Error("Gemini App requires macOS"); };
 
 // Order local callers across all Dialog instances. Only the first competes with other ACP processes.
 const waiting = new Set<symbol>();

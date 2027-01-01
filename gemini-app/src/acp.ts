@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { GeminiError } from "./app";
 import { type Binding, Dialog, openLiveStore } from "./dialog";
 import { type Draft, independentReview, reviewHeading, reviewRequest, reviewSkipped, reviewUsage } from "./review";
-import { type Client, type Coding, codeTurn, codingOptions, modes, visibleHistory } from "./coding";
+import { type Client, type Coding, codeTurn, codingOptions, instructionsPrefix, modes, visibleHistory } from "./coding";
 import { MODELS } from "./conversation";
 import { compact, contextDepth, estimate, handoffNotice, noHistory, noteFrom, options, type Session, threshold } from "./handoff";
 import { mismatch, reportText } from "./model";
@@ -15,7 +15,7 @@ import pkg from "../package.json";
 
 type Backend = Pick<Dialog, "turn" | "load" | "model" | "effort" | "reported"> & {
   checkReviewWindow?: Dialog["checkReviewWindow"];
-  reviewer?: () => Pick<Dialog, "turn" | "reported">;
+  reviewer?: () => Pick<Dialog, "turn" | "reported" | "effort">;
 };
 
 type Output = (message: Record<string, unknown>) => void;
@@ -55,6 +55,9 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
     Object.assign(state, { binding, previous, handoff });
   }
   const send = (body: object) => output({ jsonrpc: "2.0", ...body });
+  const reportUsage = (sessionId: string, state: Session) => send({ method: "session/update", params: {
+    sessionId, update: { sessionUpdate: "usage_update", used: state.used ?? 0, size: threshold(state.contextSize), estimated: true },
+  } });
   const chunk = (sessionId: string, text: string, user = false) => send({ method: "session/update", params: {
     sessionId, update: { sessionUpdate: user ? "user_message_chunk" : "agent_message_chunk", content: { type: "text", text } },
   } });
@@ -62,7 +65,9 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const cancel = () => pending.get(id)?.();
-      const timer = setTimeout(cancel, method === "session/request_permission" ? 300_000 : 120_000);
+      // Builds can outlast a control request. Cancellation and client shutdown still release the terminal.
+      const timer = method === "terminal/wait_for_exit" ? undefined
+        : setTimeout(cancel, method === "session/request_permission" ? 300_000 : 120_000);
       pending.set(id, (msg) => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancel);
@@ -152,6 +157,7 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
         state.reported = app.reported;
         for (const pair of history) { chunk(sessionId, pair.question, true); chunk(sessionId, pair.answer); }
         sessions.set(sessionId, state);
+        if (coding) reportUsage(sessionId, state);
         return ok(choices(state));
       } catch {
         sessions.delete(sessionId);
@@ -160,7 +166,7 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
     }
     if (method === "session/set_config_option" && coding) {
       const state = sessions.get(sessionId);
-      if (!state || active || restoring.has(slot)) return fail("请在两轮之间调整设置。", -32001);
+      if (!state || restoring.has(slot) || (active && active.sessionId !== sessionId)) return fail("请在两轮之间调整设置。", -32001);
       const option = options(state).find((item) => item.id === params.configId);
       // The host persists 512K as the decimal string "512000".
       const selected = option?.options.find(({ value }) => value === params.value ||
@@ -176,6 +182,7 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
       if (option.id === "contextSize") send({ method: "session/update", params: {
         sessionId, update: { sessionUpdate: "config_option_update", configOptions },
       } });
+      if (option.id === "contextSize") reportUsage(sessionId, state);
       return ok({ configOptions });
     }
     if (method === "session/set_mode" && coding) {
@@ -197,7 +204,7 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
     if (method === "session/set_model" && coding) {
       const state = sessions.get(sessionId);
       if (!state || !MODELS.some(({ id }) => id === params.modelId)) return fail("Unknown session or model");
-      if (active || restoring.has(slot)) return fail("Another turn is active", -32001);
+      if (restoring.has(slot) || (active && active.sessionId !== sessionId)) return fail("Another turn is active", -32001);
       try {
         if (state.binding) save(sessionId, { ...state, model: params.modelId }, state.binding);
       } catch { return fail("模型保存失败，已保留上次选择。", -32001); }
@@ -210,8 +217,10 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
     if (!state) return fail("Unknown session");
     const blocks = params.prompt;
     if (!Array.isArray(blocks) || blocks.some((b) => b?.type !== "text" || typeof b.text !== "string")) return fail("只接受文本消息。");
-    const text = blocks.map((b: { text: string }) => b.text).join("\n\n");
-    if (!text.trim() || text.includes("\0")) return fail("Invalid text");
+    const parts: string[] = blocks.map((b: { text: string }) => b.text);
+    // The editor disables ACP's automatic reminder. Only the first block is the current request.
+    const text = coding ? parts[0] ?? "" : parts.join("\n\n");
+    if (!text.trim() || parts.some(part => part.includes("\0"))) return fail("Invalid text");
     const stop = new AbortController();
     turns.set(slot, { sessionId, stop });
     try {
@@ -225,6 +234,8 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
       if (!coding) binding = await app.turn(state.binding, text, stop.signal, write);
       else {
         const { question, mode } = reviewRequest(text, coding.reviewMode);
+        const notes = parts.slice(1);
+        const instructions = notes[0]?.startsWith(instructionsPrefix) ? notes.shift()!.slice(instructionsPrefix.length) : undefined;
         const previous = reviews.get(state);
         reviews.delete(state);
         if (!question.trim()) {
@@ -232,12 +243,14 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
           return ok({ stopReason: "end_turn" });
         }
         state.model ??= MODELS[0]!.id;
-        app.model = state.model;
-        app.effort = state.effort;
+        // Selections are saved immediately, but a running turn and its reviews use their original model.
+        const { model, effort } = state;
+        app.model = model;
+        app.effort = effort;
         const checkpoint = (verified: Binding) => save(sessionId, state, verified);
         const limit = threshold(state.contextSize);
-        const manual = blocks.length === 1 && text.trim() === "/compact";
-        const depth = blocks.length === 1 ? contextDepth(text) : undefined;
+        const manual = text.trim() === "/compact";
+        const depth = contextDepth(text);
         if (depth) {
           const previous = depth > 0 ? state.previous?.at(-depth) : undefined;
           let note = noHistory;
@@ -249,6 +262,7 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
           return ok({ stopReason: "end_turn" });
         }
         if (depth === 0) {
+          reportUsage(sessionId, state);
           const level = state.effort && state.effort !== "default" ? state.effort[0]!.toUpperCase() + state.effort.slice(1) : "跟随 Gemini";
           write(`当前段估算约 ${state.used ?? 0} tokens，${limit ? `下一轮接力阈值 ${limit}` : "仅手动接力"}。已接力 ${state.previous?.length ?? 0} 次。\n` +
             `当前选择 ${state.model} · ${level}。\n${reportText(state.reported)}`);
@@ -263,10 +277,11 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
           handoffNote = note;
         }
         if (manual) {
+          reportUsage(sessionId, state);
           write(handoffNotice);
           return ok({ stopReason: "end_turn" });
         }
-        const counted = { model: state.model, reviewer: () => app.reviewer?.() ?? app, turn: async (...args: Parameters<Dialog["turn"]>) => {
+        const counted = { model, reviewer: () => app.reviewer?.() ?? app, turn: async (...args: Parameters<Dialog["turn"]>) => {
           const [prior, question, signal, emit] = args;
           if (audit?.feedback) app.checkReviewWindow?.(true);
           let bytes = 0;
@@ -275,9 +290,10 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
             if (state.handoff && result.chat === state.binding?.chat) throw new GeminiError("接力没有切换到新对话，已停止。");
             state.used = (prior ? (state.used ?? 0) : 0) + estimate(question) + Math.ceil(bytes / 3);
             state.reported = app.reported;
-            if (state.model && mismatch(state.model, state.reported, state.effort)) {
+            if (signal.aborted) { checkpoint(result); return null; }
+            if (mismatch(model, state.reported, effort)) {
               checkpoint(result);
-              throw new GeminiError(`本轮选择了 ${state.model}。${reportText(state.reported)}已暂停后续操作，未自动重发。`);
+              throw new GeminiError(`本轮选择了 ${model}。${reportText(state.reported)}已暂停后续操作，未自动重发。`);
             }
           }
           return result;
@@ -285,7 +301,8 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
         let answer = "";
         const audit: Coding["audit"] = mode === "l3" && !state.plan ? { files: new Map() } : undefined;
         binding = await codeTurn(counted, handoffNote ? null : state.binding, question, state.cwd, client,
-          { ...coding, plan: state.plan, handoffNote, reviewMode: mode, audit }, stop.signal,
+          { ...coding, plan: state.plan, reviewMode: mode, audit, instructions,
+            handoffNote: [handoffNote, ...notes].filter(Boolean).join("\n\n") || undefined }, stop.signal,
           (method, params, signal) => request(method, { ...params, sessionId }, signal), update, part => {
             if (mode === "l3") answer += part;
             write(part);
@@ -294,22 +311,18 @@ export function acp(backend: Backend | (() => Backend), output: Output, dir: str
           // Only the main response is resumable, even if the reviewer fails or gets cancelled.
           checkpoint(binding);
           const draft = { question, answer };
-          const result = await independentReview(app, state.model, stop.signal, draft, handoffNote ? undefined : previous, coding.compactReview)
+          const result = await independentReview(app.reviewer?.() ?? app, model, stop.signal, draft, handoffNote ? undefined : previous, coding.compactReview)
             .catch(() => "");
           if (result && !stop.signal.aborted) reviews.set(state, draft);
           write("\n\n" + (result ? reviewHeading + "\n\n" + result : reviewSkipped));
         }
-        if (binding && limit) update({ sessionUpdate: "usage_update", used: state.used, size: limit });
+        if (binding) reportUsage(sessionId, state);
       }
-      if (!binding || stop.signal.aborted) {
-        if (!coding) sessions.delete(sessionId);
-        return ok({ stopReason: "cancelled" });
-      }
-      save(sessionId, state, binding);
-      return ok({ stopReason: "end_turn" });
+      if (binding) save(sessionId, state, binding);
+      return ok({ stopReason: binding && !stop.signal.aborted ? "end_turn" : "cancelled" });
     } catch (e) {
-      if (!coding) sessions.delete(sessionId);
       if (stop.signal.aborted) return ok({ stopReason: "cancelled" });
+      if (!coding) sessions.delete(sessionId);
       return fail(e instanceof GeminiError ? e.message : "未能确认本轮状态，请检查 Gemini；不会自动重发。", -32001);
     } finally { turns.delete(slot); }
   }

@@ -193,3 +193,16 @@ test("chat mode gives a picture that comes without words, and its address where 
   }
   expect(existsSync("/images")).toBe(false);
 });
+
+test("cross-project names, directory entries and symlinks cannot be collected as media", async () => {
+  const { symlinkSync } = await import("node:fs");
+  const from = mkdtempSync(join(tmpdir(), "gemini-media-"));
+  const images = mkdtempSync(join(tmpdir(), "gemini-images-"));
+  writeFileSync(join(from, "ours.png"), "ours");
+  writeFileSync(join(from, "notes.txt"), "not media");
+  symlinkSync(join(from, "notes.txt"), join(from, "link.jpg"));
+  const result = collect(["/other/ours.png", join(from, "notes.txt"), join(from, "link.jpg")], from, images);
+  expect(result).toEqual({ pictures: [], tracks: [] });
+  expect(readFileSync(join(from, "ours.png"), "utf8")).toBe("ours");
+  expect(readdirSync(images)).toEqual([]);
+});

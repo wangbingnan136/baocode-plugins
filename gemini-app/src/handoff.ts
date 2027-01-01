@@ -89,6 +89,17 @@ export function threshold(size = "default") {
 // shortcut: visible UTF-8 bytes only; use the vendor's count if the Mac client exposes it.
 export const estimate = (text: string) => Math.ceil(Buffer.byteLength(text) / 3);
 
+/** The local handoff threshold is known. The provider's context size and billable tokens are not. */
+export function contextReport(used: number, limit: number) {
+  return {
+    estimated: true, totalTokens: used, maxTokens: limit,
+    percentage: limit ? Math.round(100 * used / limit) : 0,
+    categories: [{ name: "Gemini App · 可见文字估算", tokens: used, kind: "used" }],
+    isAutoCompactEnabled: limit > 0,
+    ...(limit ? { autoCompactThreshold: limit } : {}),
+  };
+}
+
 export function noteFrom(pairs: Pair[]) {
   const last = pairs.at(-1);
   if (!last?.complete || !validNote(last.question, last.answer)) {
@@ -101,14 +112,15 @@ export function noteFrom(pairs: Pair[]) {
 export async function compact(app: Pick<Dialog, "turn" | "reported">, state: Session, signal: AbortSignal, save: (b: Binding) => void) {
   if (!state.binding) throw new GeminiError("当前对话还没有可接力的内容。");
   let answer = "";
+  const { model, effort } = state;
   const binding = await app.turn(state.binding, summaryRequest, signal, (s) => { answer += s; });
   if (!binding || signal.aborted) return null;
   if (binding.chat !== state.binding.chat) throw new GeminiError("接力对话标识发生变化，已停止。");
   state.reported = app.reported;
-  const wrong = state.model && mismatch(state.model, state.reported, state.effort);
+  const wrong = model && mismatch(model, state.reported, effort);
   state.handoff = !wrong && validNote(summaryRequest, answer);
   state.used = (state.used ?? 0) + estimate(summaryRequest + answer);
   save(binding);
-  if (wrong) throw new GeminiError(`本轮选择了 ${state.model}。${reportText(state.reported)}已保留原对话，未接力。`);
+  if (wrong) throw new GeminiError(`本轮选择了 ${model}。${reportText(state.reported)}已保留原对话，未接力。`);
   return noteFrom([{ question: summaryRequest, answer, complete: true }]);
 }

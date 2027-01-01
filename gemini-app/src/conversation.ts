@@ -3,16 +3,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { KernelSessionContext, KernelTurn, SessionEmitter } from "@baocode/kernel-sdk";
 
+import { sessionServers } from "./abilities";
 import { GeminiError } from "./app";
 import { Changes } from "./changes";
 import { Chat, type Gemini } from "./chat";
 import type { Errand } from "./errands";
 import { Feed } from "./feed";
-import { contextCommands } from "./handoff";
+import { contextCommands, contextReport, threshold } from "./handoff";
 import { mismatch, reportText } from "./model";
 import { picked, picker } from "./picker";
 import type { Reply } from "./reply";
-import { taskContext } from "./task-context";
+import { taskContext, usage } from "./task-context";
 import { TaskReview } from "./task-review";
 import { reviewLoop } from "./loop";
 import { type Draft, independentReview, reviewCommands, reviewHeading, reviewRequest, reviewSkipped, reviewUsage, selfCheck } from "./review";
@@ -36,7 +37,9 @@ export function chatOf(session: string | undefined, sessions = BRIDGE_SESSIONS):
 /** One BaoCode conversation: the Gemini chat behind it, and those of the colleagues Gemini sends for. */
 export class Conversation {
   private chat: Chat;
+  private transferring?: Chat;
   private contextSize: string;
+  private plan = false;
   private compacting = false;
   private reviewing = false;
   private audit?: TaskReview;
@@ -57,12 +60,16 @@ export class Conversation {
     private readonly ctx: KernelSessionContext,
     private readonly gemini: Gemini,
   ) {
+    this.plan = ctx.settings.mode === "plan";
     this.chat = new Chat(ctx, gemini, chatOf(ctx.resume?.id));
     this.model = ctx.model || ctx.settings.model || MODELS[0]!.id;
     if (!MODELS.some(m => m.id === this.model)) throw new GeminiError("请选择可用的 Gemini 模型。");
     this.contextSize = picked(ctx).contextSize ?? "default";
     ctx.emit.state({
-      sessionId: this.chat.id, model: { options: MODELS, selected: this.model }, commands: [...contextCommands, ...reviewCommands],
+      mode: { options: [{ id: "agent", label: "任务" }, { id: "plan", label: "计划（只读）" }], selected: this.plan ? "plan" : "agent" },
+      sessionId: this.chat.id, model: { options: MODELS, selected: this.model }, commands: [...contextCommands, ...reviewCommands,
+        { name: "mcp", description: "列出当前任务在 Gemini 中可用的 MCP 服务" }],
+      mcpServers: this.servers(),
       contextSize: { options: picker.defaultContexts, selected: this.contextSize },
       effort: { options: picker.defaultEfforts, selected: "default" },
     });
@@ -72,6 +79,7 @@ export class Conversation {
   }
 
   async send(turn: KernelTurn, emit: SessionEmitter): Promise<void> {
+    if (this.feed) throw new GeminiError("A Gemini turn is already in progress.");
     const { chat, gemini, model } = this;
     const { cwd: folder, afterEdit } = this.ctx;
     const startedAt = Date.now();
@@ -88,7 +96,13 @@ export class Conversation {
     this.previousReview = undefined;
     this.steered = false;
     try {
-      const context: Awaited<ReturnType<typeof taskContext>> = !question.trim() && mode !== "off" && !turn.images?.length
+      const listMcp = !turn.images?.length && turn.text.trim() === "/mcp";
+      if (!listMcp && (this.plan || Array.isArray(this.ctx.workspace?.tools)) && (turn.images?.length || !/^\/context(?:\s|$)/.test(turn.text.trim()))) {
+        throw new GeminiError("原任务无法限制 Gemini 自带的工具。请新开只读计划对话，或切回任务模式。");
+      }
+      const context: Awaited<ReturnType<typeof taskContext>> = listMcp
+        ? { reply: this.servers().map(server => server.name).join("、") || "未检测到本次任务可用的 Gemini MCP 服务。" }
+        : !question.trim() && mode !== "off" && !turn.images?.length
         ? { reply: reviewUsage }
         : await taskContext(chat, gemini, model, this.contextSize, turn, signal, () => {
             this.compacting = true;
@@ -109,6 +123,7 @@ export class Conversation {
       if (mode !== "off") notes.push(selfCheck);
       const letter = { ...turn, text: question, notes };
       const known = chat.id;
+      if (target !== chat) this.transferring = target;
       const sent = context && !answered && !signal.aborted && await target.send(letter, model, signal);
       if (sent) {
         this.chat = target;
@@ -205,17 +220,40 @@ export class Conversation {
     this.compacting = false;
     this.reviewing = false;
     this.audit = undefined;
+    this.transferring = undefined;
     feed.close(answered, files);
     if (unexpected) {
       emit.notice(`${turn.id}:model`, "warning", `本轮选择了 ${model}。${reportText(unexpected, "本轮有回复")}已保留结果，未自动重发。`);
     }
+    if (answered && this.chat.id && threshold(this.contextSize)) {
+      const report = await this.contextUsage().catch(() => null);
+      if (report) emit.usage({ window: report.maxTokens, used: report.totalTokens });
+    }
+    this.feed = null;
     emit.activity(null);
     emit.turnEnded(turn.id, { interrupted: !answered || signal.aborted, workedMs: Date.now() - startedAt, finishedAt: Date.now() });
   }
 
+  private servers() {
+    return sessionServers(this.ctx).map(name => ({ name, status: "connected" as const }));
+  }
+
+  mcp({ action }: { action: string }) {
+    if (action !== "refresh") return { ok: false };
+    const servers = this.servers();
+    this.ctx.emit.state({ mcpServers: servers });
+    return { servers };
+  }
+
+  async contextUsage() {
+    const id = this.chat.id;
+    const store = id ? await this.gemini.store() : null;
+    return contextReport(store && id ? usage(store, store.saved(0, id)) : 0, threshold(this.contextSize));
+  }
+
   /** Has Gemini take in a message while it is at work; false when that has to wait for the end of the turn. */
   async steer(turn: KernelTurn): Promise<boolean> {
-    if (this.compacting || this.reviewing) return false;
+    if (this.plan || !this.feed || this.compacting || this.reviewing) return false;
     const taken = await this.chat.steer(turn);
     if (taken) {
       this.steered = true;
@@ -234,7 +272,15 @@ export class Conversation {
     for (const chat of this.chats()) chat.answer(id, answer);
   }
 
-  select(kind: string, id: string): void {
+  select(kind: string, id: string, model?: string): void {
+    if (kind === "mode") {
+      if (!["plan", "agent", "code"].includes(id)) throw new GeminiError("不支持的任务模式。");
+      this.plan = id === "plan";
+      if (this.plan && this.feed) void this.cancel().catch(() => {});
+      this.ctx.emit.state({ mode: { selected: this.plan ? "plan" : "agent" } });
+      return;
+    }
+    if (model && model !== this.model && kind !== "model") this.select("model", model);
     if (kind === "effort") {
       if (id !== "default") this.explainTaskEffort();
       this.ctx.emit.state({ effort: { options: picker.defaultEfforts, selected: "default" } });
@@ -258,7 +304,7 @@ export class Conversation {
   }
 
   private chats(): Chat[] {
-    return [this.chat, ...[...this.colleagues.values()].map((colleague) => colleague.chat)];
+    return [this.transferring ?? this.chat, ...[...this.colleagues.values()].map((colleague) => colleague.chat)];
   }
 
   /** Has colleagues do what Gemini wants of them, all at the same time, and gives back their reports. */

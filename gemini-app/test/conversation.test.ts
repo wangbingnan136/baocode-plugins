@@ -81,7 +81,8 @@ function converse(replies: Replies, resume?: string, folder = "/project", plugin
       used.push(`answer ${allow ? card.allow : card.refuse}`);
       return true;
     },
-    stop: async () => void used.push("stop"),
+    selected: () => chat,
+    stop: async () => { used.push("stop"); return true; },
     leaveDraft: async () => {},
   };
   if (resume) gemini.name(CHAT, "标题");
@@ -1106,4 +1107,99 @@ test("finds the chat of a conversation begun with the old bridge", () => {
   expect(chatOf("sess_a", "/nowhere")).toBeNull();
   expect(chatOf("c_x", sessions)).toBe("c_x");
   expect(chatOf(undefined, sessions)).toBeNull();
+});
+
+test("a running native task cannot be replaced by a second send", async () => {
+  let finish!: () => void;
+  const ready = new Promise<void>(yes => { finish = yes; });
+  const f = converse(async (db, _, _text, chat) => {
+    await ready;
+    say(db, chat, "one answer");
+  });
+  const first = f.send("first");
+  try {
+    await expect(f.send("second")).rejects.toThrow("already in progress");
+  } finally { finish(); await first; }
+  expect(f.received(CHAT)).toHaveLength(1);
+});
+
+test("a read-only request in an existing task never enters native task tools", async () => {
+  const f = converse(async (db, _, _text, chat) => say(db, chat, "hello"), CHAT);
+  f.conversation.select("mode", "plan");
+  await f.send("do not edit");
+  expect(f.received(CHAT)).toEqual([]);
+  expect(JSON.stringify(f.calls)).toContain("只读");
+  f.conversation.select("mode", "agent");
+  await f.send("continue");
+  expect(f.received(CHAT)).toEqual(["continue"]);
+});
+
+test("host context meter counts only this task and labels the handoff limit as an estimate", async () => {
+  const f = converse(async (db, _, _text, chat) => {
+    say(db, "unrelated", "外".repeat(50000));
+    say(db, chat, "你好");
+  });
+  f.conversation.select("context", "512000");
+  await f.send("hello");
+  const data = await f.conversation.contextUsage();
+  expect(data.totalTokens).toBeGreaterThan(2);
+  expect(data.totalTokens).toBeLessThan(50_000);
+  expect(data.autoCompactThreshold).toBe(512_000);
+  expect(data.estimated).toBe(true);
+  expect(f.calls).toContainEqual(["usage", { window: 512_000, used: data.totalTokens }]);
+  f.conversation.select("context", "default");
+  expect((await f.conversation.contextUsage()).isAutoCompactEnabled).toBe(false);
+  expect(f.received(CHAT)).toHaveLength(1);
+});
+
+test("a disabled MCP configuration stays disabled and does not expose transport details", async () => {
+  const f = converse(async () => { throw Error("unexpected model call"); });
+  Object.assign(f.context, { mcpServers: [{ name: "local", url: "http://localhost", headers: { token: "unrelated" } }],
+    workspace: { userServers: false } });
+  expect(f.conversation.mcp({ action: "refresh" })).toEqual({ servers: [] });
+  expect(f.conversation.mcp({ action: "authenticate" })).toEqual({ ok: false });
+  await f.send("/mcp");
+  expect(f.used).toEqual([]);
+  expect(JSON.stringify(f.calls)).not.toContain("unrelated");
+});
+
+test("the selected native chat owns the turn when another window saves an identical prompt", async () => {
+  const f = converse(async (db, _, text, chat) => {
+    say(db, chat, "correct");
+    db.add("other", true, [[3, text]]);
+    say(db, "other", "wrong");
+  });
+  await f.send("duplicate");
+  expect(f.calls).toContainEqual(["state", { sessionId: CHAT }]);
+  expect(JSON.stringify(f.calls)).not.toContain("wrong");
+});
+
+test("cancelling just after handoff submission stops the new task, not the old one", async () => {
+  let cancelling: Promise<void> | undefined;
+  const f = converse(async (db, _, text, chat) => {
+    if (chat === CHAT) say(db, chat, text === summaryRequest ? checkpoint("transfer") : "first");
+    else {
+      db.add(chat, false, [[3, "pending"], goal(4), [32, 1]]);
+      cancelling = f.conversation.cancel();
+    }
+  });
+  await f.send("old");
+  await f.send("/compact");
+  await f.send("new");
+  await cancelling;
+  expect(f.used.slice(-2)).toEqual(["show c_2 new", "stop"]);
+  expect(ended(f.calls)).toEqual([false, false, true]);
+});
+
+test("failure to stop is reported and can be retried without sending another prompt", async () => {
+  const f = converse(async (db, _id, _text, chat) => { db.add(chat, false, [[3, "pending\n"], goal(4), [32, 1]]); });
+  let stops = 0;
+  Object.assign(f.app, { stop: async () => ++stops === 2 });
+  const sending = f.send("work");
+  while (!f.calls.some(([name]) => name === "textDelta")) await Bun.sleep(10);
+  await expect(f.conversation.cancel()).rejects.toThrow("停止");
+  await sending;
+  await f.conversation.cancel();
+  expect(stops).toBe(2);
+  expect(f.received(CHAT)).toHaveLength(1);
 });

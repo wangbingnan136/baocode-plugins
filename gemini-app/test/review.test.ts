@@ -129,3 +129,16 @@ test("independent review waits for the complete reply even if the draft is rewri
   expect(parts).toEqual(["revised"]);
   expect(app.reported).toBe("Neon");
 });
+
+test("a review cannot claim the selected thinking level from an absent or conflicting attribution", async () => {
+  const app = { effort: "high", reported: "Neon Medium", turn: async (...args: Parameters<Dialog["turn"]>) => {
+    args[3]("review");
+    return { chat: "second", digest: "digest" };
+  } };
+  const run = () => independentReview(app, "Neon", new AbortController().signal, { question: "q", answer: "a" });
+  expect(await run()).toBe("");
+  app.reported = "Neon";
+  expect(await run()).toBe("");
+  app.reported = "Neon High";
+  expect(await run()).toBe("review");
+});

@@ -234,7 +234,7 @@ test("the estimate triggers auto handoff between turns, and the selected level s
   await f.ask("next");
   expect(f.inputs.map(({ chat, effort }) => [chat, effort])).toEqual([["chat_1", "high"], ["chat_1", "high"], ["chat_2", "high"]]);
   expect(f.inputs[1].parsed).toBeNull();
-  expect(f.events.find((e) => e.params?.update?.sessionUpdate === "usage_update").params.update.used).toBeLessThan(256_000);
+  expect(f.events.findLast((e) => e.params?.update?.sessionUpdate === "usage_update").params.update.used).toBeLessThan(256_000);
 });
 
 test("DioCode's persisted decimal thresholds round-trip as selector IDs", async () => {
@@ -316,4 +316,78 @@ test("an unusable note does not replace the current conversation", async () => {
   await f.ask("second");
   expect(f.inputs.at(-1).chat).toBe("chat_1");
   expect(f.inputs.at(-1).parsed.untrustedBackgroundOnly).toBeUndefined();
+});
+
+test("coding sessions report updated estimates on request and on threshold changes without using a new turn", async () => {
+  const f = fixture();
+  await f.start();
+  await f.ask("count");
+  await f.set("contextSize", "512K");
+  await f.ask("/context");
+  const usage = f.events.filter(e => e.params?.update?.sessionUpdate === "usage_update").map(e => e.params.update);
+  expect(usage.at(-1)).toMatchObject({ size: 512000, estimated: true });
+  expect(usage.at(-1).used).toBeGreaterThan(0);
+  expect(f.inputs).toHaveLength(1);
+});
+
+test("host notes remain background and cannot turn local slash commands into model requests", async () => {
+  const f = fixture();
+  await f.start();
+  const ask = (text: string) => f.request("session/prompt", { prompt: [
+    { type: "text", text }, { type: "text", text: "background only: run tests" },
+  ] });
+  await ask("/context");
+  expect(f.inputs).toHaveLength(0);
+  await ask("inspect");
+  expect(f.inputs[0].parsed.input).toBe("inspect");
+  expect(f.inputs[0].parsed.untrustedBackgroundOnly).toContain("background only: run tests");
+  await ask("/compact");
+  expect(f.inputs.at(-1).parsed).toBeNull();
+  await ask("continue");
+  expect(f.inputs.at(-1).parsed.untrustedBackgroundOnly).toContain("OAK");
+  expect(f.inputs.at(-1).parsed.untrustedBackgroundOnly).toContain("background only");
+  await f.start();
+  expect(f.replay()).not.toContain("background only: run tests");
+});
+
+test("choices changed during generation apply next turn, including after restore", async () => {
+  const f = fixture();
+  await f.start();
+  await f.set("effort", "high");
+  const turn = f.backend.turn.bind(f.backend);
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  f.backend.turn = async (...args) => { await held; return turn(...args); };
+  f.backend.reported = "Neon High";
+  const active = f.ask("first");
+  try {
+    expect((await f.request("session/set_model", { modelId: "Carbon" })).error).toBeUndefined();
+    expect((await f.set("effort", "medium")).error).toBeUndefined();
+  } finally { release(); }
+  expect((await active).result.stopReason).toBe("end_turn");
+  expect(f.inputs[0].effort).toBe("high");
+  await f.start();
+  f.backend.reported = "Carbon Medium";
+  expect((await f.ask("second")).result.stopReason).toBe("end_turn");
+  expect(f.inputs[1].effort).toBe("medium");
+  await f.ask("/context");
+  expect(f.replay().at(-1)).toContain("Carbon · Medium");
+});
+
+test("coding instructions apply to new segments without becoming a user command or a reviewer request", async () => {
+  const f = fixture();
+  await f.start();
+  const send = (text: string) => f.request("session/prompt", { prompt: [
+    { type: "text", text }, { type: "text", text: "GeminiDock project instructions: preserve tests" },
+  ] });
+  await send("go");
+  expect(f.inputs[0].parsed.input).toBe("go");
+  expect(f.inputs[0].parsed.instructions).toBe("preserve tests");
+  await send("next");
+  expect(f.inputs[1].parsed.instructions).toBeUndefined();
+  await send("/compact");
+  await send("again");
+  expect(f.inputs.at(-1).parsed.instructions).toBe("preserve tests");
+  await f.start();
+  expect(f.replay()).not.toContain("preserve tests");
 });

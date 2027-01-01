@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-gemini-app",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Gemini on macOS with task mode and opt-in coding through chat",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -12,6 +12,7 @@
     "src",
     "helper",
     "icon.svg",
+    "LICENSE-icon",
     "README.md"
   ],
   "peerDependencies": {
@@ -24,8 +25,9 @@
     "id": "gemini-app",
     "label": "Gemini App",
     "description": {
-      "en": "Use the signed-in Gemini macOS app. Task mode by default, optional coding via chat with local approvals.",
-      "zh": "使用已登录的 Gemini 桌面应用。默认任务模式，也可选择由 DioCode 审批本地操作的对话编程。"
+      "en": "Use Gemini on a local Mac with your signed-in app, native tasks, chat thinking levels, read-only planning and code reviews.",
+      "zh": "使用本机已登录的 Gemini 桌面应用，支持原生任务、对话思考档位、只读计划和代码复核。仅限 macOS。",
+      "vi": "Dùng ứng dụng Gemini đã đăng nhập trên máy Mac với tác vụ, mức suy luận, lập kế hoạch chỉ đọc và đánh giá mã."
     },
     "icon": {
       "svg": "./icon.svg"
@@ -33,11 +35,16 @@
     "entry": "./src/index.ts",
     "capabilities": [
       "model",
+      "mode",
       "effort",
       "contextSize",
       "commands",
+      "context",
+      "usage",
       "images",
       "watchEdits",
+      "mcp",
+      "subagents",
       "quota"
     ],
     "platforms": [

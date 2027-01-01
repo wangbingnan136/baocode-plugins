@@ -40,3 +40,9 @@ export function mismatch(requested: string, label?: string, effort?: string) {
   const [model, level] = label.split(" ");
   return model !== requested || !!(level && effort && effort !== "default" && level.toLowerCase() !== effort);
 }
+
+/** A second opinion counts only when Gemini identifies the requested reviewer. */
+export function verifiedReviewer(model: string, reply: { reported?: string; effort?: string }) {
+  const [name, level] = nativeLabel(reply.reported ?? "")?.split(" ") ?? [];
+  return name === model && (!reply.effort || reply.effort === "default" || level?.toLowerCase() === reply.effort);
+}

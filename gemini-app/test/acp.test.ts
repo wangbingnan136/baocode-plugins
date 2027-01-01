@@ -383,3 +383,23 @@ test("independent window users cannot both press buttons; release on failure", a
   await expect(withWindow(async () => { throw Error("failed"); })).rejects.toThrow("failed");
   expect(await withWindow(async () => "ready")).toBe("ready");
 });
+
+test("a pre-send cancellation retains the ACP session and a completed cancellation retains its binding", async () => {
+  let turns = 0;
+  const seen: (Binding | null)[] = [];
+  const f = fixture(async (prior, _text, abort) => {
+    seen.push(prior);
+    if (++turns === 3) return binding;
+    await new Promise<void>(ok => abort.addEventListener("abort", () => ok(), { once: true }));
+    return turns === 1 ? null : binding;
+  });
+  const sessionId = await f.start();
+  const ask = () => f.rpc("session/prompt", { sessionId, prompt: [text("test")] });
+  for (let i = 0; i < 2; i++) {
+    const running = ask();
+    await f.rpc("session/cancel", { sessionId }, true);
+    expect((await running).result?.stopReason).toBe("cancelled");
+  }
+  expect((await ask()).result.stopReason).toBe("end_turn");
+  expect(seen).toEqual([null, null, binding]);
+});

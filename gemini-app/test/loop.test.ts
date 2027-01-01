@@ -119,3 +119,11 @@ test("two responses from the same chat cannot certify independent reviewers",asy
   work.test=async()=>({exitCode:0,output:"0"});
   expect(await reviewLoop(work)).not.toContain("审查通过");
 });
+
+test("a reviewer on the wrong effort cannot authorize a repair or validate the code", async () => {
+  const { work, events } = setup();
+  const make = work.reviewer;
+  work.reviewer = () => ({ ...make(), effort: "low" });
+  expect(await reviewLoop(work)).toContain("未完成独立审查");
+  expect(events).not.toContain("repair");
+});

@@ -1,8 +1,8 @@
 // What Gemini draws and composes is only at addresses that ask for its account. So it saves them itself, and BaoCode shows
 // the files.
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, watch } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { until } from "./app";
 
@@ -43,8 +43,17 @@ export async function keep(folder: string, save: (name: string) => Promise<boole
 
 /** Moves the files Gemini says it has written, some of them twice, from where it was told to put its tracks and pictures. */
 export function collect(files: string[], from: string, folder: string): { pictures: string[]; tracks: string[] } {
-  const moved = [...new Set(files.map((file) => join(from, basename(file))))]
-    .filter((file) => existsSync(file))
+  // macOS may spell the same temporary folder with a /private prefix.
+  const parent = resolve(from);
+  const moved = [...new Set(files.filter(file => {
+    const dir = dirname(resolve(file));
+    return dir === parent || dir === "/private" + parent;
+  }).map(file => join(parent, basename(file))))]
+    .filter(file => {
+      if (!/\.(png|jpe?g|webp|gif|mp3|m4a|wav|ogg)$/i.test(file)) return false;
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.nlink === 1;
+    })
     .map((file) => move(file, folder, `${crypto.randomUUID()}-${basename(file)}`));
   const drawn = (file: string) => /\.(png|jpe?g|webp|gif)$/i.test(file);
   return { pictures: moved.filter(drawn), tracks: moved.filter((file) => !drawn(file)) };

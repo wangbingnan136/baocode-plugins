@@ -435,3 +435,18 @@ test("ACP rejects unsolicited client methods, scopes permission to its session, 
   expect(sent.at(-1).result.stopReason).toBe("cancelled");
   expect(sent.some((e) => e.method?.startsWith("fs/"))).toBe(false);
 });
+
+test("text-only mode does not expose the host folder or interpret tool proposals", async () => {
+  const forwarded: any[] = [], out: string[] = [];
+  const app = { turn: async (_: any, text: string, _stop: any, emit: (s: string) => void) => {
+    const payload = JSON.parse(text.slice(text.indexOf("{")));
+    expect(payload.protocol).toContain("Text only");
+    emit(JSON.stringify({ key: payload.key, op: "read", path: "file" }));
+    return { chat: "solo", digest: "0123" };
+  }};
+  const settings = codingOptions(["--code", "--text-only", "--commands"])!;
+  await codeTurn(app, null, "hello", "/missing", capabilities, settings, new AbortController().signal,
+    async (method) => { forwarded.push(method); }, () => {}, s => out.push(s));
+  expect(forwarded).toEqual([]);
+  expect(out.join("")).toContain('"op":"read"');
+});

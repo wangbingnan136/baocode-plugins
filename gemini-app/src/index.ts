@@ -14,7 +14,7 @@ import { quotaOf } from "./quota";
 import { findStore, Store } from "./store";
 import { undecided } from "./undecided";
 
-const CAPABILITIES: KernelCapability[] = ["model", "effort", "contextSize", "commands", "images", "watchEdits", "quota"];
+const CAPABILITIES: KernelCapability[] = ["model", "mode", "effort", "contextSize", "commands", "context", "usage", "images", "watchEdits", "mcp", "subagents", "quota"];
 
 /** Gemini's limits when the user last asked. */
 let quota: PluginQuotaSnapshot = { groups: [] };
@@ -85,6 +85,9 @@ export default defineKernel({
   },
 
   createSession(ctx) {
+    if (process.platform !== "darwin" || ctx.hostInfo.isRemote) {
+      throw new GeminiError("Gemini App 仅支持本机 Mac。");
+    }
     const task = (now: typeof ctx) => {
       // Chat mode has others.
       now.emit.state({ capabilities: CAPABILITIES });

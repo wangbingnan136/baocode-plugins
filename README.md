@@ -4,6 +4,8 @@ The plugins of the app, all of them: `catalog.json` lists every plugin the app's
 
 See the [AGY and Codex upgrade plan (中文)](docs/CLI内核升级方案.md) for command behavior, deployment requirements and verification steps.
 
+[Gemini App](gemini-app/) uses the signed-in macOS desktop app. Install it from `github:wangbingnan136/baocode-plugins/gemini-app`. It has its own settings and session IDs and can coexist with [Gemini CLI](gemini/). Maintain its runtime, tests and manifest in this repository.
+
 ## How the app uses this repository
 
 - **List**: on startup, and from the Plugins page's refresh button, the app downloads `catalog.json` from the `main` branch here, and each entry's icon from `<id>/`, and keeps the last copy for when it is offline. The sidebar's Plugins → Discover lists those entries; the page is the only place plugins are found and managed.

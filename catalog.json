@@ -97,6 +97,39 @@
     ]
   },
   {
+    "id": "gemini-app",
+    "name": "@baocode/kernel-gemini-app",
+    "label": "Gemini App",
+    "description": {
+      "en": "Use Gemini on a local Mac with your signed-in app, native tasks, chat thinking levels, read-only planning and code reviews.",
+      "zh": "使用本机已登录的 Gemini 桌面应用，支持原生任务、对话思考档位、只读计划和代码复核。仅限 macOS。",
+      "vi": "Dùng ứng dụng Gemini đã đăng nhập trên máy Mac với tác vụ, mức suy luận, lập kế hoạch chỉ đọc và đánh giá mã."
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "source": "github:wangbingnan136/baocode-plugins/gemini-app",
+    "platforms": [
+      "macos"
+    ],
+    "tier": "1",
+    "protocol": "acp",
+    "capabilities": [
+      "model",
+      "mode",
+      "effort",
+      "contextSize",
+      "commands",
+      "context",
+      "usage",
+      "images",
+      "watchEdits",
+      "mcp",
+      "subagents",
+      "quota"
+    ]
+  },
+  {
     "id": "antigravity",
     "name": "@baocode/kernel-antigravity",
     "label": "Antigravity",
