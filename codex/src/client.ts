@@ -150,6 +150,23 @@ function cleanEnv(
   return out;
 }
 
+/** Only for children spawned in their own process group on POSIX. */
+export function stopCodexProcess(proc: ReturnType<typeof Bun.spawn>, signal: "SIGTERM" | "SIGKILL"): void {
+  if (proc.pid <= 1) return;
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-proc.pid, signal);
+      return;
+    }
+    const killer = Bun.spawn(["taskkill", "/pid", String(proc.pid), "/T", "/F"], {
+      stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true, timeout: 4_000,
+    });
+    void killer.exited.then((code) => { if (code !== 0) proc.kill("SIGKILL"); }).catch(() => {});
+  } catch {
+    try { proc.kill(signal); } catch { /* Already gone. */ }
+  }
+}
+
 /**
  * Bidirectional newline-delimited JSON-RPC client for `codex app-server --stdio`.
  *
@@ -159,6 +176,7 @@ function cleanEnv(
 export class CodexClient {
   private readonly proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   private readonly pending = new Map<RpcId, PendingRequest>();
+  private writeChain = Promise.resolve();
   private readonly stderrLines: string[] = [];
   private stderrLength = 0;
   private readonly requestTimeoutMs: number;
@@ -224,7 +242,7 @@ export class CodexClient {
       });
       const payload: Record<string, unknown> = { jsonrpc: "2.0", id, method };
       if (params !== undefined) payload.params = params;
-      void this.write(payload, id);
+      this.write(payload, id);
     });
   }
 
@@ -232,17 +250,17 @@ export class CodexClient {
     if (this.closed) return;
     const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
     if (params !== undefined) payload.params = params;
-    void this.write(payload);
+    this.write(payload);
   }
 
   respond(id: RpcId, result: unknown): void {
     if (this.closed) return;
-    void this.write({ jsonrpc: "2.0", id, result });
+    this.write({ jsonrpc: "2.0", id, result });
   }
 
   respondError(id: RpcId, code: number, message: string): void {
     if (this.closed) return;
-    void this.write({ jsonrpc: "2.0", id, error: { code, message } });
+    this.write({ jsonrpc: "2.0", id, error: { code, message } });
   }
 
   close(): Promise<void> {
@@ -264,24 +282,14 @@ export class CodexClient {
     } catch {
       // Already closed.
     }
-    this.signal("SIGTERM");
-    if (!(await settledWithin(this.proc.exited, EXIT_GRACE_MS))) this.signal("SIGKILL");
+    stopCodexProcess(this.proc, "SIGTERM");
+    if (!(await settledWithin(this.proc.exited, EXIT_GRACE_MS))) stopCodexProcess(this.proc, "SIGKILL");
     await settledWithin(this.exited, EXIT_GRACE_MS);
     // A launcher can be gone while a child of it still holds the RPC pipes.
-    if (process.platform !== "win32") this.signal("SIGKILL");
+    if (process.platform !== "win32") stopCodexProcess(this.proc, "SIGKILL");
   }
 
-  /** To Codex and what it started; nothing where they are gone. */
-  private signal(signal: "SIGTERM" | "SIGKILL"): void {
-    try {
-      if (process.platform === "win32") this.proc.kill(signal);
-      else process.kill(-this.proc.pid, signal);
-    } catch {
-      // Already exited.
-    }
-  }
-
-  private async write(message: Record<string, unknown>, requestId?: RpcId): Promise<void> {
+  private write(message: Record<string, unknown>, requestId?: RpcId): void {
     let frame: string;
     try {
       frame = JSON.stringify(message) + "\n";
@@ -292,16 +300,20 @@ export class CodexClient {
       else this.pushStderr(error.message);
       return;
     }
-    try {
-      await this.proc.stdin.write(frame);
-      await this.proc.stdin.flush();
-    } catch (err) {
-      if (this.closed) return;
-      const error = new Error(`Codex app-server write error: ${String(err)}`);
-      this.pushStderr(error.message);
-      void this.stop(error);
-      this.reportExit(null);
-    }
+    // Backpressure can outlast a queued request's deadline.
+    this.writeChain = this.writeChain.then(async () => {
+      if (this.closed || (requestId !== undefined && !this.pending.has(requestId))) return;
+      try {
+        await this.proc.stdin.write(frame);
+        if (!this.closed) await this.proc.stdin.flush();
+      } catch (err) {
+        if (this.closed) return;
+        const error = new Error(`Codex app-server write error: ${String(err)}`);
+        this.pushStderr(error.message);
+        void this.stop(error);
+        this.reportExit(null);
+      }
+    });
   }
 
   private async monitor(): Promise<void> {

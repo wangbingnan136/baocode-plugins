@@ -631,7 +631,8 @@ class CodexSession implements KernelSession {
   private manualCompact = false;
   private hasServerModels = false;
   private modelRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readOnlyTurn = false;
+  private activeMode?: "agent" | "ask" | "plan";
+  private activeSandbox?: SandboxMode;
   private compactReported = false;
   private readonly edits = new Map<string, Promise<void>>();
   private readonly editHooks = new Set<Promise<void>>();
@@ -746,12 +747,9 @@ class CodexSession implements KernelSession {
     const model = ctx.settings.model || ctx.model;
     this.explicitModel = !!model;
     this.selectedModel = model || cachedCatalog?.defaultModel || this.models[0]!.id;
-    this.selectedMode =
-      ctx.settings.mode === "ask"
-        ? "ask"
-        : ctx.settings.mode === "plan" || ctx.permissionMode === "plan"
-          ? "plan"
-          : "agent";
+    const mode = ctx.settings.mode;
+    this.selectedMode = mode === "agent" || mode === "ask" || mode === "plan"
+      ? mode : ctx.permissionMode === "plan" ? "plan" : "agent";
     const permission = ctx.settings.permission || ctx.permissionMode;
     this.selectedPermission = PERMISSIONS.find((opt) => opt.id === permission)?.id ?? "default";
     const rawEffort = ctx.settings.effort || ctx.effort;
@@ -1071,6 +1069,25 @@ class CodexSession implements KernelSession {
     return SLASH_COMMAND_PATTERN.test(typed) || (this.runsShell && /^!(?!!)\s*\S/.test(typed));
   }
 
+  private canSteer(): boolean {
+    return this.activeMode === this.selectedMode && this.activeSandbox === this.policy().sandbox;
+  }
+
+  private matchesMcpCall(request: Record<string, unknown>): boolean {
+    const { threadId, turnId, environmentId, serverName } = request;
+    if (!this.threadId || !this.serverTurnId || threadId !== this.threadId || turnId !== this.serverTurnId ||
+        !nonEmptyCodexString(serverName) || (environmentId !== null && !nonEmptyCodexString(environmentId))) return false;
+    const meta = asCodexRecord(request._meta);
+    const itemId = meta?.item_id ?? meta?.itemId ?? request.itemId;
+    const tool = meta?.tool_name ?? meta?.toolName ?? meta?.tool ?? request.tool ?? request.toolName;
+    for (const call of this.mcpToolCalls.values()) {
+      if (itemId !== undefined && call.id !== itemId) continue;
+      if (call.threadId === threadId && call.turnId === turnId && call.environmentId === environmentId &&
+          call.server === serverName && (tool === undefined || call.tool === tool)) return true;
+    }
+    return false;
+  }
+
   /** Has the turn under way take up a message; false where that has to wait for its end. */
   async steer(turn: KernelTurn): Promise<boolean> {
     if (this.requiresOwnTurn(turn.text)) return false;
@@ -1081,7 +1098,7 @@ class CodexSession implements KernelSession {
       await Bun.sleep(50);
     }
     const { client, threadId, serverTurnId } = this;
-    if (!client || !threadId || !serverTurnId || this.manualCompact) return false;
+    if (!client || !threadId || !serverTurnId || this.manualCompact || !this.canSteer()) return false;
     try {
       await client.request("turn/steer", {
         threadId,
@@ -1115,6 +1132,11 @@ class CodexSession implements KernelSession {
       if (isGoalCommand) {
         void this.cancel();
       }
+      return;
+    }
+    if (!this.canSteer()) {
+      this.moveQueued(turnId, 0);
+      await this.cancel();
       return;
     }
     this.queue.splice(index, 1);
@@ -1335,7 +1357,8 @@ class CodexSession implements KernelSession {
     this.serverTurnId = null;
     this.turnStartedAt = Date.now();
     this.manualCompact = false;
-    this.readOnlyTurn = this.policy().sandbox === "read-only";
+    this.activeMode = this.selectedMode;
+    this.activeSandbox = this.policy().sandbox;
     this.compactReported = false;
 
     emit.turnStarted(turn.id);
@@ -1581,6 +1604,10 @@ class CodexSession implements KernelSession {
         };
 
         const subTurnDone = this.nextSubTurn();
+        this.activeMode = this.selectedMode;
+        this.activeSandbox = this.policy().sandbox;
+        // The selection can change while Codex is acknowledging the previous mode.
+        const sentPlan = this.activeMode === "plan";
         const started = await this.startCodexSubTurn(client, params, built.fallbackInput);
         for (const answer of followUps) answer.finish(this.activeTurnId === turn.id);
         followUps = [];
@@ -1593,7 +1620,7 @@ class CodexSession implements KernelSession {
             typeof params.serviceTier === "string" ? params.serviceTier : null;
         }
         this.threadHasRollout = true;
-        if (params.collaborationMode) this.needsDefaultModeSync = this.selectedMode === "plan";
+        if (params.collaborationMode) this.needsDefaultModeSync = sentPlan;
         this.acceptTurnId(turn.id, started.turn?.id);
         if (part === 0 && (objective || resumesGoal)) {
           await this.setGoal(client, threadId, objective, goalCmd?.action === "set" ? goalCmd.tokenBudget : this.goal?.tokenBudget);
@@ -1633,7 +1660,6 @@ class CodexSession implements KernelSession {
       this.effortOptionsByModel[this.selectedModel]?.length === 0
         ? undefined
         : (this.effortByModel[this.selectedModel] ?? this.selectedEffort);
-    this.readOnlyTurn ||= sandbox === "read-only";
     const requestedModel = this.requestModel();
     const writableRoots = [
       ...(this.resolveBrief()?.directories ?? []),
@@ -1645,7 +1671,7 @@ class CodexSession implements KernelSession {
       approvalPolicy,
       // Codex keeps the last one to a thread, and with some accounts takes auto_review by itself.
       approvalsReviewer: this.selectedPermission === "auto" ? "auto_review" : "user",
-      sandboxPolicy: toSandboxPolicy(this.readOnlyTurn ? "read-only" : sandbox, writableRoots),
+      sandboxPolicy: toSandboxPolicy(sandbox, writableRoots),
     };
     if (this.ctx.cwd) settings.cwd = this.ctx.cwd;
     if (effort && (requestedModel || this.ctx.settings.effort || this.ctx.effort))
@@ -1681,9 +1707,10 @@ class CodexSession implements KernelSession {
     return this.personalSession && !this.remoteWorkspace;
   }
 
-  private async readPresets(client: CodexClient): Promise<Presets> {
+  private async readPresets(client: CodexClient, includeLegacy = true): Promise<Presets> {
     const { config } = await client.request<{ config?: { tui?: { presets?: Presets } } }>("config/read", { includeLayers: false });
     const presets = { ...config?.tui?.presets };
+    if (!includeLegacy) return presets;
     // 0.2.19 kept plain prompts in files of its own.
     for (const slot of SLOTS) {
       if (presets[slot]) continue;
@@ -1699,15 +1726,24 @@ class CodexSession implements KernelSession {
 
   /** Puts `preset` in the slot, or empties it. Kept only if Codex can read it back: with one it cannot, it does not start. */
   private async writePreset(client: CodexClient, slot: string, preset: Preset | null, before: Presets): Promise<void> {
+    const current = (await this.readPresets(client))[slot];
+    if (current?.input !== before[slot]?.input || current?.label !== before[slot]?.label) {
+      throw new Error(resolveLocalized({
+        en: "This preset changed while the card was open. Reopen /presets and try again.",
+        zh: "这条预设刚刚被改过，请重新打开 /presets 再试。",
+      }, this.ctx.host.locale));
+    }
     const write = (value: Preset | null) => client.request("config/batchWrite", {
       edits: [{
         keyPath: `tui.presets.${slot}`, value: value && { input: value.input, label: value.label ?? "" }, mergeStrategy: "replace",
       }],
     });
     await write(preset);
-    await rm(this.oldPreset(slot), { force: true });
-    const now = await this.readPresets(client).catch(() => null);
-    if (now && now[slot]?.input === preset?.input) return;
+    const now = await this.readPresets(client, false).catch(() => null);
+    if (now && now[slot]?.input === preset?.input) {
+      await rm(this.oldPreset(slot), { force: true });
+      return;
+    }
     await write(before[slot] ?? null);
     throw new Error(resolveLocalized({
       en: "Codex could not read that back, so its settings were left as they were.",
@@ -1725,7 +1761,7 @@ class CodexSession implements KernelSession {
       const problem = presetProblem(input);
       if (problem) return say("Not saved. " + problem.en, "没有保存。" + problem.zh);
       // The terminal may have saved one while the card was up.
-      const now = await this.readPresets(client);
+      const now = slot ? saved : await this.readPresets(client);
       slot ??= SLOTS.find((free) => !now[free]);
       if (!slot) return say("All ten are taken. Delete one first.", "10 个位置都满了，先删掉一条。");
       await this.writePreset(client, slot, { input, label }, now);
@@ -2235,7 +2271,7 @@ class CodexSession implements KernelSession {
   /** Says `text` in Codex's running turn; whether there was one. */
   private async hear(text: string): Promise<boolean> {
     const { client, threadId, serverTurnId } = this;
-    if (!client || !threadId || !serverTurnId) return false;
+    if (!client || !threadId || !serverTurnId || !this.canSteer()) return false;
     const input = [{ type: "text", text, text_elements: [] }];
     return client
       .request("turn/steer", { threadId, expectedTurnId: serverTurnId, input })
@@ -2735,6 +2771,7 @@ class CodexSession implements KernelSession {
   }
 
   private resetThread(): void {
+    this.interactions?.clear();
     this.threadId = null;
     this.appliedContextWindow = null;
     this.threadHasRollout = false;
@@ -3095,13 +3132,14 @@ class CodexSession implements KernelSession {
         client,
         () => this.currentEmit,
         () =>
-          !this.readOnlyTurn &&
+          this.activeSandbox !== "read-only" &&
           this.policy().sandbox !== "read-only" &&
           this.selectedPermission !== "dontAsk",
         (url) => this.ctx.host.openUrl(url),
-        () =>
-          this.selectedMode === "agent" &&
-          this.selectedPermission === "bypassPermissions",
+        (elicitation) =>
+          this.activeMode === "agent" && this.canSteer() &&
+          this.selectedPermission === "bypassPermissions" &&
+          (!elicitation || this.matchesMcpCall(elicitation)),
         mcpConfig.serverKeys,
         this.ctx.host.locale,
       );
@@ -3962,7 +4000,8 @@ class CodexSession implements KernelSession {
         return;
       case "item/started": {
         const item = params.item as Record<string, unknown> | undefined;
-        if (item) this.handleItemStarted(item);
+        if (item) this.handleItemStarted(item.type === "mcpToolCall"
+          ? { ...item, threadId: eventThreadId, turnId: serverId } : item);
         return;
       }
       case "item/updated": {

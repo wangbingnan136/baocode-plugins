@@ -1510,23 +1510,33 @@ while (true) {
       const tid = "turn-" + (++turnCount);
       send({ id: msg.id, result: { turn: { id: tid } } });
       if (turnCount === 1) {
+        const scope = { threadId: "thr-bypass", turnId: tid, environmentId: null };
+        send({ method: "turn/started", params: { threadId: scope.threadId, turn: { id: tid } } });
+        send({ method: "item/started", params: { ...scope, item: {
+          id: "kb-1", type: "mcpToolCall", server: "kb", tool: "write", environmentId: null, arguments: {},
+        } } });
+        const approval = {
+          ...scope, itemId: "kb-1", serverName: "kb", mode: "form", message: "Allow tool?",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { tool_name: "write", codex_approval_kind: "mcp_tool_call" },
+        };
+        const ask = (id, params) => send({ id, method: "mcpServer/elicitation/request", params });
+        ask(8010, { ...approval, _meta: {} });
+        ask(8011, { ...approval, environmentId: "other" });
+        ask(8012, { ...approval, serverName: "other" });
+        ask(8013, { ...approval, turnId: "other" });
+        ask(8014, { ...approval, threadId: "other" });
+        ask(8015, { ...approval, itemId: "other" });
+        ask(8016, { ...approval, environmentId: undefined });
+        ask(8017, { ...approval, _meta: { ...approval._meta, tool_name: "other" } });
+        ask(8019, { ...approval, _meta: { ...approval._meta, item_id: "other" } });
+        ask(8002, approval);
+        send({ method: "item/completed", params: { ...scope, item: { id: "kb-1", type: "mcpToolCall", status: "completed" } } });
+        ask(8018, approval);
         send({
           id: 8001,
           method: "item/mcpToolCall/requestApproval",
           params: { server: "kb", tool: "search", arguments: { q: "x" } },
-        });
-        send({
-          id: 8002,
-          method: "mcpServer/elicitation/request",
-          params: {
-            threadId: "thr-bypass",
-            turnId: tid,
-            serverName: "kb",
-            mode: "form",
-            message: "Allow tool?",
-            requestedSchema: { type: "object", properties: {} },
-            _meta: { tool_name: "write" },
-          },
         });
         send({
           id: 8003,
@@ -1609,11 +1619,14 @@ while (true) {
     expect(turnStarts[1].params.approvalPolicy).toBe("never");
     expect(turnStarts[1].params.sandboxPolicy.type).toBe("readOnly");
 
-    // 8001 and 8002 auto-accepted without UI prompts; 8003 (form) and 8004 (plan mode) prompted
+    // Only the matching, live tool call can skip an empty form.
     const interactions = events
       .filter((e): e is Extract<KernelEvent, { type: "interactionRequested" }> => e.type === "interactionRequested")
       .map((e) => e.request.type);
-    expect(interactions).toEqual(["question", "approval"]);
+    expect(interactions).toEqual([...Array(10).fill("approval"), "question", "approval"]);
+    for (let id = 8010; id <= 8019; id++) {
+      expect(log.find((m) => m.id === id)?.result?.action).toBe("decline");
+    }
     expect(log.find((m) => m.id === 8001)?.result).toEqual({ decision: "accept" });
     expect(log.find((m) => m.id === 8002)?.result).toEqual({
       action: "accept",

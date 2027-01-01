@@ -8,7 +8,7 @@ import {
   type HealthCheckResult,
   type KernelHostContext,
 } from "@baocode/kernel-sdk";
-import { CodexClient, resolveCodexSpawnCommand, type CodexClientOptions } from "./client.ts";
+import { CodexClient, CodexRpcError, resolveCodexSpawnCommand, stopCodexProcess, type CodexClientOptions } from "./client.ts";
 
 export const BINARY = "codex";
 export const INSTALL_COMMAND = "npm install -g @openai/codex";
@@ -28,7 +28,7 @@ export function redactDiagnostics(raw: string): string {
       "$1[REDACTED]",
     )
     .replace(
-      /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passphrase|secret|token)\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
+      /((?:BAOCODE_MCP_TOKEN_[A-Za-z0-9_]+|api[_-]?key|access[_-]?token|refresh[_-]?token|password|passphrase|secret|token)["']?\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
       "$1[REDACTED]",
     )
     .replace(/\b([^@\s])[^@\s]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g, "$1***$2");
@@ -108,7 +108,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
     return {
       status: "failed",
       message: `Failed to execute ${BINARY}`,
-      detail: err instanceof Error ? err.message : String(err),
+      detail: redactDiagnostics(err instanceof Error ? err.message : String(err)),
       installCommand: INSTALL_COMMAND,
       loginHint: LOGIN_HINT,
     };
@@ -129,12 +129,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
       timeout,
     ]);
     if (!result) {
-      try {
-        if (process.platform === "win32") proc.kill("SIGKILL");
-        else process.kill(-proc.pid, "SIGKILL");
-      } catch {
-        // The probe may already have exited.
-      }
+      stopCodexProcess(proc, "SIGKILL");
       return {
         status: "failed",
         message: `${BINARY} --version timed out`,
@@ -148,7 +143,7 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
       return {
         status: "failed",
         message: `${BINARY} exited with code ${code}`,
-        detail: output || undefined,
+        detail: output ? redactDiagnostics(output) : undefined,
         installCommand: INSTALL_COMMAND,
         loginHint: LOGIN_HINT,
       };
@@ -164,14 +159,17 @@ export async function checkCodexHealth(ctx: KernelHostContext): Promise<HealthCh
 }
 
 export async function initializeCodex(client: CodexClient, ctx: KernelHostContext): Promise<void> {
-  const answer = await client.request<{ userAgent?: string }>(
-    "initialize",
-    {
-      clientInfo: { name: "baocode", title: "BaoCode", version: ctx.appVersion || "0.1.0" },
-      capabilities: { experimentalApi: true },
-    },
-    CATALOG_TIMEOUT_MS,
-  );
+  const clientInfo = { name: "baocode", title: "BaoCode", version: ctx.appVersion || "0.1.0" };
+  const start = (capabilities: Record<string, boolean>) =>
+    client.request<{ userAgent?: string }>("initialize", { clientInfo, capabilities }, CATALOG_TIMEOUT_MS);
+  const answer = await start({ experimentalApi: true, requiredHumanApproval: true, requestAttestation: false })
+    .catch((error) => {
+      if (error instanceof CodexRpcError && error.code === -32602 &&
+          /requiredHumanApproval|requestAttestation|unknown field|unrecognized field/i.test(error.message)) {
+        return start({ experimentalApi: true });
+      }
+      throw error;
+    });
   // "baocode/0.180.0-alpha.5.1 (Mac OS 27.0.1; arm64) …"
   client.version = /\/(\d\S*)/.exec(String(answer?.userAgent))?.[1];
   client.notify("initialized");

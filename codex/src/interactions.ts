@@ -231,7 +231,7 @@ export class CodexInteractions {
     private readonly emit: () => SessionEmitter,
     private readonly canGrantPermissions: () => boolean = () => true,
     private readonly openUrl?: (url: string) => Promise<boolean>,
-    private readonly autoApproveMcp: () => boolean = () => false,
+    private readonly autoApproveMcp: (elicitation?: Params) => boolean = () => false,
     /** The app's MCP servers, by the key each has in Codex. */
     private readonly serverKeys?: ReadonlyMap<string, string>,
     private readonly locale = "en",
@@ -355,7 +355,7 @@ export class CodexInteractions {
         }
         if (meta?.tool_params != null) preview = { type: "text", text: show(meta.tool_params) };
       }
-      if (!isUrl && this.autoApproveMcp()) {
+      if (!isUrl && meta?.codex_approval_kind === "mcp_tool_call" && this.autoApproveMcp(params)) {
         return this.client.respond(rpcId, { action: "accept", content: {}, _meta: null });
       }
       const title = isUrl ? `Open URL from ${server ?? "MCP"}` :
@@ -404,8 +404,10 @@ export class CodexInteractions {
     let preview: ApprovalPreview | undefined;
     let requiresGrant = false;
     let isMcpApproval = false;
+    const humanCommand = method === "item/commandExecution/requestApproval" && params.kind === "humanCommand";
     if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
-      title = params.kind === "writeStdin" ? "Send terminal input" : "Run command";
+      title = humanCommand ? say({ en: "Confirm this command once", zh: "请单次确认这条命令" })
+        : params.kind === "writeStdin" ? "Send terminal input" : "Run command";
       toolName = "commandExecution";
       requiresGrant = true;
       const description = [
@@ -441,7 +443,7 @@ export class CodexInteractions {
     if (isMcpApproval && this.autoApproveMcp()) {
       return this.client.respond(rpcId, { decision: "accept" });
     }
-    const lasting = lastingYes(choices);
+    const lasting = humanCommand ? undefined : lastingYes(choices);
     return ask({
       type: "approval", title, toolName, reason, preview,
       ...(lasting ? { alwaysAllowLabel: say(lasting.label) } : {}),

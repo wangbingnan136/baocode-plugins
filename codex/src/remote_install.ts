@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { chmod, mkdir, readFile, stat, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createGunzip } from "node:zlib";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
@@ -131,32 +131,13 @@ async function writeFileStream(
   destination: string,
   write: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>,
 ): Promise<void> {
-  const out = createWriteStream(destination);
-  const done = new Promise<void>((resolve, reject) => {
-    out.once("finish", resolve);
-    out.once("error", reject);
-  });
+  // Linux can reject an immediate launch with ETXTBSY until the writer closes.
+  const out = await open(destination, "w");
   try {
-    await write(async (chunk) => {
-      if (!out.write(chunk)) {
-        await new Promise<void>((resolve, reject) => {
-          const onDrain = () => {
-            out.off("error", onError);
-            resolve();
-          };
-          const onError = (err: Error) => {
-            out.off("drain", onDrain);
-            reject(err);
-          };
-          out.once("drain", onDrain);
-          out.once("error", onError);
-        });
-      }
-    });
-    out.end();
-    await done;
+    await write((chunk) => out.writeFile(chunk));
+    await out.close();
   } catch (err) {
-    out.destroy();
+    await out.close().catch(() => {});
     await unlink(destination).catch(() => {});
     throw err;
   }

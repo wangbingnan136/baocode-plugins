@@ -62,7 +62,8 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   terminal's own (`[tui.presets.0–9]` of `config.toml`), so both have the same ones.
   `/presets 3` runs one at once, `/presets set 3 <text>` takes several lines. Codex opens
   no conversation with a preset it cannot read, so one is checked first, read back once
-  written, and taken out again if that fails.
+  written, and taken out again if that fails. If the terminal changed a preset while
+  its card was open, reopen the card before editing or deleting that preset.
 - `!command` runs a command and tells the model what it printed.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
@@ -116,7 +117,8 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 
 - **No accounts.** BaoCode copies the login and `config.toml` into the plugin's folder as the first session starts, and runs Codex there: without the user's threads and later settings, and with two copies of one login, which can sign each other out. Here `~/.codex` (or `CODEX_HOME`) stays the one in use. `src/accounts.ts` is kept as upstream has it, and not offered.
 - **The user's own `remote` MCP server is not the app's.** Where `config.toml` has one, upstream gives the app's an alias (`remote_baocode`). Here the app also shows the user's as `codex:remote`, so that it is never approved as its own, and the agent is told the alias.
-- **Goals are Codex's own** (`src/goal.ts`). BaoCode's plugin plays them itself, as Claude Code does, with a request of its own to check each stop, which Codex 0.180 refuses. What the app keeps of a goal beside the conversation and what Codex keeps are made one as the conversation opens: one set while another agent had it is handed to Codex with the next message, one met or cleared meanwhile is cleared there. Codex takes an active goal up again as soon as a conversation is opened; here it waits for your next message, as nothing would show it.
+- **Goals are Codex's own** (`src/goal.ts`). A goal handed over by another agent stays paused until you choose Resume or send `/goal resume`. Codex clears any goal that was completed or cleared elsewhere. A final verification round can use additional tokens within the remaining budget.
+- **Plan and Agent.** A follow-up sent after a mode or sandbox change runs in a new turn with the selected settings. Command requests marked for human review allow a single decision. An empty MCP form needs confirmation unless Codex identifies it as an approval for a matching tool call in the current turn and environment and full access is enabled.
 - **`!command` only where the user alone writes.** Codex runs it outside the sandbox, without asking. In a bot's chat it is a message like any other.
 - **The app says who approves, in every turn.** Codex keeps the reviewer to a thread, and takes `auto_review` by itself with some accounts: what is picked in the app holds, not `approvals_reviewer` in `config.toml`.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.

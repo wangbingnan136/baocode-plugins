@@ -76,6 +76,14 @@ test("a preset goes by its name, or its first line; two alike are told apart", (
   expect(["Other", "其他"].map(pick)).toEqual(["new", "new"]);
 });
 
+test("preset names cannot shadow card actions or another preset's numbered label", () => {
+  const { question, pick } = presetCard({ 1: { input: "New" }, 2: { input: "Go" }, 3: { input: "Go (4)" }, 4: { input: "Go" } }, "/model one", "en");
+  const labels = question.options.map((o) => o.label);
+  expect(new Set(labels).size).toBe(labels.length);
+  expect(labels.slice(0, 4).map(pick)).toEqual([{ run: "1" }, { run: "2" }, { run: "3" }, { run: "4" }]);
+  expect(pick("New")).toBe("new");
+});
+
 test("/model takes the terminal's flags", () => {
   expect(parseModelArgs("")).toEqual({});
   expect(parseModelArgs("openai/x")).toEqual({ model: "openai/x" });
@@ -154,6 +162,16 @@ describe("/presets", () => {
       return "From the app";
     });
     expect(written()).toEqual([["tui.presets.3", { input: "From the app", label: "" }]]);
+  });
+
+  test("deleting from a stale card does not discard a newer terminal preset", async () => {
+    const { type, written, inTerminal } = await chat({ 1: { input: "First" } });
+    await type("/presets", "Delete one", () => {
+      inTerminal({ 1: { input: "Replaced" } });
+      return "First";
+    });
+    expect(written()).toEqual([]);
+    expect(await type("/presets 1")).toEqual(["▶ Replaced"]);
   });
 
   test("one Codex cannot read back is taken out again, and what was there comes back", async () => {

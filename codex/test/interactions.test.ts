@@ -127,6 +127,17 @@ describe("Codex server requests", () => {
     expect(responses.at(-1)).toEqual(["once", { decision: "accept" }]);
   });
 
+  test("a command requiring a human decision never receives a lasting grant", async () => {
+    const { rpc, requests, responses, answer } = setup(undefined, undefined, () => true);
+    const params = { kind: "humanCommand", command: "deploy", availableDecisions: ["accept", "acceptForSession", "decline"] };
+    rpc.request(1, command, params);
+    expect(requests[0]).not.toHaveProperty("alwaysAllowLabel");
+    await answer(always);
+    rpc.request(2, command, params);
+    await answer(once);
+    expect(responses).toEqual([[1, { decision: "decline" }], [2, { decision: "accept" }]]);
+  });
+
   test("a yes to an MCP tool lasts as long as Codex can keep it", () => {
     const { rpc, requests, responses, answer } = setup(undefined, undefined, undefined, new Map([["App", "app"]]));
     const ask = (serverName: string, persist?: unknown) => {
@@ -323,13 +334,13 @@ describe("Codex server requests", () => {
       tool: "query",
       arguments: { q: "hi" },
     });
-    // Pure empty-schema elicitation approval -> auto accept
+    // Only a tagged tool approval can use the session's approval check.
     rpc.request(2, elicitation, {
       mode: "form",
       serverName: "thirdparty",
       message: "Run tool?",
       requestedSchema: { type: "object", properties: {} },
-      _meta: { tool_name: "query" },
+      _meta: { tool_name: "query", codex_approval_kind: "mcp_tool_call" },
     });
     // Server forbids accept -> still declined
     rpc.request(3, "item/mcpToolCall/requestApproval", {

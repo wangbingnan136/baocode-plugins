@@ -49,6 +49,7 @@ export function presetCard(
 ): { question: Question; pick(answer: string): PresetPick } {
   const say = (text: LocalizedText) => resolveLocalized(text, locale);
   const picks = new Map<string, PresetPick>();
+  const actions = new Set([NEW, SAVE_MODEL, EDIT, REMOVE].map(say));
   const options: Question["options"] = [];
   const offer = (label: string, pick: PresetPick, description?: string) => {
     picks.set(label, pick);
@@ -58,9 +59,11 @@ export function presetCard(
     const preset = presets[slot];
     if (!preset) continue;
     const name = presetName(preset);
+    let label = name;
+    while (picks.has(label) || actions.has(label) || OTHER.test(label)) label += ` (${slot})`;
     const all = preset.input.trim().replace(/\s+/g, " ");
     offer(
-      picks.has(name) ? `${name} (${slot})` : name,
+      label,
       after === "edit" ? { edit: slot } : after ? { remove: slot } : { run: slot },
       all === name ? undefined : all.length > 160 ? all.slice(0, 159) + "…" : all,
     );
