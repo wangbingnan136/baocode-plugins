@@ -34,7 +34,7 @@ const needed = NEEDS.flatMap(([, ...names]) => names);
 /** An app-server that logs what it is asked and does what the prompt says. */
 function fakeCodex(
   dir: string,
-  { version = "", gone = [] as string[], hooks = undefined as unknown[] | undefined } = {},
+  { version = "", gone = [] as string[], hooks = undefined as unknown[] | undefined, running = [] as unknown[] } = {},
 ): string {
   const file = join(dir, "fake-codex");
   const listed = JSON.stringify(["initialize", ...needed].filter((name) => !gone.includes(name)));
@@ -71,6 +71,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       else send({ id, error: { code: -32601, message: "unknown" } });
       break;
     }
+    case "thread/backgroundTerminals/list": reply({ data: ${JSON.stringify(running)} }); break;
     case "thread/start": threadId = "thr-1"; reply({ thread: { id: threadId } }); break;
     case "thread/resume": threadId = params.threadId; reply({ thread: { id: threadId } }); break;
     case "turn/start": {
@@ -473,6 +474,52 @@ describe("what is switched on in the app for Codex too", () => {
   });
 });
 
+describe("a list of models the user changes in magpie while a conversation is open", () => {
+  /** A conversation with one answer in it, and the means to write the list anew. */
+  async function talk(options: Parameters<typeof open>[0] = {}, first = "one") {
+    const dir = tempDir();
+    const file = join(dir, ".codex", "magpie-models.json");
+    const list = (...slugs: string[]) => writeFileSync(file, JSON.stringify({ models: slugs.map((slug) => ({ slug })) }));
+    mkdirSync(join(dir, ".codex"));
+    writeFileSync(join(dir, ".codex", "config.toml"), `model_catalog_json = ${JSON.stringify(file)}`);
+    list("a", "b");
+    const opened = await open({ dir, ...options });
+    const say = (text: string) => opened.session.send({ id: text, text }, opened.emit);
+    await say(first);
+    const starts = () => opened.rpc().filter((m) => m.method === "initialize").length;
+    return { ...opened, file, list, say, starts };
+  }
+
+  test("is taken up with the next message, and the conversation goes on", async () => {
+    const { file, list, say, starts, rpc, prompts, ended } = await talk();
+    list("a", "b"); // Written again, the same as before.
+    await say("two");
+    writeFileSync(file, '{"models": ['); // Half written yet.
+    await say("three");
+    expect(starts()).toBe(1);
+    list("a", "c");
+    await say("four");
+    await say("five");
+    expect(starts()).toBe(2);
+    expect(rpc().filter((m) => /^thread\/(start|resume)$/.test(m.method)).map((m) => [m.method, m.params.threadId]))
+      .toEqual([["thread/start", undefined], ["thread/resume", "thr-1"]]);
+    expect(prompts()).toEqual(["one", "two", "three", "four", "five"]);
+    expect(ended()).toEqual(["one", "two", "three", "four", "five"].map((id) => [id, false]));
+  });
+
+  for (const [why, options, first] of [
+    ["a command runs in the background", { codex: { running: [{ itemId: "dev", processId: "1", command: "npm run dev" }] } }, "one"],
+    ["Codex keeps nothing of the conversation", { session: { persist: false } }, "one"],
+    ["Codex has written none of it down yet", {}, "/rename Later"],
+  ] as const) test(`waits where ${why}: it would be lost with a new Codex`, async () => {
+    const { list, say, starts, events } = await talk(options as never, first);
+    if ("codex" in options) await until(() => events.some((e) => e.type === "tasks" && e.tasks.length === 1));
+    list("a", "c");
+    await say("two");
+    expect(starts()).toBe(1);
+  });
+});
+
 describe("conversations kept apart from the Codex app's", () => {
   function setUp() {
     const dir = realpathSync(tempDir());
@@ -539,13 +586,15 @@ source = "/elsewhere/mine"
     writeFileSync(join(own, "AGENTS.md"), "its own");
     await start(true);
     // Codex warns in every conversation of a link to a hooks.json that is not there.
-    expect(linked("hooks.json")).toBeNull();
-    writeFileSync(join(shared, "hooks.json"), "{}");
+    // magpie's list of models: the user's AGENTS.md has the agent read it in CODEX_HOME.
+    const sometimes = ["hooks.json", "magpie-models.json"];
+    for (const name of sometimes) expect(linked(name)).toBeNull();
+    for (const name of sometimes) writeFileSync(join(shared, name), "{}");
     await start(true);
-    expect(linked("hooks.json")).toBe(join(shared, "hooks.json"));
-    rmSync(join(shared, "hooks.json"));
+    for (const name of sometimes) expect(linked(name)).toBe(join(shared, name));
+    for (const name of sometimes) rmSync(join(shared, name));
     await start(true);
-    expect(linked("hooks.json")).toBeNull();
+    for (const name of sometimes) expect(linked(name)).toBeNull();
     writeFileSync(join(own, "hooks.json"), "its own");
     await start(true);
     for (const name of ["AGENTS.md", "hooks.json"]) expect(readFileSync(join(own, name), "utf8")).toBe("its own");

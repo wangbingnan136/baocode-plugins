@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stageRemote, remoteVersion } from "./remote_install.ts";
+import { stopCodexProcess } from "./client.ts";
 import {
   findExecutable,
   resolveSpawnCommand,
@@ -445,6 +446,7 @@ async function npm(ctx: KernelHostContext, args: string[], signal: AbortSignal):
     { env: ctx.env },
   );
   const proc = Bun.spawn([spawnSpec.command, ...spawnSpec.args], {
+    detached: process.platform !== "win32",
     cwd: ctx.pluginDataDir,
     env: ctx.env,
     stdin: "ignore",
@@ -452,7 +454,7 @@ async function npm(ctx: KernelHostContext, args: string[], signal: AbortSignal):
     stderr: "pipe",
     windowsHide: true,
   });
-  const abort = () => { try { proc.kill("SIGKILL"); } catch { /* already exited */ } };
+  const abort = () => stopCodexProcess(proc, "SIGKILL");
   signal.addEventListener("abort", abort, { once: true });
   try {
     const [code, stdout, stderr] = await Promise.all([

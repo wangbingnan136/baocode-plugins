@@ -132,6 +132,22 @@ describe("Codex app-server transport", () => {
     expect(results).toEqual(["slow", "fast"]);
   });
 
+  test("an expired turn waiting behind a blocked pipe is never dispatched", async () => {
+    const client = server(`
+      if (method === "turn/start") pending = true;
+      else send({ id, result: Boolean(pending) });
+    `);
+    const queue = client as unknown as { writeChain: Promise<void> };
+    let release!: () => void;
+    queue.writeChain = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await expect(client.request("turn/start", {}, 40)).rejects.toThrow("timed out");
+    } finally {
+      release();
+    }
+    expect(await client.request<boolean>("check")).toBe(false);
+  });
+
   test("local serialization and remote protocol failures only reject their own requests", async () => {
     const client = server(`
       if (method === "unknown") send({ id, error: { code: -32601, message: "missing", data: 42 } });

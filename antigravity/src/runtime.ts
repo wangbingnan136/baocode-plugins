@@ -52,7 +52,6 @@ import {
   runAgyCommand,
   isAgyQuotaEmpty,
   isAgyWebSocketOnboardingRegression,
-  killProcessBestEffort,
   runAgyModels,
   runAgyQuota,
   runHeadlessRemoteSignIn,
@@ -101,6 +100,7 @@ import {
   isTarGzPath,
   isWindowsPlatform,
   isZipPath,
+  killProcessBestEffort,
   parseReleaseManifest,
   resolveGuiDataDir,
   resolveProxyUrl,
@@ -303,17 +303,12 @@ export class AgyProcessTransport {
     this.closing = true;
     this.closePromise = (async () => {
       try {
-        await this.stdin.end?.();
+        void Promise.resolve(this.stdin.end?.()).catch(() => {});
       } catch {
         // Ignore already closed stdin.
       }
       if (this.finished) return;
-      const signal = (sig: "SIGTERM" | "SIGKILL") => {
-        if (process.platform !== "win32") process.kill(-this.proc.pid, sig);
-        else if (sig === "SIGTERM") killProcessBestEffort(this.proc);
-        else this.proc.kill(sig);
-      };
-      try { signal("SIGTERM"); } catch { /* Already stopped. */ }
+      killProcessBestEffort(this.proc);
       const wait = (ms: number): Promise<boolean> =>
         new Promise((resolve) => {
           if (this.finished) {
@@ -329,11 +324,7 @@ export class AgyProcessTransport {
         });
       const exited = await wait(graceMs);
       if (!exited && !this.finished) {
-        try {
-          signal("SIGKILL");
-        } catch {
-          // Ignore.
-        }
+        killProcessBestEffort(this.proc, "SIGKILL");
         await wait(500);
       }
     })();
@@ -3693,17 +3684,23 @@ export class AgyRuntimeManager {
   ): Promise<PluginAccountsSnapshot> {
     await this.ensureAccountsMigrated();
     this.accountStore.syncActiveToVault(this.home);
+    const targets = accountId
+      ? [this.accountStore.find(accountId)].filter(
+          (a): a is StoredAgyAccount => a !== undefined,
+        )
+      : this.accountStore.accounts.filter((a) => a.enabled);
+    if (targets.length === 0) {
+      const snapshot = this.accountStore.toSnapshot();
+      this.emitAccounts();
+      this.emitStatus();
+      return snapshot;
+    }
     const defaultEnv = await this.runEnvironment();
     const isolatedEnv = await this.runEnvironment({
       forceFileTokenStorage: this.options.forceFileTokenStorage ?? true,
     });
     const executable = await this.resolveExecutable(defaultEnv);
     const runner = this.options.runQuota ?? runAgyQuota;
-    const targets = accountId
-      ? [this.accountStore.find(accountId)].filter(
-          (a): a is StoredAgyAccount => a !== undefined,
-        )
-      : this.accountStore.accounts.filter((a) => a.enabled);
 
     for (const slot of targets) {
       if (signal?.aborted) break;

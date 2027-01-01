@@ -41,6 +41,7 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **agy goes with what it started.** Closing a session, a query that times out or a cancelled sign-in ends the whole process group.
 - **A newer sign-in on a remote host takes the older one's place**, also one that has not started its CLI yet.
 - **A session that fails to open leaves no CLI behind.**
+- **Resuming a session** applies the chosen mode before the first prompt even when agy omits the saved mode.
 - **A worker or command the agent stopped is told as stopped**, once, and only when the stop went through.
 - **An older agy reads the terminal's login too.** Upstream brings it over under the file names of agy 1.6; one such as 1.5.18, kept from before, knows only the first name and said it was signed out.
 - **The terminal's agy runs when the copy kept here is missing or older**, unless `preferSystemCli` says otherwise (not on Windows). Google turns old ones away: 1.5.18 got a 403 for every message.
@@ -67,6 +68,8 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
   process match for a single command, session cancellation for a lone task, or a
   task ID with `manage_task` when other work must continue. A request through the
   model can use quota. Without a completion event you can retry.
+  The plugin can match a long command from the prefix saved in agy's transcript.
+  When two running commands share that prefix, it waits for a clear task ID.
 - **Commands.** `/help`, `/diff`, `/context`, `/permissions`, `/model`, `/effort`,
   `/agents`, `/mcp`, `/tasks` and `/resume` use local data or the CLI. `/remote-control`
   reads status only. `/btw` asks an isolated side question. `/clear`, `/add-dir`,
@@ -81,6 +84,7 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **The MCP panel lists agy's user, project and plugin servers.** For local interactive sessions the plugin gives each agy process a private startup configuration for enabled project servers from `.agents/mcp_config.json`. This keeps the project's file intact and preserves user overrides. The first prompt waits up to five seconds for discovery, including after re-enabling a server. The panel reads project tools from that process because agy's disk cache uses the same directory for identically named servers across projects. DioCode manages its own servers separately through `mcp_servers_changed`.
 - **Plugins of agy's marketplace can be signed in to.** Over ACP nothing was said of it, and the model had no such tool. For Linear, Notion, Stripe, Figma or Sentry the panel has "Sign in": agy's page opens and ends on a code, which a card in the chat asks for; the tools are there at once. GitHub and Gmail bring a program, and agy has its model show a card of the Antigravity App for them: here it gives the link. On macOS agy keeps these tokens in the keychain, by Google account, so the user's own Antigravity shares those of a plugin both have.
 - **The model watches videos and listens to recordings itself.** The app names a file it was given, on the computer or from the phone, by its path (`@clip.mov`), and it was the agent's to open: a tool call more for a small one, and no answer at all for one of a phone's size. Now it goes with the message, as what is pasted into agy's own prompt box does, so Gemini has the picture, the sound and the time of each. agy sends it again with every request, so one over 2 MB goes smaller first, by what every Mac has: two frames a second and 960 pixels for a video (Gemini looks at about one), 16 kHz for a recording. A minute of 1080p came from 74 MB to 6, in 4 s. The chat says so. agy takes 20 MB each and 30 MB in all; what is bigger still is left to its path, as are files for Claude, which neither watches nor listens, and those of a project of another machine. Windows and Linux do not shrink. Each has its name before it: of two the model took one for the other ([media.ts](src/media.ts)).
+- **An SSH project's tools are the model's from the first step.** agy (1.5.26 on) tells its model a client's tools by name alone, and it reads up on each in a file before the first call. An SSH project is worked on with the app's `remote` tools and nothing else, so these are declared (`eagerMcpServers`). No session keeps that: one resumed or forked is told again. A small fix, read, edited and run, took 20 s instead of 30 (six runs each). A tool of the app marked for Claude Code (`anthropic/alwaysLoad`) is declared to agy as well, but not `generate_image`: signed in, agy draws with a tool of its own.
 - **`rewind` is not a method of the session.** The app's runner takes one of that name for its own yes-or-no request.
 
 ## Data layout

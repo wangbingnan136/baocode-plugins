@@ -86,6 +86,7 @@ import {
   MAIN_TRANSCRIPT_FALLBACK_TOOLS,
   MainTranscriptState,
   SubagentTranscriptWatch,
+  TRUNCATED_ARG_SUFFIX,
   decodeFileUri,
   extractSubagentConvIdFromText,
   formatBgTaskNotificationXml,
@@ -97,6 +98,7 @@ import {
   stepOutputFilePath,
   stripTranscriptTimestamps,
   subagentTranscriptFilePath,
+  transcriptArgMatches,
   type BgCommandTask,
   type MainTranscriptEntry,
   type SubagentTaskState,
@@ -1755,6 +1757,19 @@ const HOST_REMOTE_MCP_TOOL_SUFFIXES = new Set([
   "task_stop",
   "task-stop",
 ]);
+
+/**
+ * Marks for agy the tools the app wants at the model's hand, as it marks them for Claude Code: declared, not read up on
+ * first. Not the one for pictures: signed in, agy draws with a tool of its own.
+ */
+function declareWanted(answer: Record<string, unknown> | null): void {
+  const { tools } = asRecord(answer?.result);
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    if (!isRecord(tool) || tool.name === "generate_image") continue;
+    const meta = asRecord(tool._meta);
+    if (meta["anthropic/alwaysLoad"] === true) tool._meta = { ...meta, "antigravity/alwaysLoad": true };
+  }
+}
 
 class TrackedCall {
   readonly claudeId: string;
@@ -4680,45 +4695,44 @@ export class AgyTransport implements KernelSession {
       case "search_web": {
         const expected = String(
           call.acp.input.query ?? call.acp.input.Query ?? "",
-        ).trim();
-        const actual =
-          searchWebQueryFromContent(entry.cleanContent) ??
-          String(entry.args.query ?? entry.args.Query ?? "").trim();
-        return expected && actual ? expected === actual : true;
+        );
+        const fromContent = searchWebQueryFromContent(entry.cleanContent);
+        if (fromContent !== null) {
+          return transcriptArgMatches(expected, fromContent);
+        }
+        return transcriptArgMatches(
+          expected,
+          entry.args.query ?? entry.args.Query ?? "",
+        );
       }
       case "run_command": {
         const expected = String(
           call.acp.input.CommandLine ?? call.acp.input.command ?? "",
-        ).trim();
-        const actual = String(
+        );
+        return transcriptArgMatches(
+          expected,
           entry.args.CommandLine ?? entry.args.command ?? "",
-        ).trim();
-        return expected && actual ? expected === actual : true;
+        );
       }
       case "manage_task": {
-        const action = String(call.acp.input.Action ?? "").trim();
-        const entryAction = String(entry.args.Action ?? "").trim();
-        if (action && entryAction && action !== entryAction) return false;
-        const taskId = String(call.acp.input.TaskId ?? "").trim();
-        const entryTaskId = String(entry.args.TaskId ?? "").trim();
-        if (taskId && entryTaskId && taskId !== entryTaskId) return false;
+        const action = String(call.acp.input.Action ?? "");
+        if (!transcriptArgMatches(action, entry.args.Action ?? "")) return false;
+        const taskId = String(call.acp.input.TaskId ?? "");
+        if (!transcriptArgMatches(taskId, entry.args.TaskId ?? "")) return false;
         return true;
       }
       case "manage_subagents": {
-        const action = String(call.acp.input.Action ?? "").trim();
-        const entryAction = String(entry.args.Action ?? "").trim();
-        return !action || !entryAction || action === entryAction;
+        const action = String(call.acp.input.Action ?? "");
+        return transcriptArgMatches(action, entry.args.Action ?? "");
       }
       case "invoke_subagent":
       case "start_subagent": {
-        const role = String(call.acp.input.Role ?? "").trim();
-        const entryRole = String(entry.args.Role ?? "").trim();
-        return !role || !entryRole || role === entryRole;
+        const role = String(call.acp.input.Role ?? "");
+        return transcriptArgMatches(role, entry.args.Role ?? "");
       }
       case "define_subagent": {
-        const name = String(call.acp.input.Name ?? "").trim();
-        const entryName = String(entry.args.Name ?? "").trim();
-        return !name || !entryName || name === entryName;
+        const name = String(call.acp.input.Name ?? "");
+        return transcriptArgMatches(name, entry.args.Name ?? "");
       }
       default:
         return true;
@@ -5002,6 +5016,11 @@ export class AgyTransport implements KernelSession {
           if (!AgyTransport.entryMatchesCall(entry, call)) continue;
           const tid = BG_TASK_ID_PATTERN.exec(entry.cleanContent)?.[1];
           if (!tid || (this.agyBgTaskIdToCall.get(tid) ?? call.claudeId) !== call.claudeId) continue;
+          if (agyTaskId && tid !== agyTaskId) continue;
+          // A shared prefix cannot tell us which command owns a log or can be stopped.
+          const cmd = entry.args.CommandLine ?? entry.args.command;
+          if (!agyTaskId && typeof cmd === "string" && TRUNCATED_ARG_SUFFIX.test(cmd) &&
+              running.some((other) => other !== call && AgyTransport.entryMatchesCall(entry, other))) continue;
           agyTaskId ??= tid;
           const rawLog = BG_TASK_LOG_PATTERN.exec(entry.cleanContent)?.[1];
           if (rawLog) logPath ??= decodeFileUri(rawLog);
@@ -5578,6 +5597,9 @@ export class AgyTransport implements KernelSession {
   private recordGoal(status: Record<string, unknown>, condition = goalOf(this.chain)?.condition): void {
     if (!condition) return;
     this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition, ...status } });
+    // Claude Code knows no pause, and would work toward the goal as it takes the conversation up. It goes by
+    // the last record, the app and the plugins by the last that names a goal.
+    if (status.paused) this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition: "", met: true, sentinel: true } });
     const text = `${status.met ? "Goal cleared" : status.paused ? "Goal paused" : "Goal active"}: ${condition}`;
     this.emitStream({
       type: "assistant",
@@ -5814,6 +5836,11 @@ export class AgyTransport implements KernelSession {
     if (this.directories.length > 0) {
       base.additionalDirectories = this.directories;
     }
+    // From 1.5.26 on agy's model reads up on a client's tool in a file before it calls it. An SSH project is worked
+    // on with these alone, so they are declared. No session keeps that: it is said whenever one is opened.
+    const declared = this.hostMcpServers.some((server) => server.name === "remote")
+      ? { antigravity: { eagerMcpServers: ["remote"] } }
+      : null;
 
     let resumed = false;
     let sessionInfo: Record<string, unknown> | null = null;
@@ -5825,8 +5852,13 @@ export class AgyTransport implements KernelSession {
             ...base,
             sessionId: this.agySession,
             // As agy has it (1.5.28 on), after the turn that step is of.
-            ...(this.forkAt
-              ? { _meta: { jetbrains: { air: { fork: { messageId: this.forkAt } } } } }
+            ...(declared || this.forkAt
+              ? {
+                  _meta: {
+                    ...declared,
+                    ...(this.forkAt ? { jetbrains: { air: { fork: { messageId: this.forkAt } } } } : {}),
+                  },
+                }
               : {}),
           },
           { timeoutMs: 60_000 },
@@ -5863,6 +5895,7 @@ export class AgyTransport implements KernelSession {
           ...base,
           _meta: {
             antigravity: {
+              ...declared?.antigravity,
               systemPrompt: { append: this.appendedPrompt() },
             },
           },
@@ -5886,10 +5919,9 @@ export class AgyTransport implements KernelSession {
       this.toldBriefSig = briefSignature(this.currentBrief);
     }
 
+    const sessionAcpMode = AgyTransport.acpModeFromSession(sessionInfo);
     this.currentAcpMode =
-      AgyTransport.acpModeFromSession(sessionInfo) ??
-      this.currentAcpMode ??
-      "default";
+      sessionAcpMode ?? (resumed ? null : (this.currentAcpMode ?? "default"));
     if (sessionInfo && this.model === null) {
       const options = Array.isArray(sessionInfo.configOptions)
         ? sessionInfo.configOptions
@@ -6278,6 +6310,7 @@ export class AgyTransport implements KernelSession {
       }
     }
     if (!("id" in message)) return null;
+    if (message.method === "tools/list") declareWanted(answer);
     this.noteMcpResult(server, message, answer, matchedCall);
     return answer;
   }

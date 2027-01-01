@@ -18,7 +18,7 @@ test("offline remote update verifies desktop uploads via streaming extract, reje
   const bytes = await new Bun.Archive(
     {
       ["package/vendor/" + triple + "/bin/codex"]: "#!/bin/sh\necho codex-cli " + version + "\n",
-      ["package/vendor/" + triple + "/codex-path/rg"]: "helper",
+      ["package/vendor/" + triple + "/codex-path/rg"]: "helper".repeat(100_000),
     },
     { compress: "gzip" },
   ).bytes();
@@ -68,7 +68,7 @@ test("offline remote update verifies desktop uploads via streaming extract, reje
   valid = true;
   expect((await run("update")).ok).toBe(true);
   expect((await plugin.checkHealth!(host)).version).toBe("codex-cli 0.179.0");
-  expect(existsSync(join(dir, "codex-cli", "codex-path", "rg"))).toBe(true);
+  expect(await Bun.file(join(dir, "codex-cli", "codex-path", "rg")).text()).toBe("helper".repeat(100_000));
   expect(readdirSync(cache)).toEqual([]);
 });
 

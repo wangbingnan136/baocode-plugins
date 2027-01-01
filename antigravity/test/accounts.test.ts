@@ -735,6 +735,37 @@ process.stdin.on("data", (chunk) => {
     await rt.stopAll();
   });
 
+  test("a request before initialization cannot pin the runtime to the working directory", async () => {
+    const seen: string[] = [];
+    const kernel = createAntigravityKernel({
+      createRuntime(ctx) {
+        seen.push(ctx.dataDir);
+        return { version: async () => "1.6.7", stopAll: async () => {} } as AgyRuntimeManager;
+      },
+    });
+    await expect(kernel.checkHealth!(makeFakeHost("  ").ctx)).rejects.toThrow("dataDir");
+    const host = makeFakeHost(makeTempDir()).ctx;
+    await kernel.initialize?.(host);
+    expect((await kernel.checkHealth!(host)).status).toBe("ready");
+    expect(seen).toEqual([host.dataDir]);
+    await kernel.shutdown?.();
+  });
+
+  test("refreshing an empty account list needs no installed CLI", async () => {
+    const root = makeTempDir();
+    const { ctx } = makeFakeHost(root);
+    ctx.env = { HOME: root, PATH: "" };
+    const rt = new AgyRuntimeManager(ctx, {
+      root, platform: "linux", arch: "x64", autoWarm: false, adoptLegacy: false,
+      systemCandidates: () => [], probeCredential: async () => null, readLocalCliCredential: async () => null,
+    });
+    try {
+      expect((await rt.refreshAccountQuota()).accounts).toEqual([]);
+    } finally {
+      await rt.stopAll();
+    }
+  });
+
   test("preserves existing accounts on different local CLI account: silent sync skips, explicit Sync adds new slot without overwriting", async () => {
     const dir = makeTempDir();
     const dataDir = path.join(dir, "data");

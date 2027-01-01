@@ -19,6 +19,7 @@ import {
   isLinuxPlatform,
   isMacPlatform,
   isWindowsPlatform,
+  killProcessBestEffort,
 } from "./release.ts";
 
 /** Outcome of synchronizing Antigravity OAuth credentials. */
@@ -162,16 +163,12 @@ export async function readMacOsKeychainAgyMetadata(opts?: {
   try {
     const proc = Bun.spawn(
       [bin, "find-generic-password", "-s", "gemini", "-a", "antigravity"],
-      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+      { detached: !isWindowsPlatform(), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Ignore.
-      }
+      killProcessBestEffort(proc, "SIGKILL");
     }, timeoutMs);
     timer.unref?.();
     try {

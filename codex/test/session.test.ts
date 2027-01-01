@@ -42,7 +42,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (id === 876 && !method) { finish(active); continue; }
   if (id == null) continue;
   switch (method) {
-    case "initialize": reply({}); break;
+    case "initialize":
+      if (process.env.OLD_CLI && params.capabilities.requiredHumanApproval) fail(-32602, "unknown field requiredHumanApproval");
+      else reply({});
+      break;
     case "model/list":
       if (process.env.FAIL_MODEL_LIST) { fail(-32601, "unsupported"); break; }
       if (process.env.MODEL_LIST_FAILURES) {
@@ -316,6 +319,52 @@ describe("Codex integrated session", () => {
     expect(events.some((e) => e.type === "itemCompleted" && e.id === "msg")).toBe(true);
     expect(events.some((e) => e.type === "textDelta" && e.id === "x")).toBe(false);
     expect(requests("turn/interrupt").map((r) => r.params.turnId)).toEqual(["wait"]);
+  });
+
+  test("older CLIs can reject the new handshake fields and still start once", async () => {
+    const { send, requests } = await make({}, false, { OLD_CLI: "1" });
+    await send("hello");
+    expect(requests("initialize").map((r) => r.params.capabilities)).toEqual([
+      { experimentalApi: true, requiredHumanApproval: true, requestAttestation: false },
+      { experimentalApi: true },
+    ]);
+    expect(requests("turn/start")).toHaveLength(1);
+  });
+
+  test("an explicit Agent selection wins over an old Plan permission", async () => {
+    const { send, requests } = await make({ settings: { mode: "agent" }, permissionMode: "plan" });
+    await send("implement");
+    expect(requests("initialize")[0].params.capabilities).toMatchObject({ requiredHumanApproval: true, requestAttestation: false });
+    expect(requests("turn/start")[0].params.sandboxPolicy.type).toBe("workspaceWrite");
+  });
+
+  test("a mode change while Plan starts is applied to the next turn", async () => {
+    const { session, send, requests, host } = await make({ permissionMode: "plan" }, false, { HOLD_START: "1" });
+    const first = send("wait");
+    await until(() => requests("turn/start").length === 1);
+    await session.select!("mode", "agent");
+    writeFileSync(host.env.TEST_LOG + ".ready", "");
+    await session.cancel!();
+    await first;
+    await send("implement");
+    expect(requests("turn/start")[1].params).toMatchObject({
+      sandboxPolicy: { type: "workspaceWrite" }, collaborationMode: { mode: "default" },
+    });
+  });
+
+  test("switching out of Plan sends the queued message in a new writable turn", async () => {
+    const { session, send, requests, events } = await make({ permissionMode: "plan" });
+    const first = send("draft");
+    await until(() => events.some((e) => e.type === "itemUpserted" && e.id === "partial"));
+    await session.select!("mode", "agent");
+    expect(await session.steer({ id: "extra", text: "implement" })).toBe(false);
+    const next = send("implement");
+    await session.sendQueuedNow!("implement");
+    await Promise.all([first, next]);
+    expect(requests("turn/steer")).toHaveLength(0);
+    expect(requests("turn/start")[1].params).toMatchObject({
+      sandboxPolicy: { type: "workspaceWrite" }, collaborationMode: { mode: "default" },
+    });
   });
 
   test("steers an active turn without starting a second one", async () => {
@@ -623,6 +672,8 @@ describe("Codex integrated session", () => {
     expect(redacted).not.toContain("xyz");
     expect(redacted).not.toContain("user@example.org");
     expect(redacted).toContain("u***@example.org");
+    expect(redactDiagnostics('{"BAOCODE_MCP_TOKEN_REMOTE":"private-value","access_token":"private-value"}'))
+      .not.toContain("private-value");
   });
 
   test("passes model_context_window from picker/autocompact/config and hot-reloads persisted threads on change", async () => {

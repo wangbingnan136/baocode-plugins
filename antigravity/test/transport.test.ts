@@ -38,6 +38,7 @@ import {
   resolveContainedBrainPath,
   stepOutputFilePath,
   subagentTranscriptFilePath,
+  transcriptArgMatches,
 } from "../src/subagent_watcher.ts";
 import type { AgyMcpServer } from "../src/mcp_servers.ts";
 import { SwarmWatcher } from "../src/swarm_watcher.ts";
@@ -3549,6 +3550,133 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(kernel.results).toHaveLength(1);
   });
 
+  test("priority: later recognizes background run_command and steers even when transcript.jsonl truncates CommandLine", async () => {
+    const sid = "agy-bg-truncated-cmd";
+    const logFile = join(root, "bg-truncated.log");
+    const longCommand = `python3 - <<'PY'\nimport os, pty\nmsg = "line1\\n\\"quoted\\""\n${"x".repeat(2400)}\nPY`;
+    const jsonEncoded = JSON.stringify(longCommand);
+    const truncatedArg = `${jsonEncoded.slice(0, 2048)}\n<truncated ${jsonEncoded.length - 2048} bytes>`;
+
+    // Unit checks on transcriptArgMatches across escape boundary cuts.
+    expect(transcriptArgMatches(longCommand, truncatedArg)).toBe(true);
+    expect(transcriptArgMatches("other command", truncatedArg)).toBe(false);
+    expect(
+      transcriptArgMatches('echo "a\\nb"', '"echo \\"a\\\n<truncated 4 bytes>'),
+    ).toBe(true);
+    expect(
+      transcriptArgMatches("prefix\\tail", '"prefix\\\\\n<truncated 5 bytes>'),
+    ).toBe(true);
+    expect(
+      transcriptArgMatches("hi\u001b[0m", '"hi\\u00\n<truncated 6 bytes>'),
+    ).toBe(true);
+    expect(
+      transcriptArgMatches("hi\\u001b", '"hi\\\\u00\n<truncated 3 bytes>'),
+    ).toBe(true);
+
+    const mainLog = join(brainDir, sid, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(mainLog), { recursive: true });
+    writeFileSync(
+      mainLog,
+      `${JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: truncatedArg } }],
+        truncated_fields: ["tool_calls"],
+      })}\n`,
+      "utf8",
+    );
+
+    const prompt1 = deferred<Record<string, unknown>>();
+    const runtime = new FakeRuntime(
+      () =>
+        new FakeAcpTransport(async (agent, method, params) => {
+          if (method === "session/prompt") {
+            const text = (params.prompt as Array<{ text: string }>).at(-1)!.text;
+            if (text === "first") {
+              agent.say(sid, {
+                sessionUpdate: "tool_call",
+                toolCallId: "bash_bg_trunc",
+                name: "run_command",
+                kind: "execute",
+                status: "in_progress",
+                rawInput: { CommandLine: longCommand },
+              });
+              appendFileSync(
+                mainLog,
+                `${JSON.stringify({
+                  step_index: 2,
+                  type: "GENERIC",
+                  status: "RUNNING",
+                  content: `Created At: 2026-12-29T14:33:22+08:00\nTool is running as a background task with task id: ${sid}/task-2255\nTask logs are available at: ${pathToFileURL(logFile).href}\n`,
+                })}\n`,
+                "utf8",
+              );
+              agent.say(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "(waiting for diagnostic task-2255)" },
+              });
+              appendFileSync(
+                mainLog,
+                `${JSON.stringify({
+                  step_index: 3,
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  content: "(waiting for diagnostic task-2255)",
+                })}\n`,
+                "utf8",
+              );
+              return prompt1.promise;
+            }
+            if (text === "stuck?") {
+              prompt1.resolve({ stopReason: "end_turn" });
+              agent.say(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Checking now" },
+              });
+              agent.say(sid, {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "bash_bg_trunc",
+                status: "completed",
+                content: [{ type: "content", content: { text: "bg done" } }],
+              });
+              return { stopReason: "end_turn" };
+            }
+          }
+          return defaultAgent("", { sessionId: sid })(agent, method, params);
+        }),
+      brainDir,
+    );
+
+    const { ctx, stream, onStream } = createHostAndSessionCtx({ root, cwd });
+    const transport = new AgyTransport(ctx, { runtime, brainDir, timings: FAST_TIMINGS });
+    const kernel = new KernelHarness(transport, stream, onStream);
+
+    const turn = kernel.send("first", { uuid: "u-trunc-1" });
+    await waitFor(() =>
+      stream.some(
+        (m) =>
+          m.type === "system" &&
+          m.subtype === "task_started" &&
+          m.task_type === "local_bash" &&
+          m.task_id === `${sid}/task-2255`,
+      ),
+    );
+    await waitFor(() =>
+      stream.some(
+        (m) =>
+          m.type === "assistant" &&
+          ((m.message as { content: Array<{ text?: string }> }).content[0]?.text ===
+            "(waiting for diagnostic task-2255)"),
+      ),
+    );
+
+    const later = kernel.send("stuck?", { uuid: "u-trunc-2", priority: "later" });
+    await Promise.all([turn, later]);
+
+    expect(runtime.started[0].requests.filter((r) => r.method === "session/prompt")).toHaveLength(2);
+    expect(kernel.results).toHaveLength(1);
+  });
+
   test("session_info_update names untitled session once, rename_session locks title, Auth error drops connection, session/set_model fallback", async () => {
     let starts = 0;
     const runtime = new FakeRuntime(() => {
@@ -6029,6 +6157,70 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   }
   const forkedAfter = (step: string) => ({ jetbrains: { air: { fork: { messageId: step } } } });
 
+  test("a resume without a reported mode selects Agent before the next prompt", async () => {
+    const rt = new FakeRuntime(forkingAgent([], []));
+    const { h, transport } = harnessOf(rt);
+    await h.send("one", { uuid: "u1" });
+    rt.started.at(-1)!.close(1);
+    await h.send("two", { uuid: "u2" });
+    const { requests } = rt.started.at(-1)!;
+    await transport.end();
+    expect(requests.filter((r) => ["session/resume", "session/set_mode", "session/prompt"].includes(r.method)))
+      .toMatchObject([{ method: "session/resume" }, { method: "session/set_mode", params: { modeId: "default" } }, { method: "session/prompt" }]);
+  });
+
+  test("an SSH project's tools are the model's from the first step, however the conversation is opened", async () => {
+    const url = "http://127.0.0.1:1/mcp";
+    const opened = async (...names: string[]) => {
+      const forks: Record<string, unknown>[] = [];
+      const rt = new FakeRuntime(forkingAgent([], forks));
+      const { h, transport } = harnessOf(rt, { mcpServers: names.map((name) => ({ name, type: "http" as const, url })) });
+      await h.send("one", { uuid: "u1" });
+      rt.started.at(-1)!.close(1);
+      await h.send("two", { uuid: "u2" });
+      await h.control("rewind_conversation", { target_message_uuid: "u2" });
+      await h.send("two again", { uuid: "u3" });
+      await transport.end();
+      expect(forks[0]).toMatchObject({ _meta: forkedAfter("step-1") });
+      return rt.started
+        .flatMap((agent) => agent.requests)
+        .filter((r) => /^session\/(new|resume|fork)$/.test(r.method))
+        .map((r) => [r.method.slice(8), (r.params._meta as { antigravity?: { eagerMcpServers?: string[] } })?.antigravity?.eagerMcpServers]);
+    };
+    expect(await opened("remote", "exa")).toEqual([["new", ["remote"]], ["resume", ["remote"]], ["fork", ["remote"]]]);
+    expect(await opened("exa")).toEqual([["new", undefined], ["resume", undefined], ["fork", undefined]]);
+  });
+
+  test("a tool the app wants at hand is so for agy, but not the one for pictures: agy has its own", async () => {
+    const wanted = { "anthropic/alwaysLoad": true };
+    const rt = new FakeRuntime(() => new FakeAcpTransport(defaultAgent()));
+    const { h, transport } = harnessOf(rt, {
+      sdkServers: ["baocode"],
+      onMcpCall: async (_, message) => ({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { tools: [{ name: "local_run", _meta: wanted }, { name: "generate_image", _meta: wanted }, { name: "browser_open" }] },
+      }),
+    });
+    await h.send("hi");
+    const [server] = rt.started[0]!.requests.find((r) => r.method === "session/new")!.params.mcpServers as {
+      url: string;
+      headers: { name: string; value: string }[];
+    }[];
+    const answer = await fetch(server!.url, {
+      method: "POST",
+      headers: server!.headers.map(({ name, value }): [string, string] => [name, value]),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const { result } = (await answer.json()) as { result: { tools: { name: string; _meta?: Record<string, unknown> }[] } };
+    expect(result.tools.map(({ name, _meta }) => [name, _meta?.["antigravity/alwaysLoad"]])).toEqual([
+      ["local_run", true],
+      ["generate_image", undefined],
+      ["browser_open", undefined],
+    ]);
+    await transport.end();
+  });
+
   test("going back forks agy's own session after the turn left, else tells it as text", async () => {
     const prompts: [string, string][] = [];
     const forks: Record<string, unknown>[] = [];
@@ -7110,11 +7302,15 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
 
   test("a paused goal is not re-armed until an explicit resume", async () => {
     const entry = { type: "attachment", uuid: "g", attachment: goalStatus("Wait", { paused: true, met: false }) };
-    const t = goalAgent(["OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
+    const t = goalAgent(["OK.", "OK.", "Done. <!-- GOAL_COMPLETE -->"], { initialChain: [entry] });
     await t.h.send("an unrelated question");
     expect(t.prompts[0]![1]).not.toContain("/goal Wait");
     await t.h.send("/goal pause");
     expect(t.prompts).toHaveLength(1);
+    // Claude Code goes by the last of them, and leaves alone what is over.
+    expect(t.told()).toEqual([goalStatus("Wait", { paused: true, met: false }), goalStatus("", DROPPED)]);
+    await t.h.send("another question");
+    expect(t.prompts.at(-1)![1]).not.toContain("/goal Wait");
     await t.h.send("/goal resume");
     expect(t.prompts.at(-1)![1]).toContain("/goal Wait");
     expect(t.told().at(-1)).toMatchObject({ condition: "Wait", met: true });
@@ -7309,6 +7505,34 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     };
   };
   const CRON = { name: "schedule", rawInput: { CronExpression: "*/5 * * * *", IsDaemon: true, Prompt: "ding" } };
+
+  test("two commands with the same truncated prefix never borrow each other's task ID", async () => {
+    const prefix = "echo " + "x".repeat(2042);
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method === "session/prompt") {
+        for (const suffix of ["A", "B"]) {
+          agent.say("agy-1", {
+            sessionUpdate: "tool_call", toolCallId: suffix, kind: "execute", name: "run_command",
+            status: "in_progress", rawInput: { CommandLine: prefix + suffix },
+          });
+        }
+        const command = { name: "run_command", args: { CommandLine: '"' + prefix + "\n<truncated 2 bytes>" } };
+        writeFileSync(log, [
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, tool_calls: [command, command] }),
+          ...[2, 3].map((n) => JSON.stringify({ type: "GENERIC", step_index: n, status: "RUNNING",
+            content: "background task with task id: agy-1/task-" + n })),
+        ].join("\n") + "\n");
+        agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: "A", status: "in_progress" });
+      }
+      return defaultAgent()(agent, method, params);
+    }), brainDir);
+    const { h, stream, transport } = harnessOf(rt);
+    await h.send("run both");
+    await transport.end();
+    expect(stream.filter((m) => m.subtype === "task_started")).toEqual([]);
+  });
 
   test("a standing schedule is a task of the conversation, not a step that failed", async () => {
     let calledOff = 0;
