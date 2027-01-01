@@ -12,7 +12,7 @@ export async function undecided(ctx: KernelSessionContext, task: Begin, chat: Be
   const inChat = (values: typeof settings) => {
     const { effort } = picked({ ...ctx, settings: values });
     if ((values.effort ?? ctx.effort) && !effort) throw Error("Gemini App 不支持该档位。请选择跟随 Gemini、低、中或高。");
-    return (!ctx.resume?.id && (values.mode === "plan" || Array.isArray(ctx.workspace?.tools))) ||
+    return (!ctx.resume?.id && (values.mode === "plan" || values.mode === "code" || Array.isArray(ctx.workspace?.tools))) ||
       useEditor(ctx.resume?.id, ctx.host.config?.newChatMode, effort);
   };
   const begin = (chatting: boolean, values: typeof settings) => (chatting ? chat : task)({

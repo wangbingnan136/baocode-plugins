@@ -133,3 +133,12 @@ test("unsupported effort never falls back to a native task or starts a new sessi
   await expect(Promise.resolve(session.send({ id: "no", text: "do it" }, {} as any))).rejects.toThrow("档位");
   expect(normal.log.some(line => line.includes("sends"))).toBe(false);
 });
+
+test("leaving plan for code after a local command retains host-controlled tools", async () => {
+  const f = begin({ settings: { mode: "plan" } });
+  const session = await f.made;
+  await session.send({ id: "view", text: "/context" }, {} as any);
+  await session.select!("mode", "code");
+  await session.send({ id: "turn", text: "inspect" }, {} as any);
+  expect(f.log).toEqual(['chat begins with {"mode":"plan"}', "chat sends /context", "chat takes mode code", "chat sends inspect"]);
+});
