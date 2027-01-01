@@ -242,6 +242,8 @@ export class CodexActivity {
       const message = text(params.message);
       // Said of every review, and told by its own event (see reviews.ts).
       if (/^Automatic approval review (?:approved|denied)\b/.test(message ?? "")) return true;
+      // Harmless advice on tidying the user's hooks, said again at every start: /warnings has it.
+      if (/^loading hooks from both .* prefer a single representation/.test(message ?? "")) return true;
       if (message) this.emit().notice(`warning:${++this.sequence}`, "warning", message);
       return true;
     }

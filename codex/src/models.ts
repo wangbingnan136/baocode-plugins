@@ -238,6 +238,18 @@ export async function listModels(client: CodexClient): Promise<CodexModelList> {
   };
 }
 
+/** A mark of the list config.toml has Codex take its models from (magpie gives it one), to tell a changed one by. */
+export function modelListMark(home: string | undefined): string | undefined {
+  try {
+    const config = Bun.TOML.parse(readFileSync(join(home!, "config.toml"), "utf8")) as { model_catalog_json: string };
+    const list = readFileSync(resolve(home!, config.model_catalog_json), "utf8");
+    JSON.parse(list); // Not one that is still being written.
+    return String(Bun.hash(list));
+  } catch {
+    return undefined; // Codex's own models.
+  }
+}
+
 const LAST_MODELS_FILE = "last-models.json";
 
 function lastModelsCachePath(

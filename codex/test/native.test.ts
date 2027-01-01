@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, until } from "./harness.ts";
@@ -114,8 +114,14 @@ request_max_retries = 0
 stream_max_retries = 0
 [analytics]
 enabled = false
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "true"
 `,
       );
+      // Hooks in both places: Codex advises against it at every start, which is not for the chat.
+      writeFileSync(join(home, "hooks.json"), `{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}`);
       const session = await create({ cwd, settings: { model: "gpt-5.5", mode: "ask" } });
       await session.send({ id: "one", text: "First" }, emit);
       const failures = () =>
@@ -146,6 +152,7 @@ enabled = false
         ponytail: { instructions: rule }, extra: { instructions: extra },
       } };
       const reopened = await create({ cwd, resume });
+      expect(await reopened.contextUsage!()).toMatchObject({ totalTokens: 131 });
       await reopened.prepare!(emit);
       expect(failures()).toEqual([]);
       const history = events.filter((e) => e.type === "historyPrepended").flatMap((e) => e.items);
@@ -328,8 +335,9 @@ test.skipIf(!binary)("native local commands change modes, inspect files and use 
     expect(sent).toHaveLength(2);
     await run("/plan off");
     await run("/presets set 2 Repeat this exact sentence.");
-    expect(await run("/presets")).toContain("Repeat this exact sentence.");
-    await run("/presets run 2");
+    // Kept as the terminal keeps its own.
+    expect(await Bun.file(join(dir, "home", "config.toml")).text()).toContain('[tui.presets.2]\ninput = "Repeat this exact sentence."');
+    expect(await run("/presets 2")).toContain("Repeat this exact sentence.");
     expect(sent).toHaveLength(3);
     await run("/presets remove 2");
     const count = sent.length;
@@ -368,8 +376,12 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
   const { host, emit, events, session, cards, texts, stop } = await played(async ({ input }) => {
     const text = input.flatMap((item) => (Array.isArray(item.content) ? item.content.map((c) => c.text ?? "") : [])).join("\n");
     const did = (tool: string) => input.some((item) => item.name === tool);
-    if (did("update_goal")) return say("All of it");
-    if (text.includes("Which colour?\nRed")) return call("goals", "update_goal", { status: "complete" });
+    const met = call("goals", "update_goal", { status: "complete" });
+    const claims = input.filter((item) => item.name === "update_goal").length;
+    // Set going again after the first, it is told to take that as unproven, and says so once more.
+    if (claims === 1 && /source="goal"[^]*treat completion as unproven/.test(input.at(-1)?.content?.[0]?.text ?? "")) return met;
+    if (claims) return say(claims === 1 ? "All of it" : "Checked, all of it");
+    if (text.includes("Which colour?\nRed")) return met;
     if (did("request_user_input_async")) // At work as the answer comes.
       await until(() => events.some((e) => e.type === "interactionResolved"), 9000);
     else if (text.includes('source="goal"')) return asks;
@@ -385,9 +397,11 @@ test.skipIf(!binary)("native goals and questions: Codex goes on by itself, and h
     expect(events.filter((e) => e.type === "turnEnded")).toMatchObject([{ turnId: "goal", interrupted: false }]);
     expect(goal).toMatchObject([
       { condition: "Do all of it", met: false, sentinel: true },
+      { condition: "Do all of it", met: false, reason: expect.stringContaining("began round 2") },
+      { condition: "Do all of it", met: false, reason: expect.stringContaining("checking all of it once more") },
       { condition: "Do all of it", met: true },
     ]);
-    expect([texts()[0], texts().at(-1)]).toEqual(["Half of it", "All of it"]);
+    expect([texts()[0], ...texts().slice(-2)]).toEqual(["Half of it", "All of it", "Checked, all of it"]);
   } finally {
     await stop();
   }
@@ -427,6 +441,38 @@ test.skipIf(!binary)("native approvals: a yes that lasts, and Codex's own review
     await session.send({ id: "t4", text: "make two" }, emit);
     expect([made("one"), made("two"), cards().length]).toEqual([true, true, 1]);
     expect(await Bun.file(join(home, "rules/default.rules")).text()).toContain('prefix_rule(pattern=["touch"], decision="allow")');
+  } finally {
+    await stop();
+  }
+}, 45_000);
+
+test.skipIf(!binary)("native models: one added to the user's list meanwhile can be a subagent's", async () => {
+  const asked: Body[] = [];
+  const { home, emit, session, stop } = await played((body) => {
+    asked.push(body);
+    const text = JSON.stringify(body.input);
+    if (body.model === "main" && text.includes("Have it helped") && !text.includes("spawn_agent")) {
+      return call("multi_agent_v1", "spawn_agent", { message: "Help", model: "added" });
+    }
+    return say("Done");
+  });
+  const list = join(home, "models.json");
+  const give = (...slugs: string[]) => writeFileSync(list, JSON.stringify({ models: slugs.map((slug, i) => ({
+    slug, display_name: slug, priority: i, visibility: "list", supported_in_api: true, supported_reasoning_levels: [],
+    shell_type: "shell_command", base_instructions: "Help.", support_verbosity: false, experimental_supported_tools: [],
+    truncation_policy: { mode: "tokens", limit: 10_000 }, multi_agent_version: "v1",
+  })) }));
+  try {
+    const config = join(home, "config.toml");
+    const settings = readFileSync(config, "utf8").replace("gpt-6.3-astra", "main");
+    writeFileSync(config, `model_catalog_json = ${JSON.stringify(list)}\n${settings}`);
+    await session.select!("model", "main");
+    give("main", "other");
+    await session.send({ id: "one", text: "First" }, emit);
+    give("main", "added");
+    await session.send({ id: "two", text: "Have it helped" }, emit);
+    await until(() => asked.some((body) => body.model === "added"), 5000);
+    expect(JSON.stringify(asked.findLast((body) => body.model === "main")!.input)).toContain("First");
   } finally {
     await stop();
   }

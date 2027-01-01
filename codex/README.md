@@ -47,7 +47,7 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   `/diff` reads staged and unstaged Git changes and lists untracked names locally.
   `/init` prompts the model. `/new [name]` (`/clear`) switches to a fresh thread.
 - `/help` lists commands. `/plan [task]` sets plan mode. `/plan off` returns to
-  the previous mode. `/model`, `/effort`, `/fast`, `/permissions`, `/usage`,
+  the previous mode. `/model [id] [--reasoning=<level>] [--speed=<tier>]`, `/effort`, `/fast`, `/permissions`, `/usage`,
   `/apps`, `/mcp`, `/hooks`, `/plugins` and `/memories` query the current session
   or the CLI. Some app, marketplace and account operations require a signed-in
   account. `/usage reset` can consume a credit only after explicit confirmation.
@@ -55,16 +55,28 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   `/fork` creates a copy. `/export` saves conversation text under the plugin's
   private data folder. `/cd` stays inside the original project. `/worktree` lists
   existing trees and `/worktree new confirm` creates a detached checkout of HEAD.
-- `/btw` and `/recap` use a separate model sample. `/presets` manages numbered
-  plain-text prompts. `/voice` lists voices. Live capture and playback require
-  a compatible host with explicit microphone consent.
+- `/btw` and `/recap` use a separate model sample. `/voice` lists voices. Live
+  capture and playback require a compatible host with explicit microphone consent.
+- `/presets` puts up a card of the prompts and commands you use often. Pick one to run
+  it, write a new one there, save the model settings in use, edit or delete. They are the
+  terminal's own (`[tui.presets.0–9]` of `config.toml`), so both have the same ones.
+  `/presets 3` runs one at once, `/presets set 3 <text>` takes several lines. Codex opens
+  no conversation with a preset it cannot read, so one is checked first, read back once
+  written, and taken out again if that fails.
 - `!command` runs a command and tells the model what it printed.
   Plan mode uses native collaboration settings. Completed plans appear as
   actionable cards in compatible shared chats. Older hosts receive plain text.
 - Set a goal with `/goal <objective>` or `/goal --budget <tokens> <objective>`.
   Use `/goal edit` to revise and pause it. Use `/goal`, `/goal pause`, `/goal resume`
   and `/goal clear` as in the CLI. Codex goes on turn after turn by itself until the goal
-  is complete or blocked, or a usage limit is reached; in the chat that is one turn.
+  is complete or blocked, or a usage limit is reached; in the chat that is one turn, and
+  the goal panel says why it went on. The first time Codex calls the goal met, it is sent
+  round once more to check all of it against what is there; met again, the goal is over.
+  Stopping it pauses the goal, as in the terminal. One set while another agent had the
+  conversation waits, paused, for `/goal resume`. Claude Code knows no pause: it leaves a
+  paused goal alone, and it is there again back on Codex.
+- Pick `Persistent` as the reasoning effort for a model that lists it (GPT-6.3 Astra):
+  Codex then works on one task for up to a day. It is the terminal's `/persistent`.
 - Approve a command, a host or an MCP tool for good where Codex offers that: it keeps
   the rule itself (`rules/default.rules`, `config.toml`). With `Approve for me` Codex
   reviews what it would ask. What it turns down is told with its reason, and `/approve`
@@ -85,9 +97,12 @@ Sandbox and approval policies are controlled directly by BaoCode's chat mode and
   Both `config.toml` and `.mcp.json` stay intact. Active turns, background
   tasks, ephemeral threads, SDK tools and the remote bridge remain protected.
 - Display account and quota information when available, context size, token
-  counts and rate-limit resets. API-key and custom-provider sessions can lack
-  subscription quotas. Title and commit-message helpers use ephemeral,
-  isolated threads and decline requests for tools or privileges.
+  counts and rate-limit resets. Codex tells how full a context is only once it
+  takes the thread up again, so the plugin keeps the last figure of each thread
+  in its data folder: a reopened chat shows it before its first message. API-key
+  and custom-provider sessions can lack subscription quotas. Title and
+  commit-message helpers use ephemeral, isolated threads and decline requests
+  for tools or privileges.
 
 Some RPCs depend on the installed CLI version and its experimental API. Older
 servers may omit background tasks or reject isolated auxiliary requests.
@@ -106,12 +121,13 @@ DioCode 0.8.0 or later. What differs from BaoCode's plugin, held by `test/diocod
 - **The app says who approves, in every turn.** Codex keeps the reviewer to a thread, and takes `auto_review` by itself with some accounts: what is picked in the app holds, not `approvals_reviewer` in `config.toml`.
 - **A stopped turn asks nothing more.** Its late approval requests are refused, not shown in the next turn.
 - **Codex goes with what it started.** Closing a session, or a version check that hangs, ends the whole process group.
-- **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills and plugins are links to the user's:
+- **Conversations can be kept apart from the Codex app's** (`separateThreads`, `src/separate.ts`). The app lists every conversation in `~/.codex`, whoever started it. With the switch on, new ones run with `CODEX_HOME` at `codex-home` in the plugin's data folder, where `config.toml`, the login, `AGENTS.md`, hooks, rules, skills, plugins and magpie's list of models are links to the user's:
   - A conversation goes on where it is kept, whatever the switch says by then. Turned off again, those of the plugin's folder stay in the list.
   - Memories are each folder's own.
   - A relative path in `config.toml` is not found from there: write it in full.
   - Uninstalling the plugin together with its data deletes these conversations.
   - Windows allows the links only in Developer Mode.
+- **A list of models changed in magpie is there with the next message.** Codex reads the file of `model_catalog_json` once, as it starts, and refuses a subagent on a model added since. Here a new Codex then takes the conversation up, unless a command still runs in its background: that waits.
 - **Add-ons: what the user has switched on in the app for Codex too** (the setting `addons`, `src/addons.ts`; see the repository's README). Nothing is written into `CODEX_HOME`:
   - Hooks (RTK's) are given on the command line. Codex runs a hook only once it is trusted, so `hooks/list` is asked for the fingerprint of these, and `thread/start` and `thread/resume` say they are trusted, for that conversation. `--dangerously-bypass-hook-trust` would run every hook the user has not looked at as well. What is trusted by then is said again, as this takes the place of what the command line says of it.
   - Codex receives add-on instructions through its application context on new and resumed chats. Older CLIs get the instructions with the initial prompt and a one-time reminder for newly enabled add-ons when a chat resumes. For those CLIs, the plugin keeps fingerprints in its data folder to avoid repeating the reminder.

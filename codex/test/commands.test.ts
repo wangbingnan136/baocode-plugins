@@ -142,6 +142,26 @@ describe("the CLI's own commands", () => {
   });
 });
 
+test("Codex's advice on where to keep hooks, said at every start, is left to /warnings", async () => {
+  const { create, emit, events } = fixture(`
+    if (method === "thread/resume" || method === "thread/start") {
+      const warning = (message) => ({ method: "warning", params: { threadId, message } });
+      const said = [{ id, result: { thread: { id: threadId } } }, warning("Heads up"),
+        warning("loading hooks from both /h/hooks.json and /h/config.toml; prefer a single representation for this layer")];
+      process.stdout.write(said.map((m) => JSON.stringify(m) + "\\n").join("")); continue;
+    }
+  `);
+  const notices = () => events.flatMap((e) => (e.type === "itemUpserted" && e.item.t === "notice" ? [e.item.text] : []));
+  for (const resume of [undefined, { id: "saved", title: "chat", cwd: "/tmp", updatedAt: 0 }]) {
+    events.length = 0;
+    const session = await create({ sessionId: "shared", resume });
+    await session.send({ id: "a", text: "hello" }, emit);
+    expect(notices()).toEqual(["Heads up"]);
+    await session.send({ id: "b", text: "/warnings" }, emit);
+    expect(notices().at(-1)).toContain("prefer a single representation");
+  }
+});
+
 test("leaving a plan restores Ask mode instead of increasing permissions", async () => {
   const { type, asked } = await chat({ settings: { mode: "ask" } });
   for (const text of ["/plan", "/plan", "/plan off", "/plan off", "question"]) await type(text);
@@ -149,9 +169,17 @@ test("leaving a plan restores Ask mode instead of increasing permissions", async
 });
 
 test("all terminal menu entries stay out of ordinary model prompts", async () => {
-  const { type, toModel } = await chat();
-  const commands = "permissions ide config keymap vim setup-default-sandbox agents subagents apps plugins hooks clear rename archive delete copy diff exit experimental approve memories skills import feedback logout mcp mention model presets fast daybreak voice plan goal ps stop fork app side raw resume new quit status usage debug-config statusline title theme pets tui export recap cd pwd worktree daemon warnings btw pet cwd ultrafast clean skill approvals";
-  for (const name of commands.split(" ")) await type("/" + name);
+  const { type, toModel, events, session } = await chat();
+  const commands = "permissions ide config keymap vim setup-default-sandbox agents subagents apps plugins hooks clear rename archive delete copy diff exit experimental approve memories skills import feedback logout mcp mention model presets fast daybreak voice plan goal ps stop fork app side raw resume new quit status usage debug-config statusline title theme pets tui export recap cd pwd worktree daemon warnings btw pet cwd ultrafast persistent rc clean skill approvals";
+  for (const name of commands.split(" ")) {
+    const typed = type("/" + name);
+    if (name === "presets") {
+      const card = () => events.flatMap((e) => (e.type === "interactionRequested" ? [e.request.id] : []))[0];
+      await until(() => card() !== undefined);
+      await session.answer!(card()!, { type: "question", picks: [], skipped: true });
+    }
+    await typed;
+  }
   expect(toModel()).toEqual([]);
   await type("/plan Give me a plan");
   expect(toModel()).toEqual(["Give me a plan"]);

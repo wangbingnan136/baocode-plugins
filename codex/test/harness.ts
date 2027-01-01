@@ -128,7 +128,7 @@ for await (const line of console) {
   const frames = (method?: string) =>
     readFileSync(log, "utf8")
       .split("\n")
-      .filter(Boolean)
+      .slice(0, -1) // What comes after the last line break is still being written.
       .map((line) => JSON.parse(line))
       .filter((msg) => !method || msg.method === method);
   const create = async (options: Partial<KernelSessionContext> = {}) => {

@@ -1,4 +1,6 @@
 import { test, expect } from "bun:test";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fixture, until } from "./harness.ts";
 import plugin from "../src/index.ts";
 
@@ -68,6 +70,74 @@ test("shared chats and process releases never replay or rebill saved history", a
   expect(frames("thread/turns/list")).toHaveLength(0);
   expect(events.some((e) => e.type === "historyPrepended")).toBe(false);
 });
+
+test("a conversation opened again shows how full its context is at once, with no thread taken up and no message", async () => {
+  const { dir, create, emit, events, states, frames } = fixture(`
+    if (method==="turn/start") {
+      start(); event("thread/tokenUsage/updated",
+        {threadId,turnId,tokenUsage:{modelContextWindow:828400,last:{totalTokens:205856}}}); finish(); continue;
+    }
+  `);
+  const passing = await create({ persist: false });
+  await passing.send({ id: "aside", text: "hello" }, emit);
+  expect(existsSync(join(dir, "thread-context"))).toBe(false);
+  const first = await create({ sessionId: "shared", settings: { context: "872k" } });
+  await first.send({ id: "a", text: "hello" }, emit);
+  await first.dispose!();
+  const open = async (id: string, context: string) => {
+    events.length = states.length = 0;
+    const session = await create({
+      sessionId: "shared", settings: { context }, resume: { id, title: "chat", cwd: "/tmp", updatedAt: 0 },
+    });
+    const { maxTokens, totalTokens } = (await session.contextUsage!())!;
+    return { maxTokens, totalTokens, told: events.flatMap((e) => (e.type === "usage" ? [e.usage] : [])), window: states[0].contextWindow };
+  };
+  const calls = frames().length;
+  expect(await open("primary", "872k")).toEqual({
+    maxTokens: 828_400, totalTokens: 205_856, told: [{ window: 828_400, used: 205_856 }], window: 828_400,
+  });
+  // Another size picked since: as full, of that one.
+  expect(await open("primary", "400k")).toMatchObject({ maxTokens: 400_000, totalTokens: 205_856 });
+  expect(await open("another", "872k")).toMatchObject({ maxTokens: 872_000, totalTokens: 0, told: [] });
+  expect(frames()).toHaveLength(calls);
+  // One half written as the computer went off.
+  for (const name of readdirSync(join(dir, "thread-context"))) writeFileSync(join(dir, "thread-context", name), '{"used":2058');
+  expect(await open("primary", "872k")).toMatchObject({ totalTokens: 0, told: [] });
+});
+
+for (const together of [true, false])
+  test(`what Codex says of the context as it takes a thread up is heard, before the answer to a message or with none, ${together ? "told with the reply" : "told a moment later"}`, async () => {
+    const { dir, create, emit, events } = fixture(`
+      const full = (turnId, last, total) => ({method:"thread/tokenUsage/updated",params:{threadId,turnId,
+        tokenUsage:{modelContextWindow:828400,last:{inputTokens:last,outputTokens:0,totalTokens:last},total:{inputTokens:total,outputTokens:0,totalTokens:total}}}});
+      if (method==="thread/resume") {
+        const other = full("its-turn", 7, 7); other.params.threadId = "a-subagent";
+        const said = [{id,result:{thread:{id:threadId}}}, other, full("earlier", 1000, 9000)].map((m) => JSON.stringify(m) + "\\n");
+        if (${together}) process.stdout.write(said.join(""));
+        else { process.stdout.write(said[0]); await Bun.sleep(30); process.stdout.write(said[1] + said[2]); }
+        continue;
+      }
+      if (method==="turn/start") {
+        start(); while (!await Bun.file(import.meta.dir + "/answer").exists()) await Bun.sleep(5);
+        send(full(turnId, 1500, 10500)); finish(); continue;
+      }
+    `);
+    const open = (id: string) => create({ sessionId: "shared", resume: { id, title: "chat", cwd: "/tmp", updatedAt: 0 } });
+    const s = await open("saved");
+    const sent = s.send({ id: "a", text: "hello" }, emit);
+    await until(() => events.some((e) => e.type === "usage"));
+    expect(events.some((e) => e.type === "turnEnded")).toBe(false);
+    expect(await s.contextUsage!()).toMatchObject({ totalTokens: 1000 });
+    writeFileSync(join(dir, "answer"), "");
+    await sent;
+    expect(await s.contextUsage!()).toMatchObject({ totalTokens: 1500 });
+    // What was used before is not this turn's.
+    expect(events.find((e) => e.type === "turnEnded")!.usage).toMatchObject({ inputTokens: 1500 });
+    const idle = await open("another");
+    await idle.prepare!(emit);
+    expect(await idle.contextUsage!()).toMatchObject({ totalTokens: 1000 });
+    expect(events.flatMap((e) => (e.type === "usage" ? [e.usage.used] : []))).toEqual([1000, 1500, 1000]);
+  });
 
 test("a failed native revert never sends a second mutation or removes an item", async () => {
   const { create, emit, events, frames } = fixture(`
