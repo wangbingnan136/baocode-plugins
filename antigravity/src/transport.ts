@@ -1756,6 +1756,19 @@ const HOST_REMOTE_MCP_TOOL_SUFFIXES = new Set([
   "task-stop",
 ]);
 
+/**
+ * Marks for agy the tools the app wants at the model's hand, as it marks them for Claude Code: declared, not read up on
+ * first. Not the one for pictures: signed in, agy draws with a tool of its own.
+ */
+function declareWanted(answer: Record<string, unknown> | null): void {
+  const { tools } = asRecord(answer?.result);
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    if (!isRecord(tool) || tool.name === "generate_image") continue;
+    const meta = asRecord(tool._meta);
+    if (meta["anthropic/alwaysLoad"] === true) tool._meta = { ...meta, "antigravity/alwaysLoad": true };
+  }
+}
+
 class TrackedCall {
   readonly claudeId: string;
   told = false;
@@ -5578,6 +5591,9 @@ export class AgyTransport implements KernelSession {
   private recordGoal(status: Record<string, unknown>, condition = goalOf(this.chain)?.condition): void {
     if (!condition) return;
     this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition, ...status } });
+    // Claude Code knows no pause, and would work toward the goal as it takes the conversation up. It goes by
+    // the last record, the app and the plugins by the last that names a goal.
+    if (status.paused) this.storeAppend({ type: "attachment", attachment: { type: "goal_status", condition: "", met: true, sentinel: true } });
     const text = `${status.met ? "Goal cleared" : status.paused ? "Goal paused" : "Goal active"}: ${condition}`;
     this.emitStream({
       type: "assistant",
@@ -5814,6 +5830,11 @@ export class AgyTransport implements KernelSession {
     if (this.directories.length > 0) {
       base.additionalDirectories = this.directories;
     }
+    // From 1.5.26 on agy's model reads up on a client's tool in a file before it calls it. An SSH project is worked
+    // on with these alone, so they are declared. No session keeps that: it is said whenever one is opened.
+    const declared = this.hostMcpServers.some((server) => server.name === "remote")
+      ? { antigravity: { eagerMcpServers: ["remote"] } }
+      : null;
 
     let resumed = false;
     let sessionInfo: Record<string, unknown> | null = null;
@@ -5825,8 +5846,13 @@ export class AgyTransport implements KernelSession {
             ...base,
             sessionId: this.agySession,
             // As agy has it (1.5.28 on), after the turn that step is of.
-            ...(this.forkAt
-              ? { _meta: { jetbrains: { air: { fork: { messageId: this.forkAt } } } } }
+            ...(declared || this.forkAt
+              ? {
+                  _meta: {
+                    ...declared,
+                    ...(this.forkAt ? { jetbrains: { air: { fork: { messageId: this.forkAt } } } } : {}),
+                  },
+                }
               : {}),
           },
           { timeoutMs: 60_000 },
@@ -5863,6 +5889,7 @@ export class AgyTransport implements KernelSession {
           ...base,
           _meta: {
             antigravity: {
+              ...declared?.antigravity,
               systemPrompt: { append: this.appendedPrompt() },
             },
           },
@@ -6278,6 +6305,7 @@ export class AgyTransport implements KernelSession {
       }
     }
     if (!("id" in message)) return null;
+    if (message.method === "tools/list") declareWanted(answer);
     this.noteMcpResult(server, message, answer, matchedCall);
     return answer;
   }
