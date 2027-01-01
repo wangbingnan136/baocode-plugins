@@ -116,18 +116,29 @@ bun test
 
 The plugin folders keep their history from `kernels/plugins/` in baocode-dev/baocode. Upstream's changes are taken up to 2.0.15 (`845971ee`), where it dropped every plugin but Antigravity and Codex (`9bdd1e06`): a merge or a `git subtree split` of its `main` would delete the others here. Those two are taken since, Codex up to `6448d879` (its 0.2.10) and Antigravity up to `6a56f03b` (its 0.1.6 and twelve fixes after it).
 
-Both are upstream's own files with a few changes on them. Take a new version whole, as a commit of its own:
+We reviewed both plugins through [BaoCode v2.0.22](https://github.com/baocode-dev/baocode/releases/tag/v2.0.22) (`3042b49e`). The commits above remain the bases for whole-folder comparisons. The following fixes were adapted separately for DioCode.
+
+| Upstream change | What we use |
+| --- | --- |
+| `10f9f5a0`, `c4cf8c98` | Antigravity matches shortened commands, waits for a data directory and skips quota probes for an empty account list. |
+| `e8cc76a5` | Codex checks human and MCP approvals, serializes RPC writes, masks credentials in diagnostics and closes extracted executables before launch. |
+| `11202d3c`, `63ed67f1` | Both kernels clean up child processes and apply the selected mode when a conversation resumes or leaves Plan. |
+
+DioCode keeps the user's Codex home and its own scheduler. The released host supplies an older SDK, so process cleanup stays inside each independently installed plugin.
+
+To review a later release, set `tag` to its published tag and compare the files in a temporary directory.
 
 ```sh
-# in ../baocode
-git fetch upstream
-git log --oneline 6a56f03b..upstream/main -- kernels/plugins/antigravity
-# here
-rm -r antigravity
-git -C ../baocode archive upstream/main kernels/plugins/antigravity | tar -x --strip-components=2
+tag=v2.0.22
+git -C ../baocode fetch upstream "refs/tags/$tag:refs/tags/$tag"
+git -C ../baocode log --oneline "3042b49e..$tag" -- kernels/plugins
+review=$(mktemp -d)
+git -C ../baocode archive "$tag" kernels/plugins | tar -x -C "$review" --strip-components=2
+git diff --no-index antigravity "$review/antigravity"
+git diff --no-index codex "$review/codex"
 ```
 
-Then put DioCode's changes back, listed in each readme under "In DioCode": `git merge-file` with the version taken before as the base does most of it, and the plugin's tests with `health.test.ts` say what is missing. Raise the plugin's version, and the commits above to the last one taken.
+For a full import, commit the released folder separately, then restore the changes under "In DioCode" in each plugin README. Use `git merge-file` with the previous full import as the base. Run the plugin tests, `health.test.ts` and `smoke.test.ts`, bump the affected plugin versions and record the new base or individual fixes above.
 
 Upstream's `kernels/catalog.json` is not part of that; copy new entries into `catalog.json` by hand, with the `source` above.
 
