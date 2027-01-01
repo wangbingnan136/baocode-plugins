@@ -6157,6 +6157,18 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
   }
   const forkedAfter = (step: string) => ({ jetbrains: { air: { fork: { messageId: step } } } });
 
+  test("a resume without a reported mode selects Agent before the next prompt", async () => {
+    const rt = new FakeRuntime(forkingAgent([], []));
+    const { h, transport } = harnessOf(rt);
+    await h.send("one", { uuid: "u1" });
+    rt.started.at(-1)!.close(1);
+    await h.send("two", { uuid: "u2" });
+    const { requests } = rt.started.at(-1)!;
+    await transport.end();
+    expect(requests.filter((r) => ["session/resume", "session/set_mode", "session/prompt"].includes(r.method)))
+      .toMatchObject([{ method: "session/resume" }, { method: "session/set_mode", params: { modeId: "default" } }, { method: "session/prompt" }]);
+  });
+
   test("an SSH project's tools are the model's from the first step, however the conversation is opened", async () => {
     const url = "http://127.0.0.1:1/mcp";
     const opened = async (...names: string[]) => {
@@ -7493,6 +7505,34 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     };
   };
   const CRON = { name: "schedule", rawInput: { CronExpression: "*/5 * * * *", IsDaemon: true, Prompt: "ding" } };
+
+  test("two commands with the same truncated prefix never borrow each other's task ID", async () => {
+    const prefix = "echo " + "x".repeat(2042);
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), { recursive: true });
+    const rt = new FakeRuntime(() => new FakeAcpTransport(async (agent, method, params) => {
+      if (method === "session/prompt") {
+        for (const suffix of ["A", "B"]) {
+          agent.say("agy-1", {
+            sessionUpdate: "tool_call", toolCallId: suffix, kind: "execute", name: "run_command",
+            status: "in_progress", rawInput: { CommandLine: prefix + suffix },
+          });
+        }
+        const command = { name: "run_command", args: { CommandLine: '"' + prefix + "\n<truncated 2 bytes>" } };
+        writeFileSync(log, [
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, tool_calls: [command, command] }),
+          ...[2, 3].map((n) => JSON.stringify({ type: "GENERIC", step_index: n, status: "RUNNING",
+            content: "background task with task id: agy-1/task-" + n })),
+        ].join("\n") + "\n");
+        agent.say("agy-1", { sessionUpdate: "tool_call_update", toolCallId: "A", status: "in_progress" });
+      }
+      return defaultAgent()(agent, method, params);
+    }), brainDir);
+    const { h, stream, transport } = harnessOf(rt);
+    await h.send("run both");
+    await transport.end();
+    expect(stream.filter((m) => m.subtype === "task_started")).toEqual([]);
+  });
 
   test("a standing schedule is a task of the conversation, not a step that failed", async () => {
     let calledOff = 0;

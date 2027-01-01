@@ -41,6 +41,7 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
 - **agy goes with what it started.** Closing a session, a query that times out or a cancelled sign-in ends the whole process group.
 - **A newer sign-in on a remote host takes the older one's place**, also one that has not started its CLI yet.
 - **A session that fails to open leaves no CLI behind.**
+- **Resuming a session** applies the chosen mode before the first prompt even when agy omits the saved mode.
 - **A worker or command the agent stopped is told as stopped**, once, and only when the stop went through.
 - **An older agy reads the terminal's login too.** Upstream brings it over under the file names of agy 1.6; one such as 1.5.18, kept from before, knows only the first name and said it was signed out.
 - **The terminal's agy runs when the copy kept here is missing or older**, unless `preferSystemCli` says otherwise (not on Windows). Google turns old ones away: 1.5.18 got a 403 for every message.
@@ -67,6 +68,8 @@ DioCode 0.8.0 or later. The files are upstream's, with these changes, held by th
   process match for a single command, session cancellation for a lone task, or a
   task ID with `manage_task` when other work must continue. A request through the
   model can use quota. Without a completion event you can retry.
+  The plugin can match a long command from the prefix saved in agy's transcript.
+  When two running commands share that prefix, it waits for a clear task ID.
 - **Commands.** `/help`, `/diff`, `/context`, `/permissions`, `/model`, `/effort`,
   `/agents`, `/mcp`, `/tasks` and `/resume` use local data or the CLI. `/remote-control`
   reads status only. `/btw` asks an isolated side question. `/clear`, `/add-dir`,

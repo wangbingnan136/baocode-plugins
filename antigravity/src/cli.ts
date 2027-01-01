@@ -26,6 +26,7 @@ import {
   isLinuxPlatform,
   isMacPlatform,
   isWindowsPlatform,
+  killProcessBestEffort,
   toRecordEnv,
 } from "./release.ts";
 
@@ -1700,29 +1701,6 @@ function stopCli(proc: ReturnType<typeof Bun.spawn>): void {
     try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Already stopped. */ }
   }, 500);
   force.unref?.();
-}
-
-export function killProcessBestEffort(
-  proc: ReturnType<typeof Bun.spawn>,
-): void {
-  try {
-    if (isWindowsPlatform()) {
-      Bun.spawn(["taskkill", "/pid", String(proc.pid), "/T", "/F"], {
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-        windowsHide: true,
-      });
-    } else {
-      proc.kill("SIGTERM");
-    }
-  } catch {
-    try {
-      proc.kill();
-    } catch {
-      // Ignore already exited.
-    }
-  }
 }
 
 async function readLines(

@@ -86,6 +86,7 @@ import {
   MAIN_TRANSCRIPT_FALLBACK_TOOLS,
   MainTranscriptState,
   SubagentTranscriptWatch,
+  TRUNCATED_ARG_SUFFIX,
   decodeFileUri,
   extractSubagentConvIdFromText,
   formatBgTaskNotificationXml,
@@ -5015,6 +5016,11 @@ export class AgyTransport implements KernelSession {
           if (!AgyTransport.entryMatchesCall(entry, call)) continue;
           const tid = BG_TASK_ID_PATTERN.exec(entry.cleanContent)?.[1];
           if (!tid || (this.agyBgTaskIdToCall.get(tid) ?? call.claudeId) !== call.claudeId) continue;
+          if (agyTaskId && tid !== agyTaskId) continue;
+          // A shared prefix cannot tell us which command owns a log or can be stopped.
+          const cmd = entry.args.CommandLine ?? entry.args.command;
+          if (!agyTaskId && typeof cmd === "string" && TRUNCATED_ARG_SUFFIX.test(cmd) &&
+              running.some((other) => other !== call && AgyTransport.entryMatchesCall(entry, other))) continue;
           agyTaskId ??= tid;
           const rawLog = BG_TASK_LOG_PATTERN.exec(entry.cleanContent)?.[1];
           if (rawLog) logPath ??= decodeFileUri(rawLog);
@@ -5913,10 +5919,9 @@ export class AgyTransport implements KernelSession {
       this.toldBriefSig = briefSignature(this.currentBrief);
     }
 
+    const sessionAcpMode = AgyTransport.acpModeFromSession(sessionInfo);
     this.currentAcpMode =
-      AgyTransport.acpModeFromSession(sessionInfo) ??
-      this.currentAcpMode ??
-      "default";
+      sessionAcpMode ?? (resumed ? null : (this.currentAcpMode ?? "default"));
     if (sessionInfo && this.model === null) {
       const options = Array.isArray(sessionInfo.configOptions)
         ? sessionInfo.configOptions

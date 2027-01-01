@@ -1429,11 +1429,29 @@ function assertNoEscapingSymlinks(rootDir: string): void {
   walk(rootDir);
 }
 
+/** Only for children spawned in their own process group on POSIX. */
+export function killProcessBestEffort(proc: ReturnType<typeof Bun.spawn>, signal: "SIGTERM" | "SIGKILL" = "SIGTERM"): void {
+  if (proc.pid <= 1) return;
+  try {
+    if (!isWindowsPlatform()) {
+      process.kill(-proc.pid, signal);
+      return;
+    }
+    const killer = Bun.spawn(["taskkill", "/pid", String(proc.pid), "/T", "/F"], {
+      stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true, timeout: 4_000,
+    });
+    void killer.exited.then((code) => { if (code !== 0) proc.kill("SIGKILL"); }).catch(() => {});
+  } catch {
+    try { proc.kill(signal); } catch { /* Already gone. */ }
+  }
+}
+
 async function runSimpleCommand(
   cmd: string[],
   timeoutMs = 60_000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(cmd, {
+    detached: !isWindowsPlatform(),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -1444,11 +1462,7 @@ async function runSimpleCommand(
   if (timeoutMs > 0) {
     timer = setTimeout(() => {
       timedOut = true;
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Ignore.
-      }
+      killProcessBestEffort(proc, "SIGKILL");
     }, timeoutMs);
     timer.unref?.();
   }
@@ -1474,6 +1488,7 @@ async function runVersionCommand(
 ): Promise<string | null> {
   try {
     const proc = Bun.spawn([executable, "--version"], {
+      detached: !isWindowsPlatform(),
       env: { ...environment, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
       stdin: "ignore",
       stdout: "pipe",
@@ -1484,11 +1499,7 @@ async function runVersionCommand(
     let timedOut = false;
     timer = setTimeout(() => {
       timedOut = true;
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Ignore.
-      }
+      killProcessBestEffort(proc, "SIGKILL");
     }, timeoutMs);
     timer.unref?.();
     try {

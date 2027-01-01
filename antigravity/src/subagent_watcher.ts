@@ -117,7 +117,7 @@ export function decodeTranscriptArg(value: unknown): unknown {
   return value;
 }
 
-const TRUNCATED_ARG_SUFFIX = /\n<truncated \d+ bytes>$/;
+export const TRUNCATED_ARG_SUFFIX = /\n<truncated \d+ bytes>$/;
 
 /**
  * Decodes a truncated JSON string prefix (without its closing quote, after
