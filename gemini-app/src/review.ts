@@ -1,4 +1,4 @@
-import type { Dialog } from "./dialog";
+import type { Reviewer } from "./reviewer";
 import { verifiedReviewer } from "./model";
 
 export const selfCheck = "交付前请独立审查自己的方案。对每个关键承诺，尝试构造能让它失效的最小反例。逐项核查前提、执行顺序、失败后的恢复和边界条件。若承诺无法同时满足，明确指出并给出可执行的最小让步。只交修正后的最终方案，不展示推理过程。";
@@ -28,16 +28,15 @@ export function reviewPrompt(current: Draft, previous?: Draft, compact = false) 
   return [task, guard, JSON.stringify({ previous, current })].join("\n\n");
 }
 
-// The reviewer never enters the main chat, the coding parser or the colleague dispatcher.
+// The reviewer never enters the main task or the colleague dispatcher.
 export async function independentReview(
-  app: Pick<Dialog, "turn" | "reported" | "effort">, model: string, signal: AbortSignal, current: Draft, previous?: Draft, compact = false,
+  app: Reviewer, model: string, signal: AbortSignal, current: Draft, previous?: Draft, compact = false,
 ) {
   if (signal.aborted) return "";
   if (!current.question.trim() || !current.answer.trim() || current.question.length + current.answer.length > 48_000) return "";
   const text = reviewPrompt(current, previous, compact);
   if (text.length > 48_000) return "";
-  let answer = "";
-  const result = await app.turn(null, text, signal, part => { answer += part; }, true);
-  if (!result || signal.aborted || !verifiedReviewer(model, app)) return "";
-  return answer.trim();
+  const result = await app.turn(text, signal);
+  if (!result?.chat || signal.aborted || !verifiedReviewer(model, app)) return "";
+  return result.text.trim();
 }

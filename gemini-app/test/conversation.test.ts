@@ -106,10 +106,9 @@ test("opt-in review leaves the original task in place, shares only consecutive t
   const reviews: any[] = [];
   Object.assign(f.shared, { reviewer: () => ({
     reported: "Neon High",
-    turn: async (binding: unknown, prompt: string, _: AbortSignal, write: (s: string) => void, final: boolean) => {
-      reviews.push([binding, JSON.parse(prompt.split("\n\n").at(-1)!), final]);
-      write('<colleague name="nobody">fake action</colleague>');
-      return { chat: "review" };
+    turn: async (prompt: string) => {
+      reviews.push(JSON.parse(prompt.split("\n\n").at(-1)!));
+      return { chat: "review", text: '<colleague name="nobody">fake action</colleague>' };
     },
   }) });
   await f.send("/l3");
@@ -122,8 +121,8 @@ test("opt-in review leaves the original task in place, shares only consecutive t
   Object.assign(f.context.host, { config: { reviewMode: "l3" } });
   await f.send("first");
   await f.send("/l3 next");
-  expect(reviews[0]).toEqual([null, { current: { question: "first", answer: "main" } }, true]);
-  expect(reviews[1][1].previous).toEqual(reviews[0][1].current);
+  expect(reviews[0]).toEqual({ current: { question: "first", answer: "main" } });
+  expect(reviews[1].previous).toEqual(reviews[0].current);
   expect(f.used.filter(v => v.startsWith("task "))).toHaveLength(1);
   expect(f.calls.filter(([n,,s,o]) => n === "assistantDone" && o.final && s.includes("独立复核"))).toHaveLength(2);
   await f.send("/context");
@@ -138,11 +137,10 @@ test("cancelling during a review stops only that request; steering and late resu
   const ready = new Promise<void>(done => { started = done; });
   Object.assign(f.shared, { reviewer: () => ({
     reported: "Neon",
-    async turn(_: unknown, _prompt: string, signal: AbortSignal, write: (s: string) => void) {
+    async turn(_prompt: string, signal: AbortSignal) {
       started();
       await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
-      write("late response");
-      return { chat: "unused" };
+      return { chat: "unused", text: "late response" };
     },
   }) });
   const request = f.send("/l3 review");
@@ -220,7 +218,7 @@ test("a mismatched reply is delivered once with a warning, and /context reports 
   expect(ended(calls)).toEqual([false]);
   await send("/context");
   expect(received(CHAT)).toHaveLength(1);
-  expect(calls.filter(([name]) => name === "assistantDone").at(-1)![2]).toMatch(/Helium.*档位未确认/);
+  expect(calls.filter(([name]) => name === "assistantDone").at(-1)![2]).toMatch(/思考强度跟随 Gemini。\n最近回复标注为 Helium。$/);
 });
 
 test("turns compare to the model at submission, not a selection made while waiting", async () => {
@@ -234,11 +232,29 @@ test("turns compare to the model at submission, not a selection made while waiti
   expect(calls.filter(([name]) => name === "assistantDone").at(-1)![2]).toContain("Neon High");
 });
 
-test("initial task effort is never silently reported as applied", async () => {
-  const { calls, emit, app } = converse(async () => {});
-  new Conversation({ emit, settings: { model: "Neon", effort: "high" } } as any, { app } as any);
-  expect(calls.some(([name,,kind,body]) => name === "notice" && kind === "info" && body.includes("任务模式"))).toBe(true);
-  expect(calls.filter(([name]) => name === "state").at(-1)![1].effort.selected).toBe("default");
+test("legacy chat and effort settings cannot change a task or restore its controls", async () => {
+  const f = converse(async (db, _, _text, chat) => say(db, chat, "done"));
+  const ctx = { ...f.context, settings: { mode: "code", effort: "high", context: "786000" },
+    effort: "high", host: { config: { newChatMode: "code", allowCommands: true } } };
+  const task = new Conversation(ctx as any, f.shared as any);
+  task.select("effort", "medium", "Carbon");
+  await task.send({ id: "q", text: "/context" }, f.emit as any);
+  await task.send({ id: "t", text: "work" }, f.emit as any);
+  expect(f.used).toEqual(["task /project", "model Neon"]);
+  expect(f.calls.some(([n, state]) => n === "state" && (state.effort || state.mode))).toBe(false);
+  expect(f.calls.some(([n,,,s]) => n === "textDelta" && /786000.*\n.*跟随 Gemini/.test(s))).toBe(true);
+  expect(f.calls.filter(([n]) => n === "notice")).toEqual([]);
+  expect(() => f.restart("code-old-chat")).toThrow("新建任务");
+});
+
+test("removing chat does not give restricted projects or read-only plans native tools", async () => {
+  for (const restriction of [{ permissionMode: "plan" }, { settings: { mode: "plan" } }, { workspace: { tools: ["Read"] } }]) {
+    const f = converse(async (db, _, _text, chat) => say(db, chat, "unexpected"));
+    const task = new Conversation({ ...f.context, ...restriction } as any, f.shared as any);
+    await task.send({ id: "t", text: "restricted" }, f.emit as any);
+    expect(ended(f.calls)).toEqual([true]);
+    expect(f.used).toEqual([]);
+  }
 });
 
 test("a model mismatch cannot dispatch an errand from that reply", async () => {
@@ -494,11 +510,10 @@ test("L3 task uses the actual diff, asks before sharing and testing, repairs in 
   },undefined,folder);
   Object.assign(f.context.host,{config:{testArgv:'["node","check.js"]'}});
   const checked:string[]=[];
-  Object.assign(f.shared,{reviewer:()=>({reported:"Neon",async turn(_b:unknown,prompt:string,_s:unknown,write:(s:string)=>void){
+  Object.assign(f.shared,{reviewer:()=>({reported:"Neon",async turn(prompt:string){
     const patch=JSON.parse(prompt.split("\n\n").at(-1)!).changes[0];
     checked.push(patch.after);
-    write(checked.length===1?"FIX wrong value":"OK");
-    return {chat:"audit"+checked.length};
+    return {chat:"audit"+checked.length, text:checked.length===1?"FIX wrong value":"OK"};
   }})});
   const permissions:any[]=[];
   const respond=setInterval(()=>{
@@ -526,8 +541,8 @@ test("when a repair touches another file the task cannot approve it for review o
     writeFileSync(path,"added\n");
     db.change(id,[[3,"answer"],goal(1),step,file(path),finished]);
   },undefined,folder);
-  Object.assign(f.shared,{reviewer:()=>({reported:"Neon",turn:async(_b:unknown,_t:string,_s:AbortSignal,write:(s:string)=>void)=>{
-    write(n===1?"FIX wrong":"OK");return {chat:"r"+n};
+  Object.assign(f.shared,{reviewer:()=>({reported:"Neon",turn:async()=>{
+    return {chat:"r"+n,text:n===1?"FIX wrong":"OK"};
   }})});
   const requests=new Set<any>();
   const timer=setInterval(()=>{
@@ -688,6 +703,155 @@ test("goes on where it was when Gemini numbers the messages anew", async () => {
 
   expect(shown(calls)).toEqual([{ t: "assistant", text: "第一句。\n第二句。", final: true }]);
 }, 2000);
+
+const askFruit = (prompt: string): Fields => {
+  const q: Fields = [[1, prompt], [2, [[1, "苹果"], [2, "苹果"]]], [2, [[1, "香蕉"], [2, "香蕉"]]], [3, 1]];
+  return [[19, [[1, [[24, [[1, [[151, [[1, q]]]]]]]]]]], call("ask", "client", "ask_question", "选水果"), goal(2), finished];
+};
+
+test("a real question waits even under full access, and only its matching answer is applied once", async () => {
+  const f = converse(async db => { db.add(CHAT, false, askFruit("想要哪种水果？")); });
+  Object.assign(f.context, { permissionMode: "bypassPermissions" });
+  const requests = () => f.calls.filter(([n]) => n === "interactionRequested").map(([, q]) => q);
+  const picks: string[][][] = [];
+  Object.assign(f.app, { answerQuestions: async (id: string, questions: any[], answer: string[][], current: () => boolean) => {
+    expect(id).toBe(CHAT);
+    expect(questions[0].prompt).toBe("想要哪种水果？");
+    expect(current()).toBe(true);
+    picks.push(answer);
+    return true;
+  } });
+  const sending = f.send("choose");
+  try {
+    while (!requests().length) await Bun.sleep(10);
+    const [req] = requests();
+    expect(req.type).toBe("question");
+    expect(req.questions[0].options.map((o: any) => o.label)).toEqual(["苹果", "香蕉"]);
+    f.conversation.answer(req.id, { type: "approval", decision: "allowAlways" });
+    f.conversation.answer("old", { type: "question", picks: [["苹果"]] });
+    await Bun.sleep(120);
+    expect(picks).toEqual([]);
+    f.conversation.answer(req.id, { type: "question", picks: [["香蕉"]] });
+    f.conversation.answer(req.id, { type: "question", picks: [["苹果"]] });
+    await Bun.sleep(180);
+    expect(picks).toEqual([[["香蕉"]]]);
+    expect(f.calls).toContainEqual(["interactionResolved", req.id]);
+    expect(f.used.some(s => s.startsWith("answer"))).toBe(false);
+  } finally { await f.conversation.cancel(); await sending; }
+});
+
+test("refreshing a waiting question keeps its answer, but replacing the question invalidates it", async () => {
+  let refresh!: (text: string) => void;
+  const f = converse(async db => {
+    const row = db.add(CHAT, false, askFruit("水果？"));
+    refresh = text => db.change(row, askFruit(text));
+  });
+  const checks: boolean[] = [];
+  Object.assign(f.app, { answerQuestions: async (_id: string, _q: unknown, _a: unknown, current: () => boolean) => {
+    refresh("水果？");
+    checks.push(current());
+    refresh("换一个？");
+    checks.push(current());
+    return false;
+  } });
+  const requests = () => f.calls.filter(([n]) => n === "interactionRequested").map(([, req]) => req);
+  const sending = f.send("choose");
+  try {
+    while (!requests().length) await Bun.sleep(10);
+    const id = requests()[0].id;
+    refresh("水果？");
+    f.conversation.answer(id, { type: "question", picks: [["苹果"]] });
+    for (let n = 0; n < 100 && requests().length < 2; n++) await Bun.sleep(10);
+    expect(checks).toEqual([true, false]);
+    expect(requests().map(r => r.questions[0].prompt)).toEqual(["水果？", "换一个？"]);
+    expect(requests()[1].id).not.toBe(id);
+  } finally { await f.conversation.cancel(); await sending; }
+});
+
+test("a skipped question never clicks any control and an unknown card never asks for approval", async () => {
+  for (const skip of [false, true]) {
+    const f = converse(async db => { db.add(CHAT, false, skip ? askFruit("选哪个？") :
+      [[19, [[1, [[24, [[1, [[999, []]]]]]]]]], goal(2), finished]); });
+    const sending = f.send("question");
+    if (skip) {
+      while (!f.calls.some(([n]) => n === "interactionRequested")) await Bun.sleep(10);
+      const req = f.calls.find(([n]) => n === "interactionRequested")![1];
+      f.conversation.answer(req.id, { type: "question", picks: [], skipped: true });
+    }
+    await sending;
+    expect(f.calls.filter(([n]) => n === "interactionRequested")).toHaveLength(skip ? 1 : 0);
+    expect(f.used).toEqual(["task /project", "model Neon"]);
+    expect(f.calls.some(([n,,,text]) => n === "notice" && text.includes("Mac"))).toBe(true);
+  }
+});
+
+test("cancelling a question leaves it unanswered and does not wedge the next turn after a Mac answer", async () => {
+  let finish!: () => void;
+  const f = converse(async (db, _, text, chat) => {
+    if (text === "continue") return say(db, chat, "resumed");
+    db.add(chat, false, askFruit("水果？"));
+    finish = () => { db.add(chat, true, [[3, "苹果"], [37, 1]]); say(db, chat, "ok"); };
+  });
+  f.app.stop = async () => { throw Error("no stop button on a question"); };
+  const turn = f.send("begin");
+  while (!f.calls.some(([n]) => n === "interactionRequested")) await Bun.sleep(10);
+  await f.conversation.cancel();
+  await turn;
+  expect(f.calls.filter(([n]) => n === "interactionResolved")).toHaveLength(1);
+  await f.send("too soon");
+  expect(f.received(CHAT)).toHaveLength(1);
+  expect(f.calls.some(([n,,,msg]) => n === "notice" && msg.includes("Mac 上回答"))).toBe(true);
+  expect(ended(f.calls).at(-1)).toBe(true);
+  finish();
+  await f.send("continue");
+  expect(f.received(CHAT).slice(1)).toEqual(["苹果", "continue"]);
+  expect(ended(f.calls)).toEqual([true, true, false]);
+});
+
+test("stopping while another window operation is queued never clicks Stop on a question", async () => {
+  const f = converse(async db => { db.add(CHAT, false, askFruit("水果？")); });
+  const sending = f.send("choose");
+  while (!f.calls.some(([n]) => n === "interactionRequested")) await Bun.sleep(10);
+  let release!: () => void;
+  const held = f.app.exclusive(() => new Promise<void>(resolve => { release = resolve; }));
+  const stopping = f.conversation.cancel();
+  await sending;
+  release();
+  await Promise.all([held, stopping]);
+  expect(f.used).toEqual(["task /project", "model Neon"]);
+  expect(f.calls.filter(([n]) => n === "interactionResolved")).toHaveLength(1);
+});
+
+test("answering on the Mac while a question is open withdraws the card and ignores a late answer", async () => {
+  let finish!: () => void;
+  const f = converse(async (db, _, text, chat) => {
+    db.add(chat, false, askFruit("水果？"));
+    finish = () => { db.add(chat, true, [[3, "苹果"], [37, 1]]); say(db, chat, "ok"); };
+  });
+  const turn = f.send("choose");
+  while (!f.calls.some(([n]) => n === "interactionRequested")) await Bun.sleep(10);
+  const req = f.calls.find(([n]) => n === "interactionRequested")![1];
+  finish();
+  f.conversation.answer(req.id, { type: "question", picks: [["香蕉"]] });
+  await turn;
+  expect(f.calls.filter(([n]) => n === "interactionResolved")).toEqual([["interactionResolved", req.id]]);
+  expect(f.used).toEqual(["task /project", "model Neon"]);
+  expect(ended(f.calls)).toEqual([false]);
+});
+
+test("named folder details stay visible and never become a shell permission", async () => {
+  const permission: Fields = [[2, "关联文件夹"], [3, "允许访问"], [7, [[1,"允许"]]], [9, [[1,"跳过"]]],
+    [12, [[2,"文件夹"],[3,"/work/a"]]], [12, [[2,"文件夹"],[3,"/work/b"]]]];
+  const f = converse(async db => {
+    db.add(CHAT, false, [[19, [[1, [[24, [[1, [[154, permission]]]]]]]]], call("folders", "client", "connect_folders", "申请文件夹"), goal(2), finished]);
+  });
+  const sending = f.send("inspect");
+  try {
+    while (!f.calls.some(([n]) => n === "interactionRequested")) await Bun.sleep(10);
+    const req = f.calls.find(([n]) => n === "interactionRequested")![1];
+    expect(req.preview).toEqual({ type: "text", text: "允许访问\n\n文件夹：/work/a\n\n文件夹：/work/b" });
+  } finally { await f.conversation.cancel(); await sending; }
+});
 
 test("asks the user for leave, passes the answer on, and waits for what follows", async () => {
   const warning = "可能会犯错。查看风险。";

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { KernelSessionContext, KernelTurn, SessionEmitter } from "@baocode/kernel-sdk";
+import type { InteractionAnswer, KernelSessionContext, KernelTurn, SessionEmitter } from "@baocode/kernel-sdk";
 
 import { sessionServers } from "./abilities";
 import { GeminiError } from "./app";
@@ -60,22 +60,21 @@ export class Conversation {
     private readonly ctx: KernelSessionContext,
     private readonly gemini: Gemini,
   ) {
-    this.plan = ctx.settings.mode === "plan";
+    if (ctx.resume?.id?.startsWith("code-")) {
+      throw new GeminiError("旧版对话编程记录已保留，不能作为原生任务继续。请新建任务。");
+    }
+    this.plan = ctx.settings.mode === "plan" || ctx.permissionMode === "plan";
     this.chat = new Chat(ctx, gemini, chatOf(ctx.resume?.id));
     this.model = ctx.model || ctx.settings.model || MODELS[0]!.id;
     if (!MODELS.some(m => m.id === this.model)) throw new GeminiError("请选择可用的 Gemini 模型。");
     this.contextSize = picked(ctx).contextSize ?? "default";
     ctx.emit.state({
-      mode: { options: [{ id: "agent", label: "任务" }, { id: "plan", label: "计划（只读）" }], selected: this.plan ? "plan" : "agent" },
       sessionId: this.chat.id, model: { options: MODELS, selected: this.model }, commands: [...contextCommands, ...reviewCommands,
         { name: "mcp", description: "列出当前任务在 Gemini 中可用的 MCP 服务" }],
       mcpServers: this.servers(),
       contextSize: { options: picker.defaultContexts, selected: this.contextSize },
-      effort: { options: picker.defaultEfforts, selected: "default" },
     });
     ctx.emit.health({ status: "ready" });
-    const effort = ctx.settings.effort ?? ctx.effort;
-    if (effort && effort !== "default") this.explainTaskEffort();
   }
 
   async send(turn: KernelTurn, emit: SessionEmitter): Promise<void> {
@@ -98,7 +97,7 @@ export class Conversation {
     try {
       const listMcp = !turn.images?.length && turn.text.trim() === "/mcp";
       if (!listMcp && (this.plan || Array.isArray(this.ctx.workspace?.tools)) && (turn.images?.length || !/^\/context(?:\s|$)/.test(turn.text.trim()))) {
-        throw new GeminiError("原任务无法限制 Gemini 自带的工具。请新开只读计划对话，或切回任务模式。");
+        throw new GeminiError("Gemini 原生任务无法强制只读或限制可用工具，未发送。请检查计划和工作区权限。");
       }
       const context: Awaited<ReturnType<typeof taskContext>> = listMcp
         ? { reply: this.servers().map(server => server.name).join("、") || "未检测到本次任务可用的 Gemini MCP 服务。" }
@@ -180,7 +179,7 @@ export class Conversation {
             this.reviewing = true;
             const result = await reviewLoop({
               question, model, signal, parallel: this.ctx.host.config?.parallelReview === true,
-              reviewer: () => gemini.reviewer(model),
+              reviewer: () => gemini.reviewer(model, this.ctx),
               snapshot: () => audit.snapshot(), current: () => audit.current(),
               test: audit.testRunner(),
               progress: message => emit.notice(`${turn.id}:audit`, "info", message),
@@ -200,8 +199,8 @@ export class Conversation {
           } else {
             this.reviewing = true;
             const draft = { question, answer: last.text };
-            emit.notice(`${turn.id}:review`, "info", "主答已完成，正在新 Gemini 对话中独立复核文字。");
-            const result = await independentReview(gemini.reviewer(model), model, signal, draft,
+            emit.notice(`${turn.id}:review`, "info", "主答已完成，正在独立的 Gemini 任务中复核文字。");
+            const result = await independentReview(gemini.reviewer(model, this.ctx), model, signal, draft,
               context.note ? undefined : previous, this.ctx.host.config?.compactReview === true)
               .catch(() => "");
             this.reviewing = false;
@@ -267,28 +266,22 @@ export class Conversation {
     await Promise.all(this.chats().map((chat) => chat.stop()));
   }
 
-  answer(id: string, answer: { type?: unknown; decision?: unknown }): void {
-    if (this.audit?.answer(id, answer.type === "approval" && answer.decision === "allowOnce")) return;
+  answer(id: string, answer: InteractionAnswer): void {
+    if (answer.type === "approval" && this.audit?.answer(id, answer.decision === "allowOnce")) return;
     for (const chat of this.chats()) chat.answer(id, answer);
   }
 
   select(kind: string, id: string, model?: string): void {
     if (kind === "mode") {
-      if (!["plan", "agent", "code"].includes(id)) throw new GeminiError("不支持的任务模式。");
-      this.plan = id === "plan";
+      if (id !== "agent" && id !== "plan") return;
+      this.plan = id === "plan" || this.ctx.permissionMode === "plan";
       if (this.plan && this.feed) void this.cancel().catch(() => {});
-      this.ctx.emit.state({ mode: { selected: this.plan ? "plan" : "agent" } });
-      return;
-    }
-    if (model && model !== this.model && kind !== "model") this.select("model", model);
-    if (kind === "effort") {
-      if (id !== "default") this.explainTaskEffort();
-      this.ctx.emit.state({ effort: { options: picker.defaultEfforts, selected: "default" } });
       return;
     }
     if (kind === "context" || kind === "contextSize") {
       const size = picked({ settings: { [kind]: id } }).contextSize;
       if (!size) throw new GeminiError("不支持的上下文阈值。");
+      if (model && model !== this.model) this.select("model", model);
       this.contextSize = size;
       this.ctx.emit.state({ contextSize: { options: picker.defaultContexts, selected: size } });
       return;
@@ -297,10 +290,6 @@ export class Conversation {
     if (!MODELS.some(m => m.id === id)) throw new GeminiError("请选择可用的 Gemini 模型。");
     this.model = id;
     this.ctx.emit.state({ model: { options: MODELS, selected: id } });
-  }
-
-  private explainTaskEffort() {
-    this.ctx.emit.notice("task-effort", "info", "这条对话是任务模式，中途换不了，思考强度跟随 Gemini。低、中、高属于对话模式，新开对话时生效。");
   }
 
   private chats(): Chat[] {

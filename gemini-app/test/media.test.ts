@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { GeminiApp } from "../src/app";
-import { Dialog } from "../src/dialog";
 import { collect, keep, match, type Media, show } from "../src/media";
 import { Message } from "../src/proto";
 import { mediaIn } from "../src/reply";
@@ -177,20 +176,10 @@ test("does not put Gemini away again when the user has gone to it meanwhile, unl
   expect(hidden).toBe(true);
 });
 
-test("chat mode gives a picture that comes without words, and its address where there is no folder for it", async () => {
-  for (const folder of ["/images", undefined]) {
-    const reply = new Message(encode([[19, [picture("https://p")]], [32, 2]]));
-    const store = { saved: () => [{ fromUser: true, message: { text: () => "Q" } }, { id: 1, version: 1, fromUser: false, message: reply }], close() {} };
-    const app = new Dialog(true, async () => store as any, folder);
-    Object.assign(app, {
-      exclusive: (work: () => Promise<unknown>) => work(), show: async () => {},
-      sendAndIdentify: async () => ({ chat: "c", previous: [], text: "Q" }),
-      savePictures: async (count: number, to: string) => Array.from({ length: count }, (_, index) => `${to}/${index}.png`),
-    });
-    const parts: string[] = [];
-    await app.turn(null, "Q", new AbortController().signal, (part) => parts.push(part));
-    expect(parts.join("")).toStartWith(folder ? "![图片 1](</images/0.png>)" : "[图片 1](https://p)\n\n以上链接");
-  }
+test("a task picture without words uses the saved file or the original link", () => {
+  const media = mediaIn(new Message(encode([[19, [picture("https://p")]], [32, 2]])));
+  expect(show(media, match(media, ["/images/0.png"], []), "图片")).toBe("![图片 1](</images/0.png>)");
+  expect(show(media, match(media, [], []), "图片")).toBe("[图片 1](https://p)");
   expect(existsSync("/images")).toBe(false);
 });
 

@@ -5,16 +5,14 @@ import { defineKernel, type KernelCapability, type KernelHostContext, type Plugi
 
 import { GeminiApp, GeminiError } from "./app";
 import type { Gemini } from "./chat";
-import { Dialog, openLiveStore } from "./dialog";
 import { Conversation } from "./conversation";
-import { editorSession } from "./editor";
-import { picked, picker } from "./picker";
+import { picker } from "./picker";
+import { TaskReviewer } from "./reviewer";
 import { loadKey } from "./key";
 import { quotaOf } from "./quota";
 import { findStore, Store } from "./store";
-import { undecided } from "./undecided";
 
-const CAPABILITIES: KernelCapability[] = ["model", "mode", "effort", "contextSize", "commands", "context", "usage", "images", "watchEdits", "mcp", "subagents", "quota"];
+const CAPABILITIES: KernelCapability[] = ["model", "contextSize", "commands", "context", "usage", "images", "watchEdits", "mcp", "subagents", "quota"];
 
 /** Gemini's limits when the user last asked. */
 let quota: PluginQuotaSnapshot = { groups: [] };
@@ -31,11 +29,7 @@ function connect(host: KernelHostContext): Gemini {
   let opened: { file: string; store: Promise<Store> } | undefined;
   return {
     app,
-    reviewer(model) {
-      const reviewer = new Dialog(true, () => openLiveStore(host.pluginDataDir));
-      reviewer.model = model;
-      return reviewer;
-    },
+    reviewer(model, ctx) { return new TaskReviewer(ctx, this, model); },
     // Gemini keeps each account's tasks under the name its chats go by.
     backup: (chat) => join(homedir(), ".gemini/tasks/users", basename(dirname(findStore() ?? "")), chat, "backup"),
     async store() {
@@ -88,11 +82,7 @@ export default defineKernel({
     if (process.platform !== "darwin" || ctx.hostInfo.isRemote) {
       throw new GeminiError("Gemini App 仅支持本机 Mac。");
     }
-    const task = (now: typeof ctx) => {
-      // Chat mode has others.
-      now.emit.state({ capabilities: CAPABILITIES });
-      return new Conversation(now, gemini(now.host));
-    };
-    return undecided(ctx, task, (now) => editorSession(now, picked(now)));
+    ctx.emit.state({ capabilities: CAPABILITIES });
+    return new Conversation(ctx, gemini(ctx.host));
   },
 });

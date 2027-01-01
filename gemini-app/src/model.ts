@@ -12,10 +12,8 @@ export function nativeLabel(text: string): string | undefined {
   return match?.[2] ? model + " " + levels[match[2].toLowerCase()] : model;
 }
 
-/** Only the ordinary chat picker displays Low without a suffix. Saved replies have no such guarantee. */
-export function matchesPicker(value: string, model: string, effort?: string) {
-  const [current, level] = nativeLabel(value)?.split(" ") ?? [];
-  return current === model && (!effort || effort === "default" || (level?.toLowerCase() ?? "low") === effort);
+export function matchesPicker(value: string, model: string) {
+  return nativeLabel(value)?.split(" ")[0] === model;
 }
 
 /** Janus 1.159.5: display name (47) and optional English attribution (28). */
@@ -30,19 +28,16 @@ export function reportedModel(message: Message) {
 }
 
 export function reportText(label?: string, subject = "最近回复") {
-  if (!label) return `${subject}的模型和档位未确认。`;
-  if (label === "conflict") return `${subject}的模型标签不一致，模型和档位未确认。`;
-  return `${subject}标注为 ${label}${label.includes(" ") ? "" : "，档位未确认"}。`;
+  if (!label) return `${subject}的模型未确认。`;
+  if (label === "conflict") return `${subject}的模型标签不一致，模型未确认。`;
+  return `${subject}标注为 ${label}。`;
 }
 
-export function mismatch(requested: string, label?: string, effort?: string) {
-  if (!label) return false;
-  const [model, level] = label.split(" ");
-  return model !== requested || !!(level && effort && effort !== "default" && level.toLowerCase() !== effort);
+export function mismatch(requested: string, label?: string) {
+  return !!label && !matchesPicker(label, requested);
 }
 
 /** A second opinion counts only when Gemini identifies the requested reviewer. */
-export function verifiedReviewer(model: string, reply: { reported?: string; effort?: string }) {
-  const [name, level] = nativeLabel(reply.reported ?? "")?.split(" ") ?? [];
-  return name === model && (!reply.effort || reply.effort === "default" || level?.toLowerCase() === reply.effort);
+export function verifiedReviewer(model: string, reply: { reported?: string }) {
+  return matchesPicker(reply.reported ?? "", model);
 }

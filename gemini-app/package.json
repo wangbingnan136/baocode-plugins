@@ -1,7 +1,7 @@
 {
   "name": "@baocode/kernel-gemini-app",
-  "version": "0.4.0",
-  "description": "Gemini on macOS with task mode and opt-in coding through chat",
+  "version": "0.5.1",
+  "description": "Native Gemini tasks on macOS",
   "type": "module",
   "license": "GPL-3.0-only",
   "main": "./src/index.ts",
@@ -16,8 +16,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@baocode/kernel-sdk": "^0.1.0",
-    "@baocode/kernel-acp": "^0.1.0"
+    "@baocode/kernel-sdk": "^0.1.0"
   },
   "baocode": {
     "type": "kernel",
@@ -25,9 +24,9 @@
     "id": "gemini-app",
     "label": "Gemini App",
     "description": {
-      "en": "Use Gemini on a local Mac with your signed-in app, native tasks, chat thinking levels, read-only planning and code reviews.",
-      "zh": "使用本机已登录的 Gemini 桌面应用，支持原生任务、对话思考档位、只读计划和代码复核。仅限 macOS。",
-      "vi": "Dùng ứng dụng Gemini đã đăng nhập trên máy Mac với tác vụ, mức suy luận, lập kế hoạch chỉ đọc và đánh giá mã."
+      "en": "Run native Gemini tasks on your Mac with local tools, context handoff and code review.",
+      "zh": "使用本机已登录的 Gemini 桌面应用执行原生任务，支持本地工具、上下文接力和代码复核。仅限 macOS。",
+      "vi": "Chạy tác vụ Gemini trên máy Mac với công cụ cục bộ, chuyển tiếp ngữ cảnh và đánh giá mã."
     },
     "icon": {
       "svg": "./icon.svg"
@@ -35,8 +34,6 @@
     "entry": "./src/index.ts",
     "capabilities": [
       "model",
-      "mode",
-      "effort",
       "contextSize",
       "commands",
       "context",
@@ -51,20 +48,6 @@
       "macos"
     ],
     "configSchema": {
-      "newChatMode": {
-        "type": "enum",
-        "enum": ["task", "code"],
-        "default": "task",
-        "title": { "zh": "新对话模式", "en": "New conversations" },
-        "enumLabels": {
-          "task": { "zh": "Gemini 任务模式", "en": "Gemini tasks" },
-          "code": { "zh": "对话模式（实验性编程）", "en": "Coding via chat (experimental)" }
-        },
-        "description": {
-          "zh": "默认任务模式，保留本地项目工具。在模型菜单里选低、中、高，这条新对话就用对话模式；选「跟随 Gemini」则按这里的设置。发出第一条消息后不能再换。对话模式只收文本，获准的文件和测试输出会发给 Gemini。",
-          "en": "New chats default to tasks with local tools. Picking a low, medium or high level in the model menu puts a new chat in chat mode; following Gemini leaves it to this setting. The mode is fixed once the first message is sent. Chat mode takes text only and sends approved files and test output to Gemini."
-        }
-      },
       "reviewMode": {
         "type": "enum",
         "enum": ["off", "l2", "l3"],
@@ -76,16 +59,16 @@
           "l3": { "zh": "L3 · 自查和独立复核", "en": "L3 · Independent review" }
         },
         "description": {
-          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给新对话，额外使用 App 额度。代码任务可运行预设测试，最多交回主会话修复一次并复验。",
-          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to new Gemini chats and costs extra quota. Code review can run preset tests and return findings to the main session for one repair and a fresh check."
+          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给独立的 Gemini 任务，额外使用 App 额度。代码任务可运行预设测试，最多交回主会话修复一次并复验。",
+          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to separate Gemini tasks and costs extra quota. Code review can run preset tests and return findings to the main session for one repair and a fresh check."
         }
       },
       "parallelReview": {
         "type": "boolean", "default": false,
         "title": { "zh": "L3 双人代码审查（实验）", "en": "L3 parallel code review (experimental)" },
         "description": {
-          "zh": "两条独立对话分别检查需求与回归，依次发题、同时等待。每轮多用一次额度，可能因窗口忙而未完成。",
-          "en": "Queue two independent chats for correctness and regression checks. Costs an extra call per round and requires a free window."
+          "zh": "两个独立任务分别检查需求与回归，依次发题、同时等待。每轮多用一次额度，可能因窗口忙而未完成。",
+          "en": "Queue two independent tasks for correctness and regression checks. Costs an extra call per round and requires a free window."
         }
       },
       "compactReview": {
@@ -96,18 +79,9 @@
           "en": "Ask for exceptions and minimal fixes instead of a full rewrite. Code review already asks for findings only."
         }
       },
-      "allowCommands": {
-        "type": "boolean",
-        "default": false,
-        "title": { "zh": "对话编程：允许提议终端命令", "en": "Coding: allow terminal proposals" },
-        "description": {
-          "zh": "每条命令单独审批。命令以你的权限运行，可能读写工作区外的文件或联网，输出会发给 Gemini。计划模式禁用。",
-          "en": "Approve each command separately. Commands can access the network and files beyond the workspace. Output goes to Gemini. Disabled in plan mode."
-        }
-      },
       "testArgv": {
         "type": "string",
-        "title": { "zh": "对话编程与 L3 测试命令（JSON 数组）", "en": "Coding and L3 test command (JSON array)" },
+        "title": { "zh": "L3 测试命令（JSON 数组）", "en": "L3 test command (JSON array)" },
         "placeholder": "[\"npm\",\"test\"]",
         "description": {
           "zh": "留空禁用。命令在当前项目执行，可能运行项目代码。只在可信项目中批准，不要填密钥。",

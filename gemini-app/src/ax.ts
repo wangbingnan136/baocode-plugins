@@ -16,6 +16,8 @@ const CF = dlopen(`${FRAMEWORKS}/CoreFoundation.framework/CoreFoundation`, {
   CFBooleanGetValue: { args: ["u64"], returns: "bool" },
   CFBooleanGetTypeID: { args: [], returns: "u64" },
   CFNumberCreate: { args: ["u64", "i64", "ptr"], returns: "u64" },
+  CFNumberGetTypeID: { args: [], returns: "u64" },
+  CFNumberGetValue: { args: ["u64", "i64", "ptr"], returns: "bool" },
   CFGetTypeID: { args: ["u64"], returns: "u64" },
   CFEqual: { args: ["u64", "u64"], returns: "bool" },
   CFRetain: { args: ["u64"], returns: "u64" },
@@ -99,6 +101,14 @@ export class Element {
 
   flag(attribute: string): boolean {
     return this.read(attribute, TYPE.boolean, (ref) => CF.CFBooleanGetValue(ref)) ?? false;
+  }
+
+  checked(): boolean | null {
+    return this.read("AXValue", CF.CFNumberGetTypeID(), (ref) => {
+      const value = new Int32Array(1);
+      if (!CF.CFNumberGetValue(ref, SINT32, value)) return null;
+      return value[0] === 1 ? true : value[0] === 0 ? false : null;
+    });
   }
 
   element(attribute: string): Element | null {

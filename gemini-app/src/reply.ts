@@ -1,3 +1,4 @@
+import type { Question } from "@baocode/kernel-sdk";
 import { type Errand, takeApart } from "./errands";
 import type { Media } from "./media";
 import { reportedModel } from "./model";
@@ -70,6 +71,7 @@ export interface Reply {
   files: string[];
   media: Media[];
   card: Card | null;
+  questions?: Question[];
   /** Gemini will not add to this message; another may still follow it. */
   finished: boolean;
   /** How the task stands: at work, waiting for the user, or done, which may be told before the text is all there. */
@@ -84,8 +86,35 @@ function step(call: Message): Step {
   return { id: call.text(10), source: tool.text(1), tool: tool.text(2), title: call.text(1) || call.text(5) };
 }
 
-function card(block: Message): Card {
-  const body = block.at(24, 1, 154);
+function questions(body: Message): Question[] | undefined {
+  const entries = body.messages(1);
+  if (!entries.length || entries.some(q => ![1, 2].includes(q.number(3)))) return;
+  const list = entries.map(q => ({
+    prompt: q.text(1),
+    options: q.messages(2).map(o => {
+      const label = o.text(1), detail = o.text(2);
+      return { label, ...(detail && detail !== label ? { description: detail } : {}) };
+    }),
+    allowMultiple: q.number(3) === 2,
+    allowOther: true,
+  }));
+  const unique = (items: string[]) => items.every(s => s.trim() && !s.includes("\ufffd")) && new Set(items).size === items.length;
+  if (!unique(list.map(q => q.prompt))) return;
+  // The host serializes multiple selections as comma-space separated labels.
+  if (list.some(q => !q.options.length || !unique(q.options.map(o => o.label)) ||
+      (q.allowMultiple && q.options.some(o => o.label.includes(", "))))) return;
+  return list;
+}
+
+export function permissionLabel(label: string, choices: number) {
+  const value = label.trim().replaceAll("’", "'").toLowerCase();
+  if (/^(don't allow|deny|cancel|skip|不允许|不允許|拒绝|拒絕|取消|跳过|略過|許可しない|キャンセル|スキップ)$/.test(value)) return "deny";
+  if (/^(allow once|允许一次|允許一次|今回のみ許可)$/.test(value) ||
+      (choices === 2 && /^(allow|允许|允許|許可)$/.test(value))) return "once";
+  if (/^(always allow|allow for this chat|始终允许|在此对话中允许|一律允許|在這個對話中允許|常に許可|このチャットで許可)$/.test(value)) return "lasting";
+}
+
+function card(body: Message): Card {
   const button = (field: number) => body.messages(field)[0]?.text(1) ?? "";
   return {
     title: body.text(2),
@@ -186,17 +215,33 @@ export function readReply(message: Message): Reply {
   }
   reply.helpers = [...helpers.values()];
   let warning: string | undefined;
+  const interactions: Message[] = [];
   for (const block of message.at(BLOCKS).messages(1)) {
     const paragraph = block.at(1, 1);
     if (paragraph.messages(2).some((span) => span.at(3, 2).text(2).includes(RISKS))) {
       warning = paragraph.text(1);
       reply.text = reply.text.replace(warning, "").trimEnd();
     }
-    if (block.bytes(24).length) reply.card = { ...card(block), ...(warning ? { warning } : {}) };
+    for (const wrapper of block.messages(24)) interactions.push(...wrapper.messages(1));
+  }
+  // Block 24 contains both questions and permissions. Unknown cards must not inherit full access.
+  if (interactions.length === 1) {
+    const body = interactions[0]!;
+    const forms = body.messages(151), approvals = body.messages(154);
+    if (forms.length === 1 && !approvals.length) reply.questions = questions(forms[0]!);
+    if (approvals.length === 1 && !forms.length && reply.steps.at(-1)?.tool !== "ask_question") {
+      const action = card(approvals[0]!);
+      const sensitive = /\b(?:pay(?:ment)?|purchase|checkout|buy|wallet|credit.?card|bank|sign.?in|login|password|two.?factor|2fa|authenticate|identity verification)\b|付款|支付|购买|購買|结账|結帳|钱包|錢包|信用卡|银行|銀行|登录|登入|密码|密碼|双重验证|雙重驗證|身份验证|身分驗證|バンク|口座|銀行|本人確認|認証|認證/i;
+      const text = [action.title, action.text, ...action.details.map(detail => `${detail.name} ${detail.value}`)].join("\n");
+      if ((action.title.trim() || action.text.trim()) && !sensitive.test(text) &&
+          permissionLabel(action.refuse, action.choices) === "deny" && permissionLabel(action.allow, action.choices) === "once") {
+        reply.card = { ...action, ...(warning ? { warning } : {}) };
+      }
+    }
   }
   // The request is about the step it stops at, the latest.
   const asking = reply.steps.at(-1);
-  const command = reply.card?.details[0]?.value;
-  if (asking?.tool === "run_command" && command) asking.command = command;
+  const detail = reply.card?.details[0];
+  if (asking?.tool === "run_command" && detail?.name && detail.value) asking.command = detail.value;
   return reply;
 }

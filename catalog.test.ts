@@ -75,7 +75,11 @@ test("Gemini App remains a separate local Mac kernel alongside Gemini CLI", () =
   expect(app.platforms).toEqual(pkg.baocode.platforms);
   expect(app.legacyKernelIds ?? []).not.toContain(cli.id);
   expect(app.supportsRemote ?? false).toBe(false);
-  for (const file of ["helper/key.swift", "src/acp.ts", "LICENSE-icon"]) {
+  expect(app.protocol).toBe("gemini-tasks");
+  expect(app.capabilities).not.toContain("effort");
+  expect(app.capabilities).not.toContain("mode");
+  expect(app.capabilities).toContain("contextSize");
+  for (const file of ["helper/key.swift", "src/chat.ts", "src/task-context.ts", "LICENSE-icon"]) {
     expect(statSync(at("./gemini-app/" + file)).isFile()).toBe(true);
     expect(pkg.files).toContain(file.split("/")[0]);
   }
