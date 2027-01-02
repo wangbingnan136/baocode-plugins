@@ -9,12 +9,12 @@ const flock = (process.platform === "darwin" || process.platform === "linux") ? 
   flock: { args: ["int", "int"], returns: "int" },
 }).symbols.flock : () => { throw new Error("Gemini App requires macOS"); };
 
-// Order local callers across all Dialog instances. Only the first competes with other ACP processes.
+// Only the first local task competes with other processes for the window.
 const waiting = new Set<symbol>();
 
 export class WindowBusy extends Error {}
 
-// An empty, locked file lets different ACP processes recognize a live, verified send.
+// An empty, locked file lets different plugin processes recognize a live, verified send.
 // A crash releases the lock. An old filename alone never authorizes switching chats.
 function marker(chat: string, text: string) {
   const id = createHash("sha256").update(chat).update("\0").update(text).digest("hex");

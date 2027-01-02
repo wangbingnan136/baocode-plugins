@@ -1,10 +1,13 @@
 import { homedir } from "node:os";
 
+import type { Question } from "@baocode/kernel-sdk";
 import type { Element } from "./ax";
+import { answerQuestions, questionHeading } from "./questions";
 import { keep } from "./media";
 import { matchesPicker, modelNames } from "./model";
-import type { Card } from "./reply";
-import { WindowBusy, withWindow } from "./window-lock";
+import { type Card, permissionLabel } from "./reply";
+import type { Store } from "./store";
+import { trackedReply, WindowBusy, withWindow } from "./window-lock";
 
 // Catalog discovery can load the entry point on hosts without macOS frameworks.
 const ax: typeof import("./ax") | undefined = process.platform === "darwin" ? require("./ax") : undefined;
@@ -21,6 +24,8 @@ export const PATIENCE_MS = 30_000;
 
 /** What went wrong, in words for the user. */
 export class GeminiError extends Error {}
+/** Busy before a review started: the only case where sequential delivery is safe. */
+export class ReviewPending extends GeminiError {}
 
 export async function until<T>(check: () => T, timeout: number, signal?: AbortSignal): Promise<T | null> {
   for (const end = Date.now() + timeout; !signal?.aborted; await Bun.sleep(15)) {
@@ -52,15 +57,10 @@ export function buttonFor(labels: string[], card: Card, allow: boolean): number 
   const offset = labels.length - card.choices;
   if (offset < 0 || card.choices < 2) return -1;
   // Older cards may still be visible. Never infer consent from the position of an unrecognized button.
-  const current = labels.slice(offset).map((label) => label.trim().replaceAll("’", "'").toLowerCase());
-  const named = (allow ? card.allow : card.refuse).trim().replaceAll("’", "'").toLowerCase();
-  const localized = allow
-    ? /^(allow once|允许一次|允許一次|今回のみ許可)$/
-    : /^(don't allow|deny|cancel|不允许|不允許|拒绝|拒絕|取消|許可しない|キャンセル)$/;
-  const matches = current.flatMap((label, i) =>
-    label && (label === named || localized.test(label) || (allow && card.choices === 2 && /^(allow|允许|允許|許可)$/.test(label))) ? [i] : [],
-  );
-  return matches.length === 1 ? offset + matches[0]! : -1;
+  const current = labels.slice(offset).map(label => permissionLabel(label, card.choices));
+  if (current.includes(undefined) || current.filter(role => role === "once").length !== 1 ||
+      current.filter(role => role === "deny").length !== 1) return -1;
+  return offset + current.indexOf(allow ? "once" : "deny");
 }
 
 /**
@@ -127,27 +127,31 @@ export class GeminiApp {
   /** Shows the chat; `title` is how Gemini names it, if it names no other chat so. */
   async show(chat: string, title: string | null): Promise<void> {
     await this.ready();
-    const before = await until(() => this.composer(), 3000);
+    const question = () => !!this.selected(chat) && !!questionHeading(this.halves().at(-1));
+    const titled = () => !!title && this.window()?.text("AXTitle").replace(/^Gemini . /, "") === title;
+    // A question replaces the input box. Do not leave it to open the same task again.
+    const before = await until(() => this.composer() ?? (question() ? "question" : null), 3000);
+    if (before === "question") return;
     // Its row in the sidebar opens a chat also while Gemini is hidden. The list is gone for a moment when it changes.
     const row = await until(() => this.sidebarRow(chat), this.halves().length > 1 ? 3000 : 0);
     const marked = () => this.sidebarRow(chat)?.flag("AXSelected") ?? false;
     if (row) {
-      if (marked() && before) return;
+      if (marked() && (before || question())) return;
       row.perform();
-      if (await this.turned(before, marked)) return;
+      if (await this.turned(before, marked, question)) return;
       // Switching may have crashed Gemini, and one started by a link does not open its chat.
       await this.ready();
-    } else if (title && before && this.window()?.text("AXTitle").replace(/^Gemini . /, "") === title) return;
+    } else if (before && titled()) return;
     // A link finds chats that are not listed, but brings Gemini out. It tells nothing of when its chat is there, and names
     // change in the first seconds of one. So leave first: then the next chat to come is the right one.
     await this.newChat();
     const empty = this.composer();
     await this.hand(`googlegemini://chat/${chat}`);
-    if (!(await this.turned(empty, () => !this.isEmpty()))) {
+    if (!(await this.turned(empty, () => !this.isEmpty() && (marked() || titled()), question))) {
       throw new GeminiError(
         this.say(
-          "Gemini did not open this chat. Send this again; if that does not help, it may have been deleted in Gemini.",
-          "Gemini 没有打开这个对话。请重新发送一次；还是不行的话，它可能已经在 Gemini 里被删除了。",
+          "Could not verify the Gemini task window. Check the task on your Mac before sending anything again.",
+          "无法确认 Gemini 原任务窗口。请先在 Mac 上查看任务进度，不要重复发送。",
         ),
       );
     }
@@ -178,6 +182,26 @@ export class GeminiApp {
     return this.app?.flag("AXHidden") ?? false;
   }
 
+  checkReviewStart(store: Store) {
+    this.checkReviewWindow();
+    if (this.composer()?.text("AXValue") !== "" || this.control("send_button")) {
+      throw new GeminiError("Gemini 中有草稿或附件，未开始复核。");
+    }
+    if (!this.control("stop_button")) return;
+    const chat = this.selected();
+    const question = chat && store.lastPair(chat).findLast(row => row.fromUser);
+    if (!chat || !question || !trackedReply(chat, question.message.text(3)) || !this.selected(chat)) throw new ReviewPending();
+    this.checkReviewWindow();
+  }
+
+  checkEmptyTask() {
+    this.checkReviewWindow(true);
+    if (this.selected() || !this.control("chat-input-mode-assign")?.flag("AXSelected") ||
+        !this.find(e => e.role === "AXButton" && FOLDERS.includes(e.label))) {
+      throw new GeminiError("无法确认独立任务未关联文件夹，已停止复核。");
+    }
+  }
+
   /** An automatic review must not take over somebody else's foreground or draft. */
   checkReviewWindow(requireEmpty = false) {
     if (!this.window() || this.app?.flag("AXFrontmost") ||
@@ -188,13 +212,12 @@ export class GeminiApp {
   }
 
   /** Next Model can advance just the level. Only strip the suffix when comparing to the target. */
-  async pickModel(model: string, signal?: AbortSignal, effort?: string): Promise<void> {
+  async pickModel(model: string, signal?: AbortSignal): Promise<void> {
     if (!modelNames.includes(model)) throw new GeminiError(this.say("Unknown Gemini model.", "不支持这个 Gemini 模型。"));
-    if (effort && !["default", "low", "medium", "high"].includes(effort)) throw new GeminiError("Gemini 未提供该思考档位，未发送。");
     let current = await until(() => this.modelLabel(), PATIENCE_MS, signal);
     const seen = new Set<string>();
     while (current && !seen.has(current) && !signal?.aborted) {
-      if (matchesPicker(current, model, effort)) return;
+      if (matchesPicker(current, model)) return;
       seen.add(current);
       await this.command(NEXT_MODEL_KEY, signal);
       current = await until(() => {
@@ -202,8 +225,7 @@ export class GeminiApp {
         return next !== current ? next : null;
       }, 10_000, signal);
     }
-    const choice = effort && effort !== "default" ? `${model} ${effort}` : model;
-    if (!signal?.aborted) throw new GeminiError(this.say(`Could not select ${choice} in Gemini.`, `Gemini 未能选中 ${choice}，没有发送。`));
+    if (!signal?.aborted) throw new GeminiError(this.say(`Could not select ${model} in Gemini.`, `Gemini 未能选中 ${model}，没有发送。`));
   }
 
   /**
@@ -211,7 +233,7 @@ export class GeminiApp {
    * takes it in with what it is working on.
    */
   async submit(text: string, files: string[] = [], atOnce = false, signal?: AbortSignal, expected?: Element,
-    selection?: { model: string; effort?: string; background?: boolean }): Promise<string | null> {
+    selection?: { model: string; background?: boolean }): Promise<string | null> {
     const box = await until(() => this.composer(), PATIENCE_MS, signal);
     // Gemini takes a moment to wrap up a reply, and would take what comes in between for a part of it.
     const idle = atOnce || await until(() => !this.control("stop_button"), 10_000, signal);
@@ -250,9 +272,9 @@ export class GeminiApp {
       if (signal?.aborted) return null;
       if (!box.is(this.composer()) || box.text("AXValue") !== text) throw changed();
       if (selection) {
-        const { model, effort } = selection;
-        if (!matchesPicker(this.modelLabel() ?? "", model, effort)) {
-          throw new GeminiError(this.say(`Could not confirm ${model} and its level. Nothing was sent.`, `发送前无法确认 ${model} 和思考档位，已停止发送。`));
+        const { model } = selection;
+        if (!matchesPicker(this.modelLabel() ?? "", model)) {
+          throw new GeminiError(this.say(`Could not confirm ${model}. Nothing was sent.`, `发送前无法确认 ${model}，已停止发送。`));
         }
       }
       if (signal?.aborted) return null;
@@ -321,18 +343,28 @@ export class GeminiApp {
     return !!await until(() => !this.control("stop_button"), 5000) && (!expected || !!this.selected(expected));
   }
 
+  async answerQuestions(chat: string, questions: Question[], picks: string[][], current: () => boolean, signal: AbortSignal) {
+    return answerQuestions(questions, picks, () => questionHeading(this.halves().at(-1)), () => {
+      if (!this.selected(chat)) throw new GeminiError("Gemini 窗口已切换，请在原任务中核对答案。");
+      return current();
+    }, signal);
+  }
+
   /** Answers the request for leave in the chat on show; allows a thing this once only. */
-  async answer(card: Card, allow: boolean, current: () => boolean, signal: AbortSignal): Promise<boolean> {
+  async answer(card: Card, allow: boolean, current: () => boolean, signal: AbortSignal, chat?: string): Promise<boolean> {
     const box = this.composer();
     const button = await until(() => {
       const buttons = this.requestButtons();
       return buttons[buttonFor(buttons.map((each) => each.label), card, allow)];
     }, 10_000, signal);
-    if (!current()) return false;
-    if (!box?.is(this.composer()) || !button?.perform()) {
+    if (!current() || signal.aborted) return false;
+    if ((chat && !this.selected(chat)) || !box?.is(this.composer()) || !button?.perform()) {
       throw new GeminiError(this.say("Answer this one in Gemini's window.", "这个请求请到 Gemini 窗口里回答。"));
     }
-    await until(() => !this.requestButtons().length, 3000, signal);
+    // A second card can replace the first without a single frame free of buttons.
+    if (!await until(() => !current() || ((!chat || !!this.selected(chat)) && !this.requestButtons().length), 3000, signal)) {
+      throw new GeminiError(this.say("Gemini's response was not confirmed. Check the original task before continuing.", "Gemini 未确认这次响应。请先检查原任务，未确认前不要重试。"));
+    }
     return true;
   }
 
@@ -458,12 +490,12 @@ export class GeminiApp {
    * Waits for another chat to be on show. Each has a message box of its own, which is the last to come: until then what
    * is written still goes to the chat before.
    */
-  private async turned(before: Element | null, there: () => boolean): Promise<boolean> {
+  private async turned(before: Element | null, there: () => boolean, question?: () => boolean): Promise<boolean> {
     const { pid } = this;
     const outcome = await until(() => {
       if (!isRunning(pid)) return "crashed";
       const box = this.composer();
-      return box && !box.is(before) && there() && "there";
+      return (box ? !box.is(before) && there() : question?.()) && "there";
     }, PATIENCE_MS);
     return outcome === "there";
   }

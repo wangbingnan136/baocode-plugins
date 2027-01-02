@@ -41,30 +41,15 @@ test("cancellation prevents further model clicks", async () => {
   expect(picker.count()).toBe(1);
 });
 
-test("hidden native chat can reach the specific level across all ten slots", async () => {
-  const picker = rotatingPicker(["Neon High", "Carbon", "Carbon Medium", "Carbon High", "Auto",
-    "Helium", "Helium Medium", "Helium High", "Neon", "Neon Medium"]);
-  await picker.app.pickModel("Neon", undefined, "medium");
-  expect(picker.count()).toBe(9);
-  await picker.app.pickModel("Neon", undefined, "high");
-  expect(picker.count()).toBe(10);
-  await picker.app.pickModel("Carbon", undefined, "low");
-  expect(picker.count()).toBe(11);
+test("native tasks never cycle the model to set a thinking level", async () => {
+  for (const current of ["Neon", "Neon High", "Neon Low", "Neon Medium"]) {
+    const picker = rotatingPicker([current, "Carbon", "Helium"]);
+    await picker.app.pickModel("Neon");
+    expect(picker.count()).toBe(0);
+  }
 });
 
-test("a hidden picker that only changes families cannot confirm High", async () => {
-  const picker = rotatingPicker(["Neon", "Carbon", "Helium"]);
-  await expect(picker.app.pickModel("Neon", undefined, "high")).rejects.toThrow("Neon");
-  expect(picker.count()).toBe(3);
-});
-
-test("an unsupported native effort is not silently folded into High", async () => {
-  const picker = rotatingPicker(["Neon High", "Carbon", "Helium"]);
-  await expect(picker.app.pickModel("Neon", undefined, "xhigh")).rejects.toThrow();
-  expect(picker.count()).toBe(0);
-});
-
-test("a model whose level changed after verification must not submit", async () => {
+test("a level change by Gemini does not block the selected task model", async () => {
   const app = new GeminiApp(false);
   let draft = "", clicks = 0;
   const box = { text: () => draft, setText: (_: string, text: string) => { draft = text; return true; }, is: (e: unknown) => e === box };
@@ -75,8 +60,8 @@ test("a model whose level changed after verification must not submit", async () 
       return id === "send_button" && draft ? { flag: () => true, perform() { clicks++; return true; } } : null;
     },
   });
-  await expect(app.submit("message", [], false, undefined, undefined, { model: "Neon", effort: "high" })).rejects.toThrow("Neon");
-  expect([draft, clicks]).toEqual(["", 0]);
+  expect(await app.submit("message", [], false, undefined, undefined, { model: "Neon" })).toBe("");
+  expect(clicks).toBe(1);
 });
 
 test("a picker change during composition stops the send and restores the draft", async () => {
@@ -100,6 +85,9 @@ test("only a complete, unambiguous set of current permission buttons may be used
   expect(buttonFor(["拒绝", "始终允许", "允许一次"], card, true)).toBe(2);
   expect(buttonFor(["Deny", "Deny", "Allow once"], card, false)).toBe(-1);
   expect(buttonFor(["A", "B", "C"], card, true)).toBe(-1);
+  expect(buttonFor(["Pay", "Allow once", "Always allow"], card, true)).toBe(-1);
+  expect(buttonFor(["Deny", "Allow once", "Allow once"], card, false)).toBe(-1);
+  expect(buttonFor(["Allow once", "Always allow"], { ...card, choices: 2, refuse: "Always allow" }, false)).toBe(-1);
 });
 
 test("stopping while the send control appears restores the draft and does not click", async () => {
@@ -152,6 +140,34 @@ test("rechecks the request after the approval buttons appear", async () => {
   expect(await app.answer(card, true, () => current, new AbortController().signal)).toBe(false);
   expect(clicks).toBe(0);
 });
+
+test("a new permission arriving immediately does not turn the previous click into a timeout", async () => {
+  const app = new GeminiApp(true);
+  let clicks = 0;
+  const box = { is: (other: unknown) => other === box };
+  Object.assign(app, {
+    composer: () => box, selected: () => "A",
+    requestButtons: () => ["Deny", "Allow once", "Always allow"].map(label => ({
+      label, perform: () => { clicks++; return true; },
+    })),
+  });
+  expect(await app.answer(card, true, () => clicks === 0, new AbortController().signal, "A")).toBe(true);
+  expect(clicks).toBe(1);
+});
+
+test("an ignored permission click is not success and is never retried", async () => {
+  const app = new GeminiApp(true);
+  let clicks = 0;
+  const box = { is: (other: unknown) => other === box };
+  Object.assign(app, {
+    composer: () => box, selected: () => "A",
+    requestButtons: () => ["Deny", "Allow once", "Always allow"].map(label => ({
+      label, perform: () => { clicks++; return true; },
+    })),
+  });
+  await expect(app.answer(card, true, () => true, new AbortController().signal, "A")).rejects.toThrow("未确认");
+  expect(clicks).toBe(1);
+}, 12000);
 
 test("never sends a draft that changed while waiting for the button", async () => {
   const app = new GeminiApp(false);

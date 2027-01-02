@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { KernelSessionContext, KernelTurn } from "@baocode/kernel-sdk";
+import type { InteractionAnswer, KernelSessionContext, KernelTurn, Question } from "@baocode/kernel-sdk";
 
 import { MEDIA, sessionRules, sessionServers, shareSkills } from "./abilities";
 import { type GeminiApp, GeminiError, PATIENCE_MS, until } from "./app";
 import { opening } from "./opening";
-import type { Dialog } from "./dialog";
+import type { Reviewer } from "./reviewer";
 import { collect, match } from "./media";
 import { type Card, type Reply, readReply } from "./reply";
 import type { Row, Store } from "./store";
@@ -15,7 +15,7 @@ import { trackReply } from "./window-lock";
 /** What every conversation shares: one Gemini window and one file of chats. */
 export interface Gemini {
   app: GeminiApp;
-  reviewer(model: string): Pick<Dialog, "turn" | "reported">;
+  reviewer(model: string, ctx: KernelSessionContext): Reviewer;
   store(): Promise<Store>;
   /** Where Gemini copies a chat's folders to before it changes anything in them. */
   backup(chat: string): string;
@@ -30,6 +30,20 @@ const QUIET_MS = 3 * 60_000;
 const REPORT_MS = 3000;
 
 const words = (text: string) => text.replace(/\s+/g, " ").trim();
+
+// Gemini updates the same row as the form appears. Bind questions to their contents, approvals to the exact revision.
+function requestKey(row: Row, reply: Reply) {
+  return !row.fromUser && reply.finished && reply.state === "waiting" && reply.questions
+    ? JSON.stringify([row.id, reply.steps.at(-1)?.id, reply.questions])
+    : `${row.id}:${row.version}`;
+}
+
+function waitingForInput(store: Store, chat: string) {
+  const last = store.lastPair(chat).at(-1);
+  if (!last || last.fromUser) return false;
+  const reply = readReply(last.message);
+  return reply.finished && reply.state === "waiting";
+}
 
 const textOf = ({ text, notes = [] }: Letter) => [text, ...notes].join("\n\n");
 
@@ -52,7 +66,10 @@ export class Chat {
   /** Goes off when the user stops that. */
   private signal = AbortSignal.abort();
   /** The request under way, and which of Gemini's messages since the letter it is in. */
-  private request: { id: string; message: number; version: string; card: Card; allow?: boolean } | null = null;
+  private request: {
+    id: string; message: number; version: string;
+    card: Card | Question[]; answer?: InteractionAnswer;
+  } | null = null;
   /** Letters on their way to Gemini that belong to what it is at work on. */
   private joining = 0;
 
@@ -73,13 +90,26 @@ export class Chat {
     const store = await this.gemini.store();
     return app.exclusive(async () => {
       if (signal.aborted) return null;
-      if (background) app.checkReviewWindow(true);
+      if (this.id && waitingForInput(store, this.id)) {
+        throw new GeminiError("Gemini 正等你在 Mac 上回答。请先处理原任务中的卡片，不要重发操作。");
+      }
+      const review = background && !this.id;
+      const previous = review ? new Set<string>() : undefined;
+      if (previous) {
+        app.checkReviewStart(store);
+        app.selected(undefined, previous);
+        await app.startTask(undefined);
+      } else if (background) app.checkReviewWindow(true);
       if (this.id) await this.show(store);
-      const text = this.id ? textOf(letter) : await this.begin(letter);
+      const text = this.id || review ? textOf(letter) : await this.begin(letter);
       if (signal.aborted) return null;
       await app.pickModel(model, signal);
+      if (review) app.checkEmptyTask();
       const sent = await this.deliver(text, letter, store, signal, model, false, background);
       if (!sent) return null;
+      if (previous && (previous.has(sent.chat) || store.saved(0, sent.chat)[0]?.id !== sent.id)) {
+        throw new GeminiError("无法确认复核任务的归属，未采纳。");
+      }
       this.id = sent.chat;
       this.activeModel = model;
       return sent;
@@ -105,12 +135,19 @@ export class Chat {
   }
 
   /** Has Gemini stop what it is at work on. */
-  async stop(): Promise<void> {
+  async stop(background = false): Promise<void> {
     const { app } = this.gemini;
     await app.exclusive(async () => {
-      // A letter on its way when the user stopped is out by now.
       if (!this.activeModel) return;
-      await this.show(await this.gemini.store());
+      const store = await this.gemini.store();
+      // The polling loop may already have withdrawn the local card while we waited for the window.
+      if (!background && this.id && waitingForInput(store, this.id)) {
+        this.settle();
+        this.activeModel = undefined;
+        return;
+      }
+      if (background) app.checkReviewWindow();
+      await this.show(store);
       if (!(await app.stop(this.id!))) throw new GeminiError("未能确认停止，请检查原对话后重试。");
       this.activeModel = undefined;
     });
@@ -134,9 +171,11 @@ export class Chat {
     return match(media, saved, tracks);
   }
 
-  answer(id: string, answer: { type?: unknown; decision?: unknown }): void {
-    if (this.request?.id !== id) return;
-    this.request.allow = answer.type === "approval" && (answer.decision === "allowOnce" || answer.decision === "allowAlways");
+  answer(id: string, answer: InteractionAnswer): void {
+    const request = this.request;
+    if (!request || request.id !== id || request.answer || !answer) return;
+    if (answer.type !== (Array.isArray(request.card) ? "question" : "approval")) return;
+    request.answer = answer;
   }
 
   /**
@@ -180,24 +219,33 @@ export class Chat {
 
         const { request } = this;
         // Answered here, or in Gemini's window, where the answer is a message of its own.
-        if (request && own[request.message] !== rows.at(-1)) {
+        if (request && (!own[request.message] || own[request.message] !== rows.at(-1))) {
           answered = request.message;
           this.settle();
-        } else if (request && request.version !== versions[request.message]) {
+        } else if (request && request.version !== requestKey(own[request.message]!, replies[request.message]!)) {
           // A replacement at the same position must earn its own approval.
           this.settle();
-        } else if (request?.allow !== undefined) {
-          const { allow, card } = request;
+        } else if (request?.answer) {
+          const { answer, card } = request;
+          if (answer.type === "question" && (answer.skipped || !Array.isArray(answer.picks) || !answer.picks.length ||
+              answer.picks.some(picks => !Array.isArray(picks) || !picks.length))) {
+            emit.notice(`${sent.id}:question`, "info", this.who + app.say("No answer sent. The question is still open in Gemini on your Mac.", "没有提交答案，问题仍保留在 Mac 的 Gemini 窗口里。"));
+            return replies;
+          }
           const current = () => {
             if (this.signal.aborted || this.request !== request) return false;
             const last = store.following(sent).at(-1);
-            return !!last && versionOf(last) === request.version;
+            return !!last && !last.fromUser && requestKey(last, readReply(last.message)) === request.version;
           };
           const applied = await app.exclusive(async () => {
             if (!current()) return false;
             await this.show(store);
             if (!current()) return false;
-            return app.answer(card, allow, current, this.signal);
+            if (Array.isArray(card) && answer.type === "question") {
+              return app.answerQuestions(sent.chat, card, answer.picks, current, this.signal);
+            }
+            if (Array.isArray(card) || answer.type !== "approval") return false;
+            return app.answer(card, answer.decision === "allowOnce" || answer.decision === "allowAlways", current, this.signal, sent.chat);
           }, this.signal);
           this.settle();
           if (!applied) continue;
@@ -212,11 +260,12 @@ export class Chat {
         if (reply?.finished && own[latest] === rows.at(-1) && !this.request && !this.joining && latest > answered) {
           const helpers = replies.flatMap((each) => each.helpers);
           if (reply.state === "waiting") {
-            if (!reply.card) {
-              emit.notice(`${sent.id}:question`, "info", this.who + app.say("Gemini is asking something only its window can show.", "Gemini 在问你一个问题，但只能在它自己的窗口里显示和回答。"));
+            const card = reply.questions ?? reply.card;
+            if (!card) {
+              emit.notice(`${sent.id}:question`, "warning", this.who + app.say("Gemini needs your input on the Mac. Nothing was approved. Do not resend the task.", "Gemini 有一张需要在 Mac 上处理的卡片，插件没有代选或授权。请在原任务确认，不要重发。"));
               return replies;
             }
-            this.ask(latest, versions[latest]!, reply.card);
+            this.ask(latest, requestKey(own[latest]!, reply), card, reply.steps.at(-1)?.command);
           } else if (reply.state === "done" && helpers.every((helper) => helper.done) && quiet >= (helpers.length ? REPORT_MS : 0)) {
             const letter = next(replies.slice(answered + 1));
             if (!letter) return replies;
@@ -304,20 +353,22 @@ export class Chat {
     return opening(about, app.say("", "zh") === "zh");
   }
 
-  private ask(message: number, version: string, card: Card): void {
+  private ask(message: number, version: string, card: Card | Question[], command?: string): void {
     const id = crypto.randomUUID();
     this.request = { id, message, version, card };
-    const [detail] = card.details;
+    if (Array.isArray(card)) {
+      this.ctx.emit.interactionRequested({ type: "question", id, title: this.who + "Gemini", questions: card });
+      return;
+    }
+    const details = card.details.slice(command ? 1 : 0).map(({ name, value }) => name ? `${name}：${value}` : value);
+    const text = [card.text, ...details].filter(Boolean).join("\n\n");
     this.ctx.emit.interactionRequested({
       type: "approval",
       id,
-      title: this.who + card.title,
+      title: this.who + (card.title.trim() || "Gemini"),
       toolName: "Gemini",
       ...(card.warning ? { reason: card.warning } : {}),
-      // Only a named particular is something to run; without a name it is more of the text.
-      preview: detail?.name
-        ? { type: "command", command: detail.value, description: card.text }
-        : { type: "text", text: [card.text, ...card.details.map((each) => each.value)].join("\n\n") },
+      preview: command ? { type: "command", command, description: text } : { type: "text", text },
     });
   }
 

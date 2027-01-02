@@ -101,9 +101,9 @@
     "name": "@baocode/kernel-gemini-app",
     "label": "Gemini App",
     "description": {
-      "en": "Use Gemini on a local Mac with your signed-in app, native tasks, chat thinking levels, read-only planning and code reviews.",
-      "zh": "使用本机已登录的 Gemini 桌面应用，支持原生任务、对话思考档位、只读计划和代码复核。仅限 macOS。",
-      "vi": "Dùng ứng dụng Gemini đã đăng nhập trên máy Mac với tác vụ, mức suy luận, lập kế hoạch chỉ đọc và đánh giá mã."
+      "en": "Run native Gemini tasks on your Mac with local tools, context handoff and code review.",
+      "zh": "使用本机已登录的 Gemini 桌面应用执行原生任务，支持本地工具、上下文接力和代码复核。仅限 macOS。",
+      "vi": "Chạy tác vụ Gemini trên máy Mac với công cụ cục bộ, chuyển tiếp ngữ cảnh và đánh giá mã."
     },
     "icon": {
       "svg": "./icon.svg"
@@ -113,11 +113,9 @@
       "macos"
     ],
     "tier": "1",
-    "protocol": "acp",
+    "protocol": "gemini-tasks",
     "capabilities": [
       "model",
-      "mode",
-      "effort",
       "contextSize",
       "commands",
       "context",

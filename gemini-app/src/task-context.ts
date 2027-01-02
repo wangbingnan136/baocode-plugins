@@ -29,7 +29,7 @@ function note(rows: Row[]) {
   const request = question.message.text(3);
   if (!isSummaryRequest(request)) return;
   const reply = readReply(answer.message);
-  if (reply.state !== "done" || reply.errands.length || reply.card || reply.steps.length || reply.helpers.length) return;
+  if (reply.state !== "done" || reply.errands.length || reply.card || reply.questions || reply.steps.length || reply.helpers.length) return;
   if (!reply.finished || !validNote(request, reply.text)) return;
   return reply;
 }
@@ -67,7 +67,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     if (!sent || signal.aborted) return null;
     if (sent.chat !== original || sent.message.text(3) !== summaryRequest) throw new GeminiError("接力请求未能核验，已停止。");
     const result = await chat.follow(sent, (_, reply) => {
-      if (reply.card || reply.state === "waiting") throw new GeminiError("接力不需要授权，已停止。");
+      if (reply.card || reply.questions || reply.state === "waiting") throw new GeminiError("接力不需要授权，已停止。");
     });
     if (!result || signal.aborted) return null;
     const wrong = result.find(reply => mismatch(model, reply.reported));
