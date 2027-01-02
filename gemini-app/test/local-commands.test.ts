@@ -27,6 +27,18 @@ test("local commands don't send tools, jobs or arguments to the model, even when
   }finally{await f.clean()}
 });
 
+test("worktrees are opt-in local turns, never native submissions or inherited permissions",async()=>{
+  const f=make();
+  try {
+    await f.send("/worktrees list");
+    expect(f.seen.find(r=>r[0]==="assistantDone")?.[2]).toContain("未启用");
+    f.ctx.host.config.localWorktrees=true;
+    await f.send("/worktrees new isolated");
+    expect(f.seen.some(r=>r[0]==="notice"&&r[3].includes("Git"))).toBe(true);
+    expect(JSON.stringify(f.seen)).not.toContain("unexpected model");
+  }finally{await f.clean()}
+});
+
 test("an approved local background job can be queried, but its result never becomes a native task",async()=>{
   const f=make({localJobs:true});
   try{

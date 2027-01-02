@@ -79,6 +79,13 @@ function pathFrom(report: string) {
   return report.match(/^工作树路径：(.+)$/m)?.[1] ?? "";
 }
 
+test("never starts a worktree checkout with external filters configured in a repository",async()=>{
+  const {root}=makeRepo();
+  runGit(root,["config","filter.probe.smudge","cat"]);
+  await expect(worktrees(makeCtx(root),"new gated",new AbortController().signal,async()=>true)).rejects.toThrow("过滤器");
+  expect(existsSync(join(root+"-worktrees","gated"))).toBe(false);
+});
+
 test("creates detached worktrees from committed HEAD without copying original dirty state", async () => {
   const { base, root, head } = makeRepo();
   const ctx = makeCtx(root);

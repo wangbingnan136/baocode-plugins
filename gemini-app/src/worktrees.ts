@@ -168,7 +168,6 @@ function findGit(): string {
     "/usr/bin/git",
     "/opt/homebrew/bin/git",
     "/usr/local/bin/git",
-    ...(process.env.PATH ?? "").split(":").filter((dir) => validPath(dir)).map((dir) => join(dir, "git")),
   ];
   for (const candidate of candidates) {
     try {
@@ -288,6 +287,9 @@ async function inspectRepo(cwd: string, signal: AbortSignal): Promise<RepoInfo> 
   if (!topReal || !cwdReal || topReal !== cwdReal) {
     throw new Error("当前 cwd 不是 Git 仓库根目录，拒绝创建或检查独立工作树。");
   }
+  // Checkout and status may otherwise execute configured clean/smudge programs.
+  const filters=await runGit(["config","--includes","--name-only","--get-regexp","^filter[.].*[.](clean|smudge|process)$"],cwd,signal);
+  if(filters.code!==1)throw new Error("仓库存在外部过滤器或配置无法核验，未操作工作树。");
   const bare = await runGit(["rev-parse", "--is-bare-repository"], cwd, signal);
   if (bare.code !== 0 || bare.stdout.trim() !== "false") {
     throw new Error("裸仓库不能作为工作树根目录。");
