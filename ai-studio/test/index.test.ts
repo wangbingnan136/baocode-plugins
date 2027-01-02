@@ -1320,6 +1320,22 @@ test("failed switches never appear applied and cannot silently reuse a previous 
   } finally { await f.close(); }
 });
 
+test("missing title service cannot block a prompt, expose a key, or replace a hand-set title", async () => {
+  const f = await isolatedSession();
+  try {
+    const a = await f.open();
+    expect((await a.send("API key = secret-fixture")).is_error).toBe(false);
+    expect(f.extras.filter(e => e.type === "ai-title").map(e => e.aiTitle)).toEqual(["AI Studio"]);
+    await a.session.dispose?.();
+    f.extras.length = 0;
+    f.extras.push({type:"custom-title", customTitle:"Keep this title"});
+    const b = await f.open();
+    expect((await b.send("do not rename this")).is_error).toBe(false);
+    expect(f.extras.some(e => e.type === "ai-title")).toBe(false);
+    expect(f.extras[0].customTitle).toBe("Keep this title");
+  } finally {await f.close();}
+});
+
 test("a model switch cannot acknowledge an incompatible old effort and recovers on a valid selection", async () => {
   const f = await isolatedSession();
   try {

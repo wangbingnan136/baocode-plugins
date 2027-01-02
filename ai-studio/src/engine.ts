@@ -75,6 +75,17 @@ export class StudioRuntime extends AgyRuntimeManager {
   readonly provider = {
     id: "ai-studio",
     remoteOnly: false,
+    localTitle: false,
+    assignTitle: async (pid: number | undefined, sessionId: string, existing?: string, text = "") => {
+      const first = text.split(/[\r\n]/, 1)[0].trim();
+      const sensitive = /authorization|bearer|cookie|passw(?:or)?d|api[_ -]?key|token|secret|密钥|密码|[a-z0-9_-]{32,}/i.test(first);
+      const title = existing || (first && !sensitive ? [...first.slice(0, 100)].slice(0, 48).join("") : "AI Studio");
+      // Some CLI builds have no local service. A missing title must never block the prompt.
+      if (pid) await this.askAgy(pid, "UpdateConversationAnnotations", {
+        cascadeId: sessionId, annotations: {title}, mergeAnnotations: true,
+      }, 100).catch(() => {});
+      return title;
+    },
     select: (model?: string, level?: string) => this.select(model, level),
     available: (raw: unknown) => {
       const models = this.cachedModels;
@@ -88,7 +99,11 @@ export class StudioRuntime extends AgyRuntimeManager {
         throw new Error("AI Studio and agy do not both support " + [model, effort].filter(Boolean).join(" / ") + ".");
       }
     },
-    ready: async () => { this.choices = await this.directory(); },
+    ready: async () => {
+      const {list, localTitle} = await this.directory();
+      this.choices = list;
+      this.provider.localTitle = localTitle;
+    },
     acquire: (signal?: AbortSignal) => this.useBackend(signal),
     onClose: (session: AgyTransport) => this.release(session),
   };
@@ -96,7 +111,7 @@ export class StudioRuntime extends AgyRuntimeManager {
   constructor(
     host: KernelHostContext, file: string, conn: StudioConnection, private readonly remoteOnly: boolean,
     private readonly probe: () => Promise<AgyVersionProbeResult>,
-    private readonly directory: () => Promise<ModelListResult>,
+    private readonly directory: () => Promise<{list: ModelListResult; localTitle: boolean}>,
     private readonly release: (session: AgyTransport) => void,
   ) {
     const config = engineConfig(host, remoteOnly);
@@ -207,14 +222,15 @@ export class StudioEngine {
     const list = buildStudioModelList({studioModels, agyModels,
       showAllAgyModels: display && ctx.config.showAllAgyModels === true});
     if (!list.models.length) throw new Error("No compatible models or thinking levels between AI Studio and agy.");
-    return list;
+    // agy 1.6.7 requests Flash Lite separately even when the gateway has no such model.
+    return {list, localTitle: !studioModels.some(m => m.id === "gemini-3.1-flash-lite")};
   }
 
   async models(ctx: KernelHostContext, refresh = false) {
     const file = this.binary(ctx).path;
     if (!file) throw new Error("Set the agy CLI path in Plugins → AI Studio.");
     const conn = await this.connect(ctx, refresh);
-    const [list, snapshot] = await Promise.all([
+    const [{list}, snapshot] = await Promise.all([
       this.catalog(ctx, file, conn, refresh, true),
       this.backend.getSnapshot(ctx, {refresh}),
     ]);

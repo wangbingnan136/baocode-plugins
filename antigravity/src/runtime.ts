@@ -1311,8 +1311,8 @@ export class AgyRuntimeManager {
   }
 
   /** Asks the agy process `pid` what it tells its own web page alone. */
-  askAgy(pid: number, method: string, body: object): Promise<Record<string, any>> {
-    return askAgy(path.join(this.home, "antigravity-cli"), pid, method, body);
+  askAgy(pid: number, method: string, body: object, timeoutMs?: number): Promise<Record<string, any>> {
+    return askAgy(path.join(this.home, "antigravity-cli"), pid, method, body, timeoutMs);
   }
 
   /** Switches one of them off or on, as agy is started next. */

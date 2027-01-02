@@ -1385,6 +1385,8 @@ export interface AgyTransportRuntime {
   readonly provider?: {
     id: string;
     remoteOnly?: boolean;
+    localTitle?: boolean;
+    assignTitle?(pid: number | undefined, sessionId: string, title?: string, text?: string): Promise<string>;
     check(model: string | null, effort: string | null): void;
     available(configOptions: unknown): {id: string; label: string}[];
     select(model?: string, effort?: string): {model: string; effort?: string};
@@ -1928,6 +1930,7 @@ export class AgyTransport implements KernelSession {
   /** Whose turn it was when agy was last told a model, on the orchestrator. */
   private seated: string | null = null;
   private confirmed: Seat | null = null;
+  private needsLocalTitle = false;
   private rejected: {model: string; reason: string} | null = null;
   /** What agy noted of the context with its last request; undefined until looked up. */
   private noted: AgyContextRecord | null | undefined;
@@ -2250,6 +2253,7 @@ export class AgyTransport implements KernelSession {
       type: "user",
       uuid: turn.id,
       ...(turn.now ? { priority: "now" } : {}),
+      ...(this.runtime.provider ? { _userText: turn.text } : {}),
       message: { role: "user", content },
     });
     await done.promise;
@@ -2370,6 +2374,21 @@ export class AgyTransport implements KernelSession {
       return null;
     };
     return lastOf("custom-title", "customTitle") ?? lastOf("ai-title", "aiTitle");
+  }
+
+  private reportTitle(title: string): void {
+    if (!title || this.storeTitle !== null || this.closed) return;
+    this.storeNote({ type: "ai-title", aiTitle: title });
+    this.emitStream({ type: "system", subtype: "session_title_changed", title, automatic: true });
+  }
+
+  private async prepareLocalTitle(session: string, text: string): Promise<void> {
+    this.needsLocalTitle = false;
+    const title = await this.runtime.provider?.assignTitle?.(
+      this.connection?.transport.pid, session, this.storeTitle ?? undefined,
+      this.persist && !this.ownPrompt ? withoutReminders(text) : undefined,
+    );
+    if (title && this.persist && !this.turn?.cancelled) this.reportTitle(title);
   }
 
   private onChain(uuid: string): boolean {
@@ -3316,6 +3335,11 @@ export class AgyTransport implements KernelSession {
           }
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
+          if (this.needsLocalTitle) {
+            await this.prepareLocalTitle(session, typeof message._userText === "string" ? message._userText :
+              AgyTransport.textOf(content.findLast(b => b.type === "text")));
+            if (this.closed || turn.cancelled) break;
+          }
           if ((this.runtime.provider || isOrchestrator(this.model)) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
           preCheckpoints = (await this.readMainCheckpointsAsync()).length;
@@ -6023,6 +6047,7 @@ export class AgyTransport implements KernelSession {
       if (startAborted() || this.connection !== connection) abortStart();
       sessionInfo = started;
       this.agySession = nonEmptyString(started.sessionId);
+      this.needsLocalTitle = this.runtime.provider?.localTitle === true;
       this.synced = null;
       this.forkAt = null;
       this.agyGoal = null;
@@ -7407,16 +7432,7 @@ export class AgyTransport implements KernelSession {
         break;
       case "session_info_update": {
         if (typeof update.title === "string") {
-          const title = withoutReminders(update.title);
-          if (title && this.storeTitle === null) {
-            this.storeNote({ type: "ai-title", aiTitle: title });
-            this.emitStream({
-              type: "system",
-              subtype: "session_title_changed",
-              title,
-              automatic: true,
-            });
-          }
+          this.reportTitle(withoutReminders(update.title));
         }
         break;
       }
@@ -8670,6 +8686,7 @@ export async function runAgyAuxiliaryPrompt(
         const seat = {model: params.model ?? null, effort: params.effort ?? null};
         runtime.provider.check(seat.model, seat.effort);
         await confirmSelection(connection, sessionId, seat, setupTimeoutMs);
+        await runtime.provider.assignTitle?.(transport.pid, sessionId);
       } else if (params.model) {
         await withTimeout(
           connection.request("session/set_config_option", {

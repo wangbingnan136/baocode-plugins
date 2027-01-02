@@ -47,6 +47,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     catalogs++;
     if (lag) await Bun.sleep(lag);
     const ids = scenario === "carbon" ? [carbon] : [neon, carbon];
+    if (scenario === "native-title") ids.push("gemini-3.1-flash-lite");
     return Response.json({models: ids.map(id => ({ name: "models/" + id,
       supportedGenerationMethods: ["generateContent"],
       thinkingLevels: ["LOW", "MEDIUM", "HIGH", ...(id === neon ? ["EXTRA_HIGH"] : [])] }))});
@@ -150,11 +151,21 @@ function fixture(name: string, autoWarm = false) {
 
 async function checks() {
   const failures: string[] = [];
-  for (scenario of ["neon", "carbon", "error", "long", "ask", "unavailable"]) {
+  for (scenario of ["neon", "carbon", "error", "long", "ask", "unavailable", "native-title", "auxiliary"]) {
     requests.length = 0;
+    other = 0;
     const {app, host, open} = fixture(scenario);
     try {
       await app.initialize?.(host);
+      if (scenario === "auxiliary") {
+        const result = await app.auxiliaryPrompt!(host, {model: neon, effort:"xhigh", cwd, prompt:"Summarize this temporary project."},new AbortController().signal);
+        assert.equal(result.text,"LOCAL-OK");
+        assert.equal(requests.length,1);
+        assert.equal(requests[0].level,"XHIGH");
+        assert.equal(other,0,"the auxiliary task requested a second title");
+        console.log("PASS auxiliary, no title generation");
+        continue;
+      }
       if (scenario === "unavailable") {
         await assert.rejects(open(carbon, "xhigh"), /xhigh/i);
         assert.equal(requests.length, 0);
@@ -170,7 +181,10 @@ async function checks() {
       assert.equal(req.model, scenario === "carbon" ? carbon : neon);
       assert.equal(req.level, scenario === "carbon" ? "HIGH" : "XHIGH");
       assert(req.tools.includes("ask_question"));
-      if (scenario === "long") {
+      if (scenario === "native-title") {
+        assert.equal(last?.is_error,false);
+        assert.equal(other,1,"available native titles must stay enabled");
+      } else if (scenario === "long") {
         assert(req.text.includes("FIRST_LINE") && req.text.includes("FINAL_LINE"), "user input truncated");
         const file = req.text.match(/\/[^"\\\s]*message-\d+\.md/)?.[0];
         assert(file?.startsWith(base + "/") && readFileSync(file, "utf8").includes(text), "missing original input");
@@ -183,6 +197,9 @@ async function checks() {
       } else {
         assert(req.text.includes("HANDOFF_TEST"));
         assert.equal(last?.subtype, "success");
+        assert.equal(other, 0, "agy tried an unavailable title model");
+        const title = extras.find(m=>m.type==="ai-title")?.aiTitle;
+        assert(title && title.includes("FIRST_LINE") && !title.includes("HANDOFF_TEST"));
         await send(text, id);
         assert.equal(requests.length, 1, "duplicate turn");
         assert(extras.some(x => x.type === "kernel-session" && x.kernelId === "ai-studio" && x.remoteSessionId));
