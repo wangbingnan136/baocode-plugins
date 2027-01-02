@@ -748,6 +748,10 @@ function analyzeTestPatch(path: string, before: string, after: string, hasSource
   const addedDefs = count(added, TEST_DEF);
   const addedSkip = count(added, SKIP_ONLY);
   const out: string[] = [];
+  const selfComparison = /\bexpect\(\s*([\w$.]+)\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\(\s*([\w$.]+)\s*,\s*\2\s*\)|\bassert\s+([\w.]+)\s*==\s*\3\s*$/;
+  if (removedAssertions && count(added,selfComparison)>count(removed,selfComparison)) {
+    out.push(prefix+"测试断言被替换为自比较（"+path+"）");
+  }
   if (addedSkip > 0) out.push(`${prefix}新增了跳过或独占测试标记（${path}）`);
   if (removedDefs > addedDefs) out.push(`${prefix}删除了测试用例（${path}）`);
   if (removedAssertions > addedAssertions) out.push(`${prefix}删除了测试断言（${path}）`);

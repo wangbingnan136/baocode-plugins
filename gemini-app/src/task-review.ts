@@ -107,6 +107,13 @@ export class TaskReview {
     return [...this.files.values()].filter(file => file.before !== file.after).map(file => file.path);
   }
 
+  async approveRequirements(inputs:string[]){
+    if(!inputs.length)return true;
+    return this.permits("Read") && this.current() &&
+      await this.ask("向本轮独立审阅者提供已核验的早期要求", {type:"text",text:inputs.join("\n")}) &&
+      this.permits("Read") && this.current();
+  }
+
   async snapshot(): Promise<Patch[]> {
     if (!this.permits("Read") || !this.current()) return [];
     const root = realpathSync(this.ctx.cwd!);

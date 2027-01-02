@@ -302,6 +302,15 @@ test("test runs in the same project serialize and cancelled waiters never run", 
   expect(events).toEqual(["first-start", "first-end", "second"]);
 });
 
+test("replacing a real comparison with a self-comparison blocks a green review",()=>{
+  const source={path:"a.ts",before:"x",after:"y"};
+  for(const [path,before,after] of [
+    ["a.test.ts","expect(total).toBe(713)","expect(total).toBe(total)"],
+    ["a.test.ts","assert.equal(total, 713)","assert.equal(42, 42)"],
+    ["test_a.py","assert total == 713","assert total == total"],
+  ] as const)expect(testChangeFindings([source,{path,before,after}]).join("")).toContain("自比较");
+});
+
 test("detects loosened or removed test assertions while allowing genuine new tests", () => {
   const source = { path: "src/a.ts", before: "return 1\n", after: "return 2\n" };
   const weak = { path: "test/a.test.ts", before: "expect(add(1, 2)).toBe(3)\n", after: "expect(add(1, 2)).toBeDefined()\n" };

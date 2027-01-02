@@ -136,6 +136,17 @@ test("a changed test file or unedited dependency during review invalidates a rea
   }
 });
 
+test("history used in an L3 continuation needs separate approval and a fresh scope",async()=>{
+  for(const allow of [true,false]) {
+    const f=setup();
+    f.change("a.ts","old","new");
+    const approved=f.review.approveRequirements(["保留零值","禁止舍入"]);
+    await f.answerNext(allow);
+    expect(await approved).toBe(allow);
+    expect(JSON.stringify(f.requested)).toContain("禁止舍入");
+  }
+});
+
 test("a small edit in a large source shares only the approved diff and a later edit invalidates it",async()=>{
   const f=setup();
   const prefix="// original private context\n".repeat(12000);

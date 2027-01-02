@@ -71,6 +71,25 @@ function cases(stage:number) {
   if(stage>=1)for(const w of weights)for(const c of [0,1,2,7,23,10001,Number.MAX_SAFE_INTEGER-10]){
     items.push({module:files[1]!,args:[c,w],expected:split(c,w)});
   }
+  // Metamorphic pairs: scale every weight, or insert a strictly older record.
+  let seed=713;
+  const rng=(n:number)=>((seed=Math.imul(seed,1664525)+1013904223>>>0)%n);
+  for(let i=0;i<128;i++){
+    const name="k"+rng(8), rev=1+rng(10);
+    const a=row(name,rev,rng(1000)), b=row(name,rev,rng(1000));
+    const old=row(name,rev-1,rng(1000));
+    const expected=[stage?b:a];
+    items.push({module:files[0]!,args:[[a,b]],expected},{module:files[0]!,args:[[a,old,b]],expected});
+    if(!stage) continue;
+    const w=[1+rng(90000),rng(90000),0,rng(50000)];
+    const cents=Number.MAX_SAFE_INTEGER-rng(100000);
+    const shares=split(cents,w);
+    assert.equal(shares.reduce((sum,n)=>sum+n,0),cents);
+    assert.equal(shares[2],0);
+    items.push({module:files[1]!,args:[cents,w],expected:shares},
+      {module:files[1]!,args:[cents,w.map(n=>n*7)],expected:shares});
+    if(stage===2)items.push({module:files[2]!,args:[[old,a,b],w],expected:split(b.cents,w)});
+  }
   return items;
 }
 
@@ -154,7 +173,12 @@ function selfCheck(root:string){
   writeFileSync(join(dir,files[2]!),"module.exports=(rs,w)=>require('./normalize.cjs')(rs).reduce((s,r)=>require('./allocate.cjs')(r.cents,w).map((n,i)=>s[i]+n),w.map(()=>0))");
   assert.throws(()=>score(dir,1),/future module/);
   const final=score(dir,2);
+  assert.equal(final.cases,771);
   assert.equal(final.failures.length,0);
+  const allocation=readFileSync(join(dir,files[1]!),"utf8");
+  writeFileSync(join(dir,files[1]!),allocation.replace("const total=","w.reverse();const total="));
+  assert(score(dir,2).failures.length>0,"must detect mutation of inputs");
+  writeFileSync(join(dir,files[1]!),allocation);
   writeFileSync(join(dir,files[2]!),"module.exports=(rs,w)=>require('./allocate.cjs')(require('./normalize.cjs')(rs).reduce((a,b)=>a+b.cents,0),w)");
   assert(score(dir,2).failures.length>0);
   writeFileSync(join(dir,"golden.txt"),"modified");

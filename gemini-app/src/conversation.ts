@@ -19,7 +19,8 @@ import { reviewLoop } from "./loop";
 import { type Draft, independentReview, reviewCommands, reviewHeading, reviewRequest, reviewSkipped, reviewUsage, selfCheck } from "./review";
 import { recordTaskHandoff, recordTest, taskHistory } from "./task-history";
 import { Delivery } from "./delivery";
-import { readWhenReady } from "./store";
+import { readWhenReady, type Row } from "./store";
+import { recordInput, recordSteps } from "./task-record";
 import { reserveProject } from "./colleagues";
 
 export const MODELS = picker.models;
@@ -127,6 +128,7 @@ export class Conversation {
       }
       if (!listMcp) releaseSession = this.delivery.claim();
       const needsProject=(!local && !listMcp && !/^\/context(?:\s|$)/.test(turn.text.trim())) ||
+        (local?.command==="worktrees" && /^new\s/.test(local.input) && this.ctx.host.config?.localWorktrees===true) ||
         (local?.command==="fast" && /^(apply_edits|run_checks)\s/.test(local.input));
       const job=this.tools.runningJob;
       if(job && (needsProject || (local?.command==="colleagues" && /^(new|send)\s/.test(local.input)))) {
@@ -219,6 +221,7 @@ export class Conversation {
       const target = context?.note ? new Chat(this.ctx, gemini, null) : chat;
       const notes = [...(turn.notes ?? [])];
       if (context?.note) notes.push(context.note);
+      if (context?.resume) notes.push(context.resume);
       if (mode !== "off") notes.push(selfCheck);
       const letter = { ...turn, text: question, notes };
       const known = chat.id;
@@ -227,6 +230,7 @@ export class Conversation {
         await target.send(letter, model, signal, false, () => this.delivery.attempt(turn.id));
       if (sent) {
         this.delivery.sent(sent, model, turn.id, question);
+        if (!turn.images?.length) recordInput(this.ctx,sent,question);
         this.nativeMcp.begin();
         this.chat = target;
         if (context?.summary && known) {
@@ -244,7 +248,8 @@ export class Conversation {
           afterEdit?.(folder).catch(() => {});
         }
         let waiting = true;
-        const tell = (index: number, reply: Reply) => {
+        const tell = (index: number, reply: Reply,row?:Row) => {
+          if(!mismatch(model,reply.reported))recordSteps(this.ctx,row,reply);
           if (waiting && (reply.summary || reply.text)) {
             waiting = false;
             emit.activity(null);
@@ -252,10 +257,17 @@ export class Conversation {
           this.nativeMcp.observe(reply.steps);
           feed.update(index, reply);
         };
+        const delegated=new Set<string>();
         const next = (replies: Reply[]) => {
           if (replies.some(reply => mismatch(model, reply.reported))) return null;
           const errands = replies.flatMap((reply) => reply.errands);
           if (!errands.length) return null;
+          const signature=JSON.stringify(errands.map(e=>[e.name,e.task.trim()]).sort());
+          if(delegated.has(signature)){
+            emit.notice(turn.id+":loop","warning","检测到同一轮重复委派，已停止重复派发。请核对先前的同事报告。");
+            return null;
+          }
+          delegated.add(signature);
           // The parent has finished generating. Give the folder to its colleagues until their reports are ready.
           this.waitingForWriters = !!release;
           release?.();
@@ -297,10 +309,16 @@ export class Conversation {
             emit.notice(`${turn.id}:skip`, "info", "本轮包含插话、图片或没有完整文字，已跳过独立复核。");
           } else if (feed.changes?.partial) {
             emit.notice(turn.id+":partial","warning","本轮文件变更清单不完整，未进行整轮验收。请分批核对。");
+          } else if (audit?.changed && context?.inputs?.items.length && !await audit.approveRequirements(context.inputs.items)) {
+            emit.notice(turn.id+":history","warning","未获准共享历史要求或版本已变化，未将本轮判为通过。");
           } else if (audit?.changed) {
             this.reviewing = true;
             const runTest = audit.testRunner();
+            let repairOffset=replies!.length;
             const result = await reviewLoop({
+              maxRepairs:Number(this.ctx.host.config?.repairLimit??3),
+              requirements:context?.inputs?.items,
+              incompleteRequirements:context?.inputs?.partial,
               question, model, signal, parallel: this.ctx.host.config?.parallelReview === true,
               reviewer: () => gemini.reviewer(model, this.ctx),
               snapshot: () => audit.snapshot(), current: () => audit.current(),
@@ -318,7 +336,8 @@ export class Conversation {
                 }, model, signal, true, () => audit.checkRepairSubmission());
                 if (!repair || repair.chat !== sent.chat) return false;
                 this.delivery.sent(repair,model,turn.id,question);
-                const fixed = await target.follow(repair, (index,reply) => tell(replies!.length + index,reply));
+                const fixed = await target.follow(repair, (index,reply,row) => tell(repairOffset + index,reply,row));
+                repairOffset+=fixed?.length??0;
                 if (fixed?.at(-1)?.state === "done") this.delivery.finish();
                 feed.endSteps();
                 return !!fixed?.length && fixed.every(r => r.state === "done" && !mismatch(model,r.reported) && !r.errands.length);
@@ -387,7 +406,8 @@ export class Conversation {
         this.plan || !this.feed || this.compacting || this.reviewing || this.waitingForWriters ||
         Array.isArray(this.ctx.workspace?.tools)) return false;
     if (this.delivery.repeated(turn.id)) return true;
-    const taken = await this.chat.steer(turn, true, () => this.delivery.attempt(turn.id));
+    const taken = await this.chat.steer(turn, true, () => this.delivery.attempt(turn.id),
+      row=>{if(!turn.images?.length)recordInput(this.ctx,row,turn.text)});
     if (taken) {
       this.steered = true;
       this.feed?.rest();

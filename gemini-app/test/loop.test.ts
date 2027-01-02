@@ -132,6 +132,72 @@ test("both reviewers need distinct identities and every part must be acknowledge
   }
 });
 
+test("green tests and two OK answers do not certify omitted criteria, invented evidence or an untested boundary",async()=>{
+  for(const problem of ["bare","absent","invented","duplicate","no-case","none"]){
+    const {work,events}=setup();
+    work.question="验收条件\n1. 保留零金额\n2. 拒绝负数";
+    work.snapshot=async()=>[{path:"value.ts",before:"",after:"if(n<0) throw Error('negative'); return n;"}];
+    work.test=async()=>({exitCode:0,output:"two passed"});
+    work.reviewer=()=>({reported:"Neon",turn:async prompt=>{
+      const checks=[
+        {id:1,status:"met",path:"value.ts",quote:"return n;",counterexample:"n=0",expected:"0"},
+        {id:2,status:"met",path:"value.ts",quote:"if(n<0)",counterexample:"n=-1",expected:"throw"},
+      ];
+      if(problem==="absent")checks.pop();
+      if(problem==="invented")checks[1]!.quote="return true";
+      if(problem==="duplicate")checks[1]!.id=1;
+      if(problem==="no-case")checks[0]!.counterexample="";
+      return {chat:crypto.randomUUID(),text:problem==="bare"?"OK":JSON.stringify(checks)};
+    }});
+    const report=await reviewLoop(work);
+    expect(report.includes("审查通过")).toBe(problem==="none");
+    if(problem==="none")expect(report).toContain("2/2");
+    expect(events).not.toContain("repair");
+  }
+});
+
+test("a missing criterion can trigger targeted repair and every criterion must pass a fresh review",async()=>{
+  const {work}=setup();
+  work.question="- keep 0\n- reject negatives";
+  let fixes=0;
+  work.snapshot=async()=>[{path:"a.ts",before:"",after:fixes?"guard(n); return n;":"return n;"}];
+  work.test=async()=>({exitCode:0,output:"smoke passed"});
+  work.reviewer=()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:JSON.stringify([
+    {id:1,status:"met",path:"a.ts",quote:"return n;",counterexample:"zero",expected:"0"},
+    {id:2,status:fixes?"met":"missing",path:"a.ts",quote:fixes?"guard(n)":"return n;",counterexample:"minus one",expected:"reject"},
+  ])})});
+  work.repair=async note=>{expect(note).toContain("minus one");fixes++;return true};
+  expect(await reviewLoop(work)).toContain("复验通过");
+  expect(fixes).toBe(1);
+});
+
+test("bounded repairs converge on a second fix, and cycles or repeated failures stop early",async()=>{
+  for(const kind of ["fixed","cycle","same","budget"]){
+    const {work}=setup();
+    let fixes=0;
+    Object.assign(work,{maxRepairs:3});
+    work.snapshot=async()=>[{path:"a.ts",before:"x",after:"stage "+(kind==="cycle"?fixes%2:fixes)}];
+    work.test=async()=>({exitCode:kind==="fixed"&&fixes===2?0:1,output:"failure "+(kind==="same"?0:fixes)});
+    work.reviewer=()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:"OK"})});
+    work.repair=async()=>{fixes++;return true};
+    const report=await reviewLoop(work);
+    expect(fixes).toBe(kind==="same"?1:kind==="budget"?3:2);
+    expect(report.includes("复验通过")).toBe(kind==="fixed");
+    if(kind==="cycle")expect(report).toContain("重复");
+    if(kind==="same")expect(report).toContain("相同");
+  }
+});
+
+test("a truncated history cannot certify all requirements",async()=>{
+  const {work}=setup();
+  Object.assign(work,{incompleteRequirements:true});
+  work.test=async()=>({exitCode:0,output:"ok"});
+  work.reviewer=()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:"OK"})});
+  const report=await reviewLoop(work);
+  expect(report).not.toContain("审查通过");
+  expect(report).toContain("未完整");
+});
+
 test("a second failing test or unchanged output cannot start another repair",async()=>{
   const {work,events}=setup();
   work.test=async()=>({exitCode:1,output:"0 missing"});

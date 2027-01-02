@@ -51,6 +51,11 @@
       "macos"
     ],
     "configSchema": {
+      "localWorktrees": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "独立 Git 工作树", "en": "Isolated Git worktrees" },
+        "description": { "zh": "在可信仓库使用 /worktrees。创建前确认，从已提交的 HEAD 复制。合并预检不会修改原工作区。", "en": "Use /worktrees in trusted repositories. Confirm creation from committed HEAD and check merges without updating the original checkout." }
+      },
       "localJobs": {
         "type": "boolean", "default": false,
         "title": { "zh": "手动后台命令与工作流", "en": "Manual background jobs and workflows" },
@@ -72,9 +77,16 @@
           "l3": { "zh": "L3 · 自查和独立复核", "en": "L3 · Independent review" }
         },
         "description": {
-          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给独立的 Gemini 任务，额外使用 App 额度。代码任务可运行预设测试，最多交回主会话修复一次并复验。",
-          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to separate Gemini tasks and costs extra quota. Code review can run preset tests and return findings to the main session for one repair and a fresh check."
+          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给独立的 Gemini 任务，额外使用 App 额度。代码任务可运行预设测试，按设定次数交回主会话修复并逐轮复验。",
+          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to separate Gemini tasks and costs extra quota. Code review can run preset tests and return findings to the main session for bounded repairs and fresh checks."
         }
+      },
+      "repairLimit": {
+        "type": "enum",
+        "enum": ["0", "1", "2", "3"],
+        "default": "3",
+        "title": { "zh": "L3 最多修复次数", "en": "L3 repair limit" },
+        "description": { "zh": "每轮重新审批和复验。重复版本、相同失败或失效证据会提前停止。0 表示只审阅。", "en": "Reapprove and retest each round. Repeated states or stale evidence stop the loop. Use 0 for review only." }
       },
       "parallelReview": {
         "type": "boolean", "default": false,
