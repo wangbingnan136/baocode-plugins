@@ -1,7 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { GeminiError } from "../src/app";
 import { chatOf, Conversation } from "../src/conversation";
@@ -40,10 +40,18 @@ const finished: Fields[number] = [32, 2];
 type Call = [name: string, ...args: any[]];
 type Replies = (gemini: FakeGemini, message: number, text: string, chat: string) => Promise<void>;
 
+const cleanups: (()=>void)[] = [];
+afterEach(()=>{for (const cleanup of cleanups.splice(0)) cleanup()});
+
 /** A conversation with a stand-in for Gemini's window; `replies` writes what Gemini makes of each message sent. */
 function converse(replies: Replies, resume?: string, folder = "/project", pluginDataDir?: string) {
   const gemini = new FakeGemini();
   const store = new Store(gemini.path, gemini.key);
+  cleanups.push(()=>{
+    store.close();
+    gemini.close();
+    rmSync(dirname(gemini.path),{recursive:true,force:true});
+  });
   const calls: Call[] = [];
   const used: string[] = [];
   const emit = new Proxy({}, { get: (_, name: string) => (...args: unknown[]) => void calls.push([name, ...args]) });
@@ -572,6 +580,59 @@ test("reopening during summary generation waits for the original note and sends 
       expect(f.received("c_2")[0]).toStartWith("complete the change");
       expect(ended(f.calls)).toEqual([false,false]);
     } finally { clearTimeout(timer) }
+  }
+});
+
+test("a split summary survives a restart, a stale host pointer and history lookup", async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"split-note-"));
+  try {
+    const note=checkpoint("keep cents 713"), mid=note.indexOf("[5]");
+    const f=converse(async(g,_,text,chat)=>{
+      if (text!==summaryRequest) return say(g,chat,"done");
+      g.add(chat,false,[[3,note.slice(0,mid)],goal(4),finished,[47,"Neon"]]);
+      g.add(chat,false,[[3,note.slice(mid)],goal(1),finished,[47,"Neon"]]);
+    },undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"split"});
+    const session=new Conversation(f.context as any,f.shared as any);
+    await session.send({id:"start",text:"start"},f.emit as any);
+    await session.send({id:"compact",text:"/compact"},f.emit as any);
+    expect(ended(f.calls)).toEqual([false,false]);
+    await f.restart(CHAT).send({id:"next",text:"next"},f.emit as any);
+    expect(f.received("c_2")[0]).toContain("keep cents 713");
+    await f.restart(CHAT).send({id:"history",text:"/context 1"},f.emit as any);
+    expect(f.calls.findLast(([name])=>name==="textDelta")![3]).toBe(note);
+    expect(f.received(CHAT)).toHaveLength(2);
+    expect(f.received("c_2")).toHaveLength(1);
+  } finally {rmSync(dir,{recursive:true,force:true})}
+});
+
+test("a restart during the second summary message waits without sending the next instruction to the old task",async()=>{
+  let db!:FakeGemini;
+  const f=converse(async(g,_,text,chat)=>{db=g;say(g,chat,"done")});
+  await f.send("start");
+  db.add(CHAT,true,[[3,summaryRequest]]);
+  db.add(CHAT,false,[goal(4),finished,[47,"Neon"]]);
+  const tail=db.add(CHAT,false,[[3,"[1] partial"],goal(4),[32,1]]);
+  const timer=setTimeout(()=>db.change(tail,[[3,checkpoint("saved-2")],goal(1),finished,[47,"Neon"]]),120);
+  try{
+    await f.restart(CHAT).send({id:"new",text:"finish"},f.emit as any);
+    expect(f.received(CHAT)).toHaveLength(2);
+    expect(f.received("c_2")[0]).toContain("saved-2");
+  } finally {clearTimeout(timer)}
+});
+
+test("a prior tool event, mixed model or intervening request invalidates a split summary",async()=>{
+  for(const part of [[file("/project/a.ts")],[[47,"Carbon"]],[[3,"[1] earlier"]]] as Fields[]){
+    const f=converse(async(g,_,text,chat)=>{
+      if(text!==summaryRequest)return say(g,chat,"done");
+      g.add(chat,false,[...part,goal(4),finished]);
+      if(part[0]![0]===3)g.add(chat,true,[[3,"unrelated"]]);
+      say(g,chat,checkpoint("unsafe"),[47,"Neon"]);
+    });
+    await f.send("start");
+    await f.send("/compact");
+    expect(ended(f.calls).at(-1)).toBe(true);
+    expect(f.received("c_2")).toHaveLength(0);
   }
 });
 

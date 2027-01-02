@@ -27,7 +27,7 @@ function unchanged(root: string, file: Patch) {
 export class TaskReview {
   private readonly files = new Map<string, Patch>();
   private incomplete = false;
-  private repairing = false;
+  private repair?: { allowed:Set<string>; outside:string; revision:string };
   private pending?: { id: string; finish: (allow: boolean) => void };
   private approvals: Promise<void> = Promise.resolve();
   constructor(
@@ -41,7 +41,7 @@ export class TaskReview {
       previous?.(file, before, after, named);
       const name = relative(ctx.cwd!,file);
       const first = this.files.get(name);
-      if (!named || (this.repairing && !first) || before === undefined || after === undefined || after.length > 48000 || before.length > 48000 ||
+      if (!named || (this.repair && !this.repair.allowed.has(name)) || before === undefined || after === undefined || after.length > 48000 || before.length > 48000 ||
           first && first.after !== before || this.files.size >= 50 && !first) {
         this.incomplete = true;
         return;
@@ -96,7 +96,8 @@ export class TaskReview {
   current() {
     try {
       const root = realpathSync(this.ctx.cwd!);
-      return !this.incomplete && [...this.files.values()].every(file => unchanged(root, file));
+      return !this.incomplete && [...this.files.values()].every(file => unchanged(root, file)) &&
+        (!this.repair || this.repair.outside === projectRevision(this.ctx.cwd!,this.repair.allowed));
     } catch { return false; }
   }
 
@@ -176,11 +177,28 @@ export class TaskReview {
     };
   }
 
-  async approveRepair(note: string) {
-    const details = JSON.stringify({ files: [...this.files.keys()], diagnostics: JSON.parse(note) });
-    this.repairing = this.permits("Edit") && await this.ask("交回 Gemini 原任务核实并尝试一次修复",{
+  private canRepair() {
+    return this.ctx.permissionMode !== "plan" && this.ctx.settings?.mode !== "plan" &&
+      this.permits("Edit") && this.current();
+  }
+
+  async approveRepair(note: string, revision = projectRevision(this.ctx.cwd!)) {
+    if (!revision || !this.canRepair()) return null;
+    const files = this.changedFiles();
+    const details = JSON.stringify({files,diagnostics:JSON.parse(note)});
+    if (!await this.ask("交回 Gemini 原任务核实并尝试一次修复",{
       type:"text", text:details,
-    }) && this.current();
-    return this.repairing ? details : null;
+    }) || !this.canRepair()) return null;
+    const allowed = new Set(files);
+    const outside = projectRevision(this.ctx.cwd!,allowed);
+    if (!outside || revision !== projectRevision(this.ctx.cwd!)) return null;
+    this.repair = {allowed,outside,revision};
+    return details;
+  }
+
+  checkRepairSubmission() {
+    if (!this.repair || !this.canRepair() || projectRevision(this.ctx.cwd!) !== this.repair.revision) {
+      throw Error("修复授权或项目版本已变化，未提交修复。");
+    }
   }
 }

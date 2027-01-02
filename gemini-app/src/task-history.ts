@@ -90,7 +90,7 @@ export function recordTest(ctx: TaskScope, chat: string, result: TestResult) {
     const path = linkPath(ctx, chat) + "." + owner(ctx) + ".test";
     const temp = path + "." + randomUUID();
     const status = result.dirty ? "stale" : deriveStatus(result);
-    const data = {status, code:result.exitCode, revision:result.revision};
+    const data = {status, code:result.exitCode, revision:result.revision, partial:!!result.unmatched?.length};
     try {
       writeFileSync(temp, JSON.stringify(data), {mode:0o600,flag:"wx"});
       renameSync(temp,path);
@@ -108,13 +108,14 @@ export function previousTest(ctx: TaskScope, chat: string): string | undefined {
     const stat = lstatSync(path,{throwIfNoEntry:false});
     if (!stat) return;
     if (!safeEntry(stat) || stat.mode & 0o077) return stale;
-    const { status, code, revision } = JSON.parse(readFileSync(path,"utf8"));
+    const { status, code, revision, partial } = JSON.parse(readFileSync(path,"utf8"));
     if (status === "denied") return "最近一次本机测试未获批准，未执行。";
     if (status === "timeout" || status === "cancelled") return "最近一次本机测试超时或已取消，结果未确认。";
     if (status === "not_run") return "最近一次本机测试没有执行有效用例。";
     if (!Number.isInteger(code) || code < 0 || status !== (code===0 ? "passed" : "failed") ||
         typeof revision !== "string" || projectRevision(ctx.cwd) !== revision) return stale;
-    return `本机历史测试记录，退出码 ${code}。项目文件元数据未变，仅证明该次运行，不代表整项任务已验收。`;
+    return `本机历史测试记录，退出码 ${code}。` + (partial ? "部分改动未匹配到测试。" : "") +
+      "项目文件元数据未变，仅证明该次运行，不代表整项任务已验收。";
   } catch { return stale; }
 }
 

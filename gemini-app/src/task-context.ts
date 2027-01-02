@@ -62,12 +62,14 @@ function handoffEvidence(store: Store, chat: string, scope: TaskScope, text: str
 function earlierRequirements(scope: TaskScope, store: Store, chat: string, summary: string, model: string,
   snapshot:ReturnType<typeof buildHandoffSnapshot>) {
   const useful = (value:string) => !/^(?:-|none|无|暂无)?$/i.test(value);
-  let goal = "", constraints = "", decision = "";
+  const correction = /^(?:user corrections?|corrections?|(?:用户)?更正|(?:用户)?纠正)\s*[:：]/i;
+  const current = section(summary,5);
+  let goal = "", constraints = "", decision = "", amended = "";
   let test = previousTest(scope, chat);
   let marker = 0, budget = 100, disconnected = false;
   const paths = new Set(snapshot.changedFiles.map(f=>f.path));
   const read = (id:string) => {
-    const pair=store.lastPair(id);
+    const pair=summaryTurn(store,id);
     marker=pair.at(-1)?.id ?? 0;
     const note = verifiedNote(pair);
     if (note && !mismatch(model,note.reported)) return note.text;
@@ -78,6 +80,7 @@ function earlierRequirements(scope: TaskScope, store: Store, chat: string, summa
     if (useful(initial)) goal = initial;
     if (useful(limits)) constraints = limits;
     if (!decision && useful(update)) decision = update;
+    if (!amended && correction.test(update)) amended = update;
     const index=checkpointIndex(scope,parent,marker,previous);
     if (index?.disconnected) disconnected=true;
     if (index?.partial) snapshot.partial=true;
@@ -106,20 +109,36 @@ function earlierRequirements(scope: TaskScope, store: Store, chat: string, summa
   if (test) items.push(test);
   if (goal && !summary.includes(goal)) items.push("最初目标与验收条件 " + goal.slice(0,1200));
   if (constraints && !summary.includes(constraints)) items.push("最初约束 " + constraints.slice(0,1200));
-  if (decision && !useful(section(summary,5)) && !summary.includes(decision)) items.push("上一次更正 " + decision.slice(0,800));
+  if (amended && !correction.test(current) && !summary.includes(amended)) items.push("最近明确标注的更正 " + amended.slice(0,1200));
+  if (decision && decision!==amended && !useful(current) && !summary.includes(decision)) items.push("前段决策 " + decision.slice(0,800));
   return items.map(line=>sanitizeTestOutput(line,scope.cwd,1400).output);
 }
 
+// A task can save several replies to one summary request. Only expand that turn.
+export function summaryTurn(store: Store, chat: string) {
+  const pair = store.lastPair(chat);
+  if (pair.length < 2 || pair.some(row => row.fromUser)) return pair;
+  const request = store.lastUser(chat);
+  if (!request || !isSummaryRequest(request.message.text(3))) return pair;
+  return [request, ...store.following(request)];
+}
+
 export function verifiedNote(rows: Row[]) {
-  const [question, answer] = rows.slice(-2);
-  if (!question?.fromUser || !answer || answer.fromUser) return;
+  const [question, ...answers] = rows;
+  if (!question?.fromUser || !answers.length || answers.some(row=>row.fromUser || row.chat!==question.chat)) return;
   const request = question.message.text(3);
   if (!isSummaryRequest(request)) return;
-  const reply = readReply(answer.message);
-  if (reply.state !== "done" || reply.errands.length || reply.card || reply.questions || reply.steps.length ||
-      reply.helpers.length || reply.files.length || reply.media.length) return;
-  if (!reply.finished || !validNote(request, reply.text)) return;
-  return reply;
+  const replies = answers.map(row=>readReply(row.message));
+  const last = replies.at(-1)!;
+  const reported = replies.findLast(r=>r.reported)?.reported;
+  for (const reply of replies) {
+    if (!reply.finished || reply.state !== (reply===last ? "done" : "running") ||
+        reply.errands.length || reply.card || reply.questions || reply.steps.length ||
+        reply.helpers.length || reply.files.length || reply.media.length) return;
+    if (reported && mismatch(reported.split(" ")[0]!, reply.reported)) return;
+  }
+  const text = replies.map(r=>r.text).filter(Boolean).join("\n");
+  if (validNote(request, text)) return {text,reported};
 }
 
 /**
@@ -133,7 +152,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   const store = chat.id ? await gemini.store() : null;
   const depth = command ? contextDepth(command) : undefined;
   const history = (n?: number) => store && chat.id
-    ? taskHistory(scope, chat.id, id => verifiedNote(store.lastPair(id))?.text, n) : { count: 0 };
+    ? taskHistory(scope, chat.id, id => verifiedNote(summaryTurn(store,id))?.text, n) : { count: 0 };
   if (depth) return { reply: depth > 0 ? history(depth).note ?? noHistory : noHistory };
   if (command === "/context") {
     const rows = store && chat.id ? await readWhenReady(()=>store.lastPair(chat.id!),signal) : [];
@@ -143,7 +162,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     return { reply: `当前任务估算约 ${used} tokens，${limit ? `下一轮接力阈值 ${limit}` : "仅手动接力"}。可回查 ${history().count} 段接力笔记。\n选择的模型为 ${model}，思考强度跟随 Gemini。\n${reportText(report)}` };
   }
   const manual = command === "/compact";
-  const rows = store && chat.id ? await readWhenReady(()=>store.lastPair(chat.id!),signal) : [];
+  const rows = store && chat.id ? await readWhenReady(()=>summaryTurn(store,chat.id!),signal) : [];
   let summary = verifiedNote(rows);
   let generated = false;
   if (summary && mismatch(model, summary.reported)) {
@@ -154,7 +173,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     const original = chat.id;
     const request = rows.findLast(row=>row.fromUser);
     const tail = rows.at(-1);
-    const summarizing = request?.message.text(3) === summaryRequest;
+    const summarizing = request && isSummaryRequest(request.message.text(3));
     const answer = summarizing && tail && !tail.fromUser ? readReply(tail.message) : undefined;
     const pending = summarizing && (!answer?.finished || answer.state !== "done") ? request : undefined;
     if (!pending && !manual && (!limit || !store || !original || await readWhenReady(()=>usage(store,original),signal) < limit)) return {};
@@ -167,7 +186,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     compacting();
     const sent = pending ?? await chat.send({ text: summaryRequest }, model, signal);
     if (!sent || signal.aborted) return null;
-    if (sent.chat !== original || sent.message.text(3) !== summaryRequest) throw new GeminiError("接力请求未能核验，已停止。");
+    if (sent.chat !== original || !isSummaryRequest(sent.message.text(3))) throw new GeminiError("接力请求未能核验，已停止。");
     const check = (_:number,reply:Reply) => {
       if (reply.card || reply.questions || reply.state === "waiting") throw new GeminiError("接力不需要授权，已停止。");
     };
@@ -176,7 +195,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     const wrong = result.find(reply => mismatch(model, reply.reported));
     if (wrong) throw new GeminiError(`本轮选择了 ${model}。${reportText(wrong.reported, "接力回复")}已保留原任务，未接力。`);
     generated = true;
-    const latest = await readWhenReady(()=>store.lastPair(original),signal);
+    const latest = await readWhenReady(()=>summaryTurn(store,original),signal);
     if (latest[0]?.id === sent.id) summary = verifiedNote(latest);
     if (!summary || mismatch(model, summary.reported)) throw new GeminiError("接力笔记不完整或无法核验，原任务保留。");
   }
@@ -185,8 +204,9 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   if (!store || !original) throw new GeminiError("未找到接力原任务。");
   const text = summary.text;
   const {snapshot,refs} = await readWhenReady(()=>handoffEvidence(store, original, scope, text, signal), signal);
-  const latest = await readWhenReady(()=>store.lastPair(original),signal);
-  if (verifiedNote(latest)?.text !== text) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
+  const latest = await readWhenReady(()=>summaryTurn(store,original),signal);
+  const confirmed = verifiedNote(latest);
+  if (confirmed?.text !== text || confirmed.reported !== summary.reported) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
   const marker = latest.at(-1)?.id;
   const verifiedVersions = marker && checkpointFiles(scope,original,marker,text,snapshot,manual || generated ? refs : undefined);
   if (manual) return { reply: handoffNotice };

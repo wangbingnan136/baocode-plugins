@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { InteractionRequest } from "@baocode/kernel-sdk";
 import { TaskReview } from "../src/task-review";
 import { hostTools } from "../src/host-tools";
-import { reviewLoop } from "../src/loop";
+import { projectRevision, reviewLoop } from "../src/loop";
 
 const temps: string[] = [];
 afterEach(() => {
@@ -76,7 +76,11 @@ test("a red project is repaired once, verified green and kept separate from an i
       current:()=>f.review.current(), snapshot:()=>f.review.snapshot(),
       reviewer:()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:"OK"})}),
       test:async()=>{const result=await check();exits.push(result.exitCode);return result},
-      repair:async()=>{repairs++;f.change("sum.js",bad,good);return true},
+      repair:async(note,revision)=>{
+        if (!await f.review.approveRepair(note,revision)) return false;
+        f.review.checkRepairSubmission();
+        repairs++;f.change("sum.js",bad,good);return true;
+      },
     });
     expect(report).toContain("复验通过");
     expect(exits).toEqual([1,0]);
@@ -294,6 +298,88 @@ test("a timed-out test kills its child processes and reports timeout", async () 
   }
   expect(alive).toBe(false);
 }, 10_000);
+
+test("a repair cannot use expired evidence or withdrawn permissions while approval is pending",async()=>{
+  for(const change of ["dependency","plan","tool"]){
+    const f=setup();
+    f.change("src/a.ts","","broken");
+    writeFileSync(join(f.root,"case.js"),"original");
+    const pending=f.review.approveRepair(JSON.stringify({findings:["wrong amount"]}));
+    await Bun.sleep(10);
+    expect(f.requested).toHaveLength(1);
+    if(change==="dependency")writeFileSync(join(f.root,"case.js"),"changed");
+    if(change==="plan")f.ctx.settings.mode="plan";
+    if(change==="tool")f.ctx.workspace.tools=["Read"];
+    await f.answerNext();
+    expect(await pending).toBeNull();
+  }
+});
+
+test("a workspace alias has the same revision, and exclusions stay project-relative",()=>{
+  const f=setup();
+  f.change("src/sum.js","old","broken");
+  const sibling=setup();
+  const alias=join(sibling.root,"workspace");
+  symlinkSync(f.root,alias,"dir");
+  const revision=projectRevision(f.root);
+  expect(revision).toBeTruthy();
+  expect(projectRevision(alias)).toBe(revision);
+  const allowed=new Set(["src/sum.js"]);
+  const before=projectRevision(alias,allowed);
+  f.change("src/sum.js","broken","fixed");
+  expect(projectRevision(alias)).not.toBe(revision);
+  expect(projectRevision(f.root,allowed)).toBe(before);
+  writeFileSync(join(f.root,"check.js"),"changed");
+  expect(projectRevision(alias,allowed)).not.toBe(before);
+});
+
+test("a queued repair rechecks its approved root and a replaced test cannot certify the repair",async()=>{
+  const f=setup({testArgv:JSON.stringify([process.execPath,"check.js"])});
+  f.change("sum.js","old","broken");
+  writeFileSync(join(f.root,"check.js"),"process.exit(1)");
+  const pending=f.review.approveRepair(JSON.stringify({findings:["wrong amount"]}));
+  await f.answerNext();
+  expect(await pending).toContain("sum.js");
+  expect(()=>f.review.checkRepairSubmission()).not.toThrow();
+  f.ctx.permissionMode="plan";
+  expect(()=>f.review.checkRepairSubmission()).toThrow();
+  f.ctx.permissionMode="default";
+  writeFileSync(join(f.root,"check.js"),"process.exit(0)");
+  expect(()=>f.review.checkRepairSubmission()).toThrow();
+  expect(f.review.current()).toBe(false);
+  f.change("sum.js","broken","fixed");
+  expect(f.review.current()).toBe(false);
+  expect(f.review.testRunner()).toBeUndefined();
+});
+
+test("passing tests for only one of two edited modules cannot certify the other module",async()=>{
+  const f=setup();
+  f.change("src/split.js","","export const split=()=>713;");
+  f.change("src/ledger.js","","export const ledger=()=>-1;");
+  writeFileSync(join(f.root,"src/split.test.js"),'import {test,expect} from "bun:test";import {split} from "./split";test("amount",()=>expect(split()).toBe(713));');
+  const materials:string[]=[];
+  const pending=reviewLoop({
+    question:"both conserve 713",signal:f.controller.signal,model:"Neon",parallel:true,
+    current:()=>f.review.current(),snapshot:()=>f.review.snapshot(),test:f.review.testRunner(),
+    reviewer:()=>({reported:"Neon",turn:async(prompt)=>{
+      materials.push(prompt);
+      return {chat:crypto.randomUUID(),text:"OK"};
+    }}),
+    repair:async()=>{throw Error("a coverage gap is not a diagnosis")},
+  });
+  await f.answerNext();await f.answerNext();await f.answerNext();
+  const result=await pending;
+  expect(result).not.toContain("审查通过");
+  expect(result).toContain("src/ledger.js");
+  expect(result).toContain("未匹配");
+  expect(JSON.stringify(f.requested.at(-1))).toContain("src/ledger.js");
+  expect(materials).toHaveLength(2);
+  for(const prompt of materials){
+    const data=JSON.parse(prompt.split("\n\n").at(-1)!);
+    expect(data.test.exitCode).toBe(0);
+    expect(data.test.unmatched).toEqual(["src/ledger.js"]);
+  }
+});
 
 test("a repair that touches another file cannot be reviewed again", async () => {
   const f = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });

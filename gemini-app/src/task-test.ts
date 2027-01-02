@@ -21,6 +21,7 @@ export type TestPlan = {
   cwd: string;
   timeoutMs: number;
   files: string[];
+  unmatched?: string[];
   reason: string;
 };
 
@@ -34,6 +35,7 @@ export type TestResult = {
   status?: TestStatus;
   source?: TestSource;
   files?: string[];
+  unmatched?: string[];
   argv?: string[];
   cwd?: string;
   timeoutMs?: number;
@@ -402,6 +404,14 @@ export function detectTestPlan(
   }
   const files = relevantTests(root, changed);
   if (!files) return undefined;
+  const selected = detectedPlan(root, files, limit);
+  if (!selected) return;
+  const unmatched = changed.filter(path => PRODUCT_SOURCE.test(path) && !isTestPath(path) &&
+    !candidatesFor(path).some(name=>files.includes(name)));
+  return unmatched.length ? {...selected,unmatched} : selected;
+}
+
+function detectedPlan(root: string, files: string[], limit: number) {
   const language = languageOf(files[0]!);
   if (!language || files.some((file) => languageOf(file) !== language)) return undefined;
   if (language === "js") return jsPlan(root, files, limit);
@@ -428,6 +438,7 @@ export function approvalForTest(plan: TestPlan) {
     `参数：${plan.argv.map((arg) => JSON.stringify(arg)).join(" ")}`,
     `时间上限：${Math.round(plan.timeoutMs / 1000)} 秒（${plan.timeoutMs} ms）`,
     `选择依据：${plan.reason}`,
+    ...(plan.unmatched?.length ? ["未匹配到对应测试的代码文件：" + plan.unmatched.join("、")] : []),
     `交给审阅者的脱敏摘要：退出状态、退出码、所选测试文件、时间上限，以及最多 ${MAX_TEST_OUTPUT} 字的脱敏输出（隐去密钥、令牌与本机用户路径）。`,
     "测试会在本机项目中运行代码，可能读写文件或联网；本次批准只对这一次运行有效，请仅在可信项目中批准。",
   ].join("\n");
@@ -503,6 +514,7 @@ export async function runTestPlan(plan: TestPlan, signal: AbortSignal): Promise<
   const metadata = {
     source: plan.source,
     files: [...plan.files],
+    ...(plan.unmatched?.length && {unmatched:[...plan.unmatched]}),
     argv: [...plan.argv],
     cwd: plan.cwd,
     timeoutMs: plan.timeoutMs,

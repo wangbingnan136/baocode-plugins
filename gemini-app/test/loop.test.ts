@@ -94,6 +94,17 @@ test("only a reviewer that could not start can fall back to sequential delivery"
   expect(calls).toBe(2);
 });
 
+test("a different successful check cannot erase the original failing check after repair",async()=>{
+  const {work}=setup();
+  let phase=0;
+  work.test=async()=>phase++===0
+    ? {source:"detected",files:["a.test.ts","b.test.ts"],argv:["bun","test","a.test.ts","b.test.ts"],output:"b failed: 0 missing",exitCode:1}
+    : {source:"detected",files:["a.test.ts"],argv:["bun","test","a.test.ts"],output:"a passed",exitCode:0};
+  const result=await reviewLoop(work);
+  expect(result).not.toContain("复验通过");
+  expect(result).toContain("测试范围");
+});
+
 test("a second failing test or unchanged output cannot start another repair",async()=>{
   const {work,events}=setup();
   work.test=async()=>({exitCode:1,output:"0 missing"});

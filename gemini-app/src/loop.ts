@@ -1,8 +1,8 @@
 import { ReviewPending } from "./app";
 import type { Reviewer } from "./reviewer";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { verifiedReviewer } from "./model";
 import {
   MAX_TEST_OUTPUT,
@@ -16,11 +16,13 @@ import {
 export type { Patch, TestResult } from "./task-test";
 
 // Local metadata only. Skip dependency trees like the task change tracker.
-export function projectRevision(root: string) {
-  const dirs = [root];
+export function projectRevision(root: string, excluded?: ReadonlySet<string>) {
   const rows: string[] = [];
   const end = performance.now() + 750;
   try {
+    // The test process sees the physical cwd even when the host opened a directory alias.
+    const base = realpathSync(root);
+    const dirs = [base];
     while (dirs.length) {
       const dir = dirs.pop()!;
       for (const item of readdirSync(dir, {withFileTypes:true})) {
@@ -29,12 +31,13 @@ export function projectRevision(root: string) {
         const path = join(dir,item.name);
         if (item.isDirectory()) dirs.push(path);
         else {
+          if (excluded?.has(relative(base,path))) continue;
           const stat = lstatSync(path,{bigint:true});
           rows.push(JSON.stringify([path,String(stat.ino),String(stat.ctimeNs),String(stat.size)]));
         }
       }
     }
-    return createHash("sha256").update(rows.sort().join("\n")).digest("hex");
+    return createHash("sha256").update(rows.sort().join("\n") || base).digest("hex");
   } catch { return null; }
 }
 
@@ -52,7 +55,7 @@ export interface ReviewWork {
   current(): boolean;
   reviewer(): Reviewer;
   test?(): Promise<TestResult>;
-  repair(note: string): Promise<boolean>;
+  repair(note: string, revision?: string): Promise<boolean>;
   progress?(message: string): void;
 }
 
@@ -106,6 +109,7 @@ function testEvidence(test: TestResult | null | undefined, budget = MAX_TEST_OUT
     dirty: test.dirty === true,
     ...(typeof test.timeoutMs === "number" ? { timeoutMs: test.timeoutMs } : {}),
     ...(test.files ? { files: test.files } : {}),
+    ...(test.unmatched?.length ? { unmatched: test.unmatched } : {}),
     truncated: test.truncated === true || clean.truncated,
     output: clean.output,
   };
@@ -140,6 +144,7 @@ export async function reviewLoop(work: ReviewWork): Promise<string> {
   let unresolved = "";
   let allowed: Set<string> | undefined;
   let previousChanges: Patch[] | undefined;
+  let testScope: string | undefined;
   let repaired = false;
   for (const phase of ["审查", "复验"]) {
     work.signal.throwIfAborted();
@@ -168,6 +173,13 @@ export async function reviewLoop(work: ReviewWork): Promise<string> {
         return test.timedOut || test.status === "timeout"
           ? "测试超时且项目发生了变化或写出了产物，结果已过期，未判定通过。"
           : expired;
+      }
+      if (test && ["passed","failed"].includes(deriveStatus(test))) {
+        const scope = JSON.stringify([test.source,test.cwd,test.argv,test.files]);
+        if (testScope && scope !== testScope) {
+          return "复验的命令、目录或测试范围发生变化，原问题仍待验证。\n" + unresolved;
+        }
+        testScope = scope;
       }
     }
 
@@ -205,6 +217,9 @@ export async function reviewLoop(work: ReviewWork): Promise<string> {
       return lines.join("\n");
     }
     if (!findings.length && (!test || passed)) {
+      if (test?.unmatched?.length) {
+        return state + "。以下代码文件未匹配到对应测试，未完成整轮验收。\n" + test.unmatched.join("、");
+      }
       return passed
         ? `L3 ${phase}通过。\n${state}，${roles.length} 位审阅者未报告缺陷。`
         : `L3 未发现明确缺陷。${state}，未完成验收。`;
@@ -219,7 +234,10 @@ export async function reviewLoop(work: ReviewWork): Promise<string> {
     const failedTest = test && !passed ? sanitizeTestOutput(test.output ?? "", undefined, MAX_TEST_OUTPUT).output : undefined;
     const details = { findings, failedTest };
     work.progress?.("L3 已发现问题，交回原会话核实。");
-    if (!await work.repair(JSON.stringify(details))) return "L3 未执行有效修复。\n" + summary;
+    if (!await work.repair(JSON.stringify(details),test?.revision)) {
+      if (test?.revision && (!test.cwd || projectRevision(test.cwd) !== test.revision)) return stale;
+      return "L3 未执行有效修复。\n" + summary;
+    }
   }
   return incomplete;
 }

@@ -140,6 +140,10 @@ export class Store {
     return this.tail(chat, 2);
   }
 
+  lastUser(chat: string) {
+    return this.rows("Z_PK = (SELECT Z_PK FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 1 ORDER BY ZMESSAGEINDEX DESC, Z_PK DESC LIMIT 1)", chat)[0];
+  }
+
   /** Stream only this task's replies at handoff. Never retain or replay the full transcript. */
   *replyMessages(chat: string): Generator<Pick<Row, "id" | "version" | "message"> | null> {
     const rows = this.db.query<{ id:number; version:number; sealed: Uint8Array }, [string]>(

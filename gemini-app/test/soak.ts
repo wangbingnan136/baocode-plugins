@@ -14,12 +14,14 @@ const threads = 6, turns = 100, interval = 10;
 const root = mkdtempSync(join(tmpdir(),"neon-soak-"));
 const fixture = new FakeGemini(), store = new Store(fixture.path,fixture.key);
 const owners = new Map<string,string>(), delivered = new Set<string>();
-let selected = "", summaries = 0, replays = 0, recoveries = 0;
+let selected = "", summaries = 0, replays = 0, recoveries = 0, split = 0;
 const epochs = new Map<string,number>();
 function note(tag:string,epoch:number) {
   if (epoch===1) return checkpoint(tag).replace("goal","accept-"+tag).replace("constraints","protect-"+tag);
   // Subsequent summaries progressively drop the goal, prohibitions and last correction.
-  return checkpoint(epoch===2 || epoch===6 ? tag+" policy-"+epoch : "-").replace("facts","owner-"+tag);
+  const decision = epoch===2 || epoch===6 ? "Correction: "+tag+" policy-"+epoch :
+    epoch%2 ? "rename validator-"+epoch : "-";
+  return checkpoint(decision).replace("facts","owner-"+tag);
 }
 const start = performance.now();
 const app = {
@@ -66,6 +68,12 @@ const app = {
       reply=key+(Number(round)%interval===0 ? "长".repeat(256000) : "");
     }
     fixture.add(chat,true,[[3,text]]);
+    if (text===summaryRequest && epochs.get(owner!)!%2===1) {
+      const part=reply.indexOf("[5]");
+      fixture.add(chat,false,[[3,reply.slice(0,part)],[31,[[5,[[1,4]]]]],[32,2],[47,"Neon"]]);
+      reply=reply.slice(part);
+      split++;
+    }
     setTimeout(()=>fixture.add(chat,false,[[3,reply],[32,2],[47,"Neon"]]),10);
     return "";
   },
@@ -109,9 +117,11 @@ try {
   assert.equal(summaries,threads*Math.floor((turns-1)/interval));
   assert.equal(owners.size,summaries+threads);
   assert.equal(recoveries,summaries);
-  console.log({threads,turns:delivered.size,summaries,recoveries,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
+  assert.equal(split,threads*Math.ceil((turns-1)/interval/2));
+  console.log({threads,turns:delivered.size,summaries,split,recoveries,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
 }finally{
   store.close();
+  fixture.close();
   rmSync(root,{recursive:true,force:true});
   rmSync(dirname(fixture.path),{recursive:true,force:true});
 }
