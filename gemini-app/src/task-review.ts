@@ -2,8 +2,8 @@ import type { ApprovalPreview, KernelSessionContext } from "@baocode/kernel-sdk"
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import { stretch, type Changes } from "./changes";
-import { checkedRun, projectRevision, type Patch, type TestResult } from "./loop";
+import { MAX_BYTES, MAX_FILES, stretch, type Changes } from "./changes";
+import { checkedRun, projectRevision, reviewParts, type Patch, type TestResult } from "./loop";
 import {
   approvalForTest,
   detectTestPlan,
@@ -20,7 +20,7 @@ function unchanged(root: string, file: Patch) {
   const path = resolve(root, file.path);
   if (realpathSync(dirname(path)) !== dirname(path)) return false;
   const stat = lstatSync(path);
-  return stat.isFile() && stat.nlink === 1 && stat.size <= 48_000 && readFileSync(path, "utf8") === file.after;
+  return stat.isFile() && stat.nlink === 1 && stat.size <= MAX_BYTES && readFileSync(path, "utf8") === file.after;
 }
 
 /** Only named text edits from this task are eligible. Never upload a workspace scan. */
@@ -33,7 +33,7 @@ export class TaskReview {
   constructor(
     private ctx: KernelSessionContext,
     private signal: AbortSignal,
-    changes: Changes,
+    private changes: Changes,
     private readonly timeoutMs = TEST_TIMEOUT_MS,
   ) {
     const previous = changes.onChange;
@@ -41,8 +41,9 @@ export class TaskReview {
       previous?.(file, before, after, named);
       const name = relative(ctx.cwd!,file);
       const first = this.files.get(name);
-      if (!named || (this.repair && !this.repair.allowed.has(name)) || before === undefined || after === undefined || after.length > 48000 || before.length > 48000 ||
-          first && first.after !== before || this.files.size >= 50 && !first) {
+      if (!named || (this.repair && !this.repair.allowed.has(name)) || before === undefined || after === undefined ||
+          Buffer.byteLength(after)>MAX_BYTES || Buffer.byteLength(before)>MAX_BYTES ||
+          first && first.after !== before || this.files.size >= MAX_FILES && !first) {
         this.incomplete = true;
         return;
       }
@@ -50,7 +51,7 @@ export class TaskReview {
     };
   }
 
-  get changed() { return this.incomplete || this.files.size > 0; }
+  get changed() { return this.changes.partial || this.incomplete || this.files.size > 0; }
 
   answer(id: string, allow: boolean) {
     if (id !== this.pending?.id) return false;
@@ -96,7 +97,7 @@ export class TaskReview {
   current() {
     try {
       const root = realpathSync(this.ctx.cwd!);
-      return !this.incomplete && [...this.files.values()].every(file => unchanged(root, file)) &&
+      return !this.changes.partial && !this.incomplete && [...this.files.values()].every(file => unchanged(root, file)) &&
         (!this.repair || this.repair.outside === projectRevision(this.ctx.cwd!,this.repair.allowed));
     } catch { return false; }
   }
@@ -112,11 +113,16 @@ export class TaskReview {
       if(file.before===file.after) continue;
       const patch = {path:file.path, ...stretch(file.before,file.after)};
       const lines = (text:string,type:"removed"|"added") => text.split("\n").map((text,i)=>({type,lineNumber:i+1,text}));
-      if (!await this.ask("将改动片段交给独立的 Gemini 任务审阅",{
-        type:"diff",path:resolve(this.ctx.cwd!,file.path),
-        lines:[...lines(patch.before,"removed"),...lines(patch.after,"added")],
-      })) return [];
-      if (!this.current()) return [];
+      const before=reviewParts(patch.before), after=reviewParts(patch.after);
+      const count=Math.max(before.length,after.length);
+      for(let part=0;part<count;part++){
+        const label=count===1 ? "" : ` · 第 ${part+1}/${count} 段`;
+        if (!await this.ask("将改动片段交给独立的 Gemini 任务审阅（超长时分段发送）"+label,{
+          type:"diff",path:resolve(this.ctx.cwd!,file.path),
+          lines:[...lines(before[part]??"","removed"),...lines(after[part]??"","added")],
+        })) return [];
+        if (!this.permits("Read") || !this.current()) return [];
+      }
       out.push(patch);
     }
     return out;

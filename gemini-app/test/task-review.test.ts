@@ -134,6 +134,52 @@ test("a changed test file or unedited dependency during review invalidates a rea
   }
 });
 
+test("a small edit in a large source shares only the approved diff and a later edit invalidates it",async()=>{
+  const f=setup();
+  const prefix="// original private context\n".repeat(12000);
+  f.change("large.ts",prefix+"export const a=1;\n",prefix+"export const a=2;\n");
+  expect(f.review.current()).toBe(true);
+  const pending=f.review.snapshot();
+  await f.answerNext();
+  expect(await pending).toEqual([{path:"large.ts",before:"export const a=1;\n",after:"export const a=2;\n"}]);
+  expect(JSON.stringify(f.requested)).not.toContain("private context");
+  writeFileSync(join(f.root,"large.ts"),prefix+"export const a=3;\n");
+  expect(f.review.current()).toBe(false);
+});
+
+test("a long change requires approval of every part, without dropping the leading or trailing text",async()=>{
+  for(const allow of [true,false]){
+    const f=setup();
+    const text="中".repeat(45999)+"😀".repeat(4500)+"END";
+    f.change("a.ts","old",text);
+    const pending=f.review.snapshot();
+    await f.answerNext();
+    await f.answerNext(allow);
+    const snapshot=await pending;
+    expect(f.requested).toHaveLength(2);
+    expect(snapshot).toEqual(allow?[{path:"a.ts",before:"old",after:text}]:[]);
+    const shared=f.requested.map((r:any)=>r.preview.lines.filter((l:any)=>l.type==="added").map((l:any)=>l.text).join("\n"));
+    expect(shared[0]).toHaveLength(45999);
+    expect(shared.join("")).toBe(text);
+  }
+});
+
+test("a hidden fifty-first file cannot be certified even when all displayed edits are named",async()=>{
+  const f=setup();
+  const {Changes}=await import("../src/changes");
+  const tracker=new Changes(f.root,[],Date.now()-100);
+  const audit=new TaskReview(f.ctx,f.controller.signal,tracker);
+  const paths=Array.from({length:51},(_,i)=>join(f.root,"file-"+i+".ts"));
+  tracker.name(paths);
+  for(const file of paths)writeFileSync(file,"export const n=1;");
+  expect(tracker.take(0)).toHaveLength(50);
+  expect(audit.changed).toBe(true);
+  expect(audit.current()).toBe(false);
+  expect(await audit.snapshot()).toEqual([]);
+  expect(audit.testRunner()).toBeUndefined();
+  expect(f.requested).toBeEmpty();
+});
+
 test("only named text changes can be shared after explicit approval, and external edits stop review", async () => {
   const f = setup();
   f.change("src/a.ts", "", "one\n");

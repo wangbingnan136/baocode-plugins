@@ -80,6 +80,15 @@ test("tells an edit by a text that is there only once, as BaoCode finds it by th
   }
 });
 
+test("a deletion at the end of a long repeated block keeps enough context for an exact undo",()=>{
+  const run="same value\n".repeat(6000);
+  const previous="untouched\n"+run+"removed\n";
+  const current="untouched\n"+run;
+  const diff=stretch(previous,current);
+  expect(diff.after).toBe(run);
+  expect(current.replace(diff.after,()=>diff.before)).toBe(previous);
+});
+
 test("lists what it cannot or had better not read, such as a model being trained, without its lines", async () => {
   const { folder, copy, backUp, file } = project();
   writeFileSync(file("large.txt"), "大\n".repeat(1 << 20));

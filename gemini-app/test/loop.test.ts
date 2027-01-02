@@ -105,6 +105,33 @@ test("a different successful check cannot erase the original failing check after
   expect(result).toContain("测试范围");
 });
 
+test("both reviewers need distinct identities and every part must be acknowledged by its original reviewer",async()=>{
+  for(const failure of ["same","switch","missing","updated","none"]){
+    const {work}=setup();
+    let created=0,checks=0;
+    work.snapshot=async()=>[{path:"a.ts",before:"a".repeat(32500),after:"b".repeat(29000)}];
+    work.test=async()=>{checks++;return {exitCode:0,output:"ok"}};
+    work.reviewer=()=>{
+      const role=++created;
+      let part=0;
+      return {reported:"Neon",turn:async(text)=>{
+        part++;
+        expect(text).toStartWith("分段复核 "+part+"/2");
+        if (failure==="missing" && role===2 && part===2)throw new ReviewPending();
+        if (failure==="updated" && role===1 && part===2){
+          let stale=true;
+          work.current=()=>{if(!stale)return true;stale=false;return false};
+        }
+        return {chat:failure==="same"?"x":failure==="switch"?role+"-"+part:"r"+role,text:part===1?"ACK 1/2":"OK"};
+      }};
+    };
+    const result=await reviewLoop(work);
+    expect(result.includes("审查通过")).toBe(failure==="none");
+    expect(checks).toBe(1);
+    expect(created).toBeLessThan(3);
+  }
+});
+
 test("a second failing test or unchanged output cannot start another repair",async()=>{
   const {work,events}=setup();
   work.test=async()=>({exitCode:1,output:"0 missing"});
