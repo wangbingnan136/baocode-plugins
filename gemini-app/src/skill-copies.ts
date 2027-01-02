@@ -116,6 +116,15 @@ function inspectSkillDir(sourceDir: string): string {
   const skillFile = join(root, "SKILL.md");
   const skillStat = lstatSync(skillFile, { throwIfNoEntry: false });
   if (!skillStat?.isFile() || skillStat.nlink !== 1) throw Error("SKILL.md must be a regular file");
+  // Only explicit Markdown links to bundled files. No shell expansion, network or dependency installation.
+  for (const link of readFileSync(skillFile,"utf8").matchAll(/\]\(<?((?:\.\/)?(?:scripts|references|assets)\/[^\s)>?#]+)/g)) {
+    const path=decodeURIComponent(link[1]!);
+    if (path.split("/").some(part=>["..",".git","node_modules"].includes(part)) || path.includes("\\") || path.includes("\0")) {
+      throw Error("Bundled dependency escapes the skill copy");
+    }
+    const stat=lstatSync(join(root,path),{throwIfNoEntry:false});
+    if (!stat || stat.isSymbolicLink()) throw Error("Missing skill dependency");
+  }
   return root;
 }
 
@@ -131,23 +140,27 @@ function copyTree(source: string, target: string, root: string) {
   }
   if (!stat.isFile() || stat.nlink !== 1) throw Error("Refusing non-regular file during copy");
   cpSync(source, target, { force: false, errorOnExist: true, dereference: false });
-  chmodSync(target, 0o600);
+  chmodSync(target, 0o600 | (stat.mode & 0o100));
 }
 
-function treeDigest(dir: string): string {
+function treeDigest(dir: string, staged=false): string {
   const hash = createHash("sha256");
   const walk = (current: string, prefix: string) => {
     for (const entry of readdirSync(current).sort()) {
-      if (entry === "node_modules" || entry === ".git") continue;
+      if (entry === "node_modules" || entry === ".git") {
+        if (staged) throw Error("Unexpected directory in skill copy");
+        continue;
+      }
       const full = join(current, entry);
       const stat = lstatSync(full);
+      if (staged && (stat.uid!==process.getuid!() || stat.mode&0o077)) throw Error("Unsafe skill copy permissions");
       if (stat.isSymbolicLink() || !stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1)) throw Error("Invalid link in skill copy");
       const rel = prefix ? `${prefix}/${entry}` : entry;
       if (stat.isDirectory()) {
         hash.update(`D:${rel}\0`);
         walk(full, rel);
       } else {
-        hash.update(`F:${rel}:${stat.size}\0`);
+        hash.update([rel,stat.size,stat.mode&0o100].join("\0")+"\0");
         hash.update(readFileSync(full));
       }
     }
@@ -171,15 +184,15 @@ function stageSkill(root: string, name: string, source: string, digest: string) 
   const existing = lstatSync(target, { throwIfNoEntry: false });
   if (existing) {
     if (!existing.isDirectory()) throw Error("Invalid skill copy");
-    if (treeDigest(target) === digest) return target;
+    if (treeDigest(target,true) === digest) return target;
   }
   const temp = mkdtempSync(join(root, ".stage-"));
   try {
     copyTree(source, temp, source);
-    if (treeDigest(temp) !== digest) throw Error("Skill changed during copy");
+    if (treeDigest(temp,true) !== digest) throw Error("Skill changed during copy");
     if (existing) rmSync(target, {recursive:true});
     try { renameSync(temp,target); } catch(error) {
-      if (!lstatSync(target).isDirectory() || treeDigest(target) !== digest) throw error;
+      if (!lstatSync(target).isDirectory() || treeDigest(target,true) !== digest) throw error;
     }
     return target;
   } finally { rmSync(temp, {recursive:true,force:true}); }
@@ -315,6 +328,7 @@ function recordFailure(name: string, error: unknown, failed: { name: string; rea
   const message = error instanceof Error ? error.message : String(error);
   const safeReason = /sensitive|Sensitive|链接|硬链接|linked|Symbolic|越界|outside|escape|敏感/.test(message)
     ? "涉及敏感文件、链接或越界路径，拒绝复制"
+    : message==="Missing skill dependency" ? "缺少技能说明中引用的随附文件，已跳过该技能"
     : "复制或校验失败，已跳过该技能";
   failed.push({ name, reason: safeReason });
   notes.push(`技能 ${name} 未加载：${safeReason}`);

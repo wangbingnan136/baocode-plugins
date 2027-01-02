@@ -166,6 +166,36 @@ import { afterEach } from "bun:test";
 import { sessionRules } from "../src/abilities";
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
+test("a skill copy keeps only the owner executable bit, tracks mode changes and refuses missing or escaping bundled files",async()=>{
+  const root=temp("skill-files-"),base=join(root,"stage");
+  const entries=["good","missing","escape","ignored"].map(name=>{
+    const path=join(root,name,"SKILL.md");
+    mkdirSync(join(root,name,"scripts"),{recursive:true});
+    return {name,path};
+  });
+  const path=join(root,"good/scripts/check.sh");
+  writeFileSync(path,"#!/bin/sh\nexit 42\n");
+  chmodSync(path,0o755);
+  writeFileSync(entries[0]!.path,"Read [check](./scripts/check.sh) and [web](https://invalid.example/docs)");
+  writeFileSync(entries[1]!.path,"[script](scripts/missing.js)");
+  writeFileSync(entries[2]!.path,"[secret](scripts/../../other/file.md)");
+  writeFileSync(entries[3]!.path,"[tool](scripts/node_modules/bin/tool.js)");
+  const run=()=>prepareSkills({skills:entries,files:[]},{base,cwd:root});
+  const first=await run();
+  expect(first.skills.map(s=>s.name)).toEqual(["good"]);
+  expect(first.failed).toHaveLength(3);
+  const staged=join(first.folder,"good/scripts/check.sh");
+  expect(lstatSync(staged).mode&0o777).toBe(0o700);
+  chmodSync(path,0o644);
+  const second=await run();
+  expect(first.folder).not.toBe(second.folder);
+  expect(lstatSync(staged).mode&0o777).toBe(0o700);
+  expect(lstatSync(join(second.folder,"good/scripts/check.sh")).mode&0o777).toBe(0o600);
+  expect(expandManualSkill("/missing",{commands:[{...entries[1],isSkill:true}]},{base,cwd:root})).toBeNull();
+  symlinkSync(root,join(second.folder,"good/node_modules"));
+  expect((await run()).skills).toBeEmpty();
+});
+
 test("skills are isolated by workspace and content version, never overwritten by another workspace", async () => {
   const root = temp("gd-skill-iso-");
   const source = join(root, "shared-source");

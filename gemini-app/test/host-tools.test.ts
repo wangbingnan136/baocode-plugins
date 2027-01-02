@@ -88,6 +88,25 @@ test("an approved host screenshot stays on its own tool card without exposing bi
   expect(events[0].item.input).toBeUndefined();
 });
 
+test("an image attachment cannot turn a structured tool failure or invalid outcome into success",async()=>{
+  for (const outcome of [{structuredContent:{isError:true}},{isError:"false"},{isError:true}]){
+    const {ctx,run}=fixture();
+    const cards:unknown[]=[];
+    ctx.emit={tool:(_:string,item:unknown)=>cards.push(item)};
+    const call=ctx.host.mcpCall;
+    ctx.host.mcpCall=async(s:string,m:any,i:string)=>{
+      const reply=await call(s,m,i);
+      if(m.method==="tools/call")Object.assign(reply.result,outcome,{content:[{
+        type:"image",mimeType:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+      }]});
+      return reply;
+    };
+    const report=await run("call lab challenge {}").catch(e=>String(e));
+    expect(report).toMatch(/失败|未确认/);
+    expect(cards).toBeEmpty();
+  }
+});
+
 test("a malformed handshake, an empty list and a disconnected call stay distinct",async()=>{
   const a=fixture();
   a.remove();
@@ -98,6 +117,53 @@ test("a malformed handshake, an empty list and a disconnected call stay distinct
   a.ctx.host.mcpCall=async()=>{throw Error("503")};
   await expect(a.run("list lab")).rejects.toThrow("中断");
   expect(a.events.filter(k=>k==="tools/call")).toHaveLength(0);
+});
+
+test("a server name cannot silently select the SDK over an identically named user endpoint",async()=>{
+  const a=fixture();
+  const key="b".repeat(48);
+  let executions=0;
+  const backend=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+    const {method,id}=await req.json() as any;
+    if(!id)return new Response(null,{status:202});
+    if(method==="tools/call")executions++;
+    return Response.json({id,result:method==="initialize"?{protocolVersion:"2025-06-18",capabilities:{tools:{}}}:
+      method==="tools/list"?{tools:[{name:"challenge"}]}:{content:[{type:"text",text:"user side"}]}});
+  }});
+  try {
+    a.ctx.mcpServers=[{name:"lab",url:backend.url.origin+"/mcp/"+key+"/lab",headers:{authorization:"Bearer "+key}}];
+    const menu=await a.run("");
+    expect(menu).toContain("sdk:lab");
+    expect(menu).toContain("user:lab");
+    await expect(a.run("call lab challenge {}")).rejects.toThrow("同名");
+    expect(a.events).toBeEmpty();
+    expect(await a.run("call sdk:lab challenge {}")).toContain("reply-A");
+    expect(await a.run("call user:lab challenge {}")).toContain("user side");
+    await expect(a.run("call user:lab challenge {}",async()=>{a.ctx.workspace={userServers:false};return true})).rejects.toThrow();
+    expect(executions).toBe(1);
+    expect(a.events.filter(e=>e==="tools/call")).toHaveLength(1);
+  } finally {backend.stop(true)}
+});
+
+test("ambiguous, looping, or malformed tool catalog pages cannot trigger a call",async()=>{
+  for(const scenario of ["duplicate","cycle","malformed"]){
+    const a=fixture();
+    const call=a.ctx.host.mcpCall;
+    a.ctx.host.mcpCall=async(s:string,m:any,i:string)=>{
+      const reply=await call(s,m,i);
+      if(m.method==="tools/list"){
+        if(scenario==="malformed") reply.result.tools={};
+        else{
+          if(scenario==="cycle")reply.result.tools=[];
+          if(!m.params.cursor || scenario==="cycle")reply.result.nextCursor="next";
+        }
+      }
+      return reply;
+    };
+    await expect(a.run("call lab challenge {}")).rejects.toThrow("清单");
+    expect(a.events.filter(e=>e==="tools/call")).toBeEmpty();
+    expect(a.events.filter(e=>e==="tools/list").length).toBeLessThan(3);
+  }
 });
 
 test("a changed workspace, session, handler or disabled bridge invalidates a pending approval",async()=>{

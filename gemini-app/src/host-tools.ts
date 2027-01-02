@@ -14,10 +14,13 @@ function visible(ctx: KernelSessionContext) {
   ].filter(n=>enabled(ctx,n) && (namePattern.test(n) || (n.length<=256 && /^plugin:[\w.-]+:[\w.-]+$/.test(n)))));
 }
 
-function target(ctx: KernelSessionContext, name: string) {
+function target(ctx: KernelSessionContext, name: string, source?:string) {
   if (!ctx.instanceId || !visible(ctx).has(name)) throw Error("当前会话未提供该服务。");
-  if (ctx.sdkServers?.includes(name)) return undefined;
-  const servers = ctx.mcpServers.filter(s=>s.name===name);
+  const sdk=ctx.sdkServers?.includes(name);
+  const servers = ctx.workspace?.userServers===false ? [] : (ctx.mcpServers??[]).filter(s=>s.name===name);
+  if (!source && sdk && servers.length) throw Error(`存在同名服务，请明确选择 sdk:${name} 或 user:${name}。`);
+  if (source==="sdk" && !sdk) throw Error("当前会话未提供该宿主服务。");
+  if (sdk && source!=="user") return undefined;
   if (servers.length!==1) throw Error("服务归属不唯一。");
   const endpoint = servers[0]!;
   const address = new URL(endpoint.url);
@@ -61,11 +64,18 @@ function screenshots(entries: unknown[]): ImageAttachment[] {
 /** Only a user-confirmed local turn can use a host capability. The App never receives a transport address. */
 export async function hostTools(ctx: KernelSessionContext, input: string, signal: AbortSignal, approve: Approve) {
   const names = visible(ctx);
-  if (!input.trim()) return "DioCode 提供的服务（需单次确认）\n"+([...names].join("、") || "无")+"\n"+help;
+  if (!input.trim()) {
+    const labels=[...names].flatMap(name=>ctx.sdkServers?.includes(name) &&
+      ctx.workspace?.userServers!==false && ctx.mcpServers?.some(s=>s.name===name)
+      ? ["sdk:"+name,"user:"+name] : [name]);
+    return "DioCode 提供的服务（需单次确认）\n"+(labels.join("、") || "无")+"\n"+help;
+  }
   const parsed = /^(list|call|resources|read)\s+(\S+)(?:\s+([\s\S]+))?$/.exec(input.trim());
   if (!parsed) throw Error(help);
-  const [,verb,name,rest=""] = parsed as unknown as [string,keyof typeof methods,string,string?];
-  const endpoint = target(ctx,name);
+  const [,verb,label,rest=""] = parsed as unknown as [string,keyof typeof methods,string,string?];
+  const source=/^(sdk|user):/.exec(label)?.[1];
+  const name=source ? label.slice(source.length+1) : label;
+  const endpoint = target(ctx,name,source);
   const { instanceId: instance, sessionId, cwd, accountId } = ctx;
   const address = endpoint?.url;
   const call = ctx.host.mcpCall;
@@ -73,7 +83,7 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
   const check = () => {
     if (verb==="call" && !enabled(ctx,name,String(params.name))) throw Error("该工具已停用。");
     if (instance !== ctx.instanceId || cwd !== ctx.cwd || sessionId !== ctx.sessionId || accountId !== ctx.accountId ||
-        target(ctx,name)!==endpoint || endpoint?.url !== address || ctx.host.mcpCall !== call)
+        target(ctx,name,source)!==endpoint || endpoint?.url !== address || ctx.host.mcpCall !== call)
       throw Error("工具授权已变更，请刷新。");
   };
   if (verb==="call") {
@@ -89,7 +99,7 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
   } else if (rest) params.cursor=rest;
   signal.throwIfAborted();
   check();
-  const detail=JSON.stringify({project:ctx.cwd,server:name,method:methods[verb],params},null,2);
+  const detail=JSON.stringify({project:ctx.cwd,server:name,source:endpoint?"user":"sdk",method:methods[verb],params},null,2);
   if (detail.length > 12_000 || /[\u202a-\u202e\u2066-\u2069]/.test(detail)) throw Error("参数超长或含不可见方向字符。");
   if (!(await approve("仅此次在 DioCode 中执行",detail,signal))) throw Error("操作未批准，未执行。");
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(90_000)]);
@@ -134,19 +144,32 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
     throw Error("未能核验 MCP 握手，未执行工具。");
   await rpc("notifications/initialized",{},true);
   if (verb==="call") {
-    let cursor: unknown;
-    for (let i=0;i<32;i++) {
+    let cursor: string|undefined;
+    const seen = new Set<string>();
+    let matches=0;
+    do {
       const page=await rpc("tools/list",cursor?{cursor}:{});
-      if (Array.isArray(page.tools) && page.tools.some(t=>t?.name===params.name)) break;
+      if (!Array.isArray(page.tools)) throw Error("工具清单格式无效，未执行。");
+      matches += page.tools.filter(t=>t?.name===params.name).length;
+      if (matches>1) throw Error("工具清单存在重名操作，未执行。");
+      if (page.nextCursor==null || page.nextCursor==="") break;
+      if (typeof page.nextCursor!=="string" || seen.has(page.nextCursor) || seen.size>=31) {
+        throw Error("工具清单分页不完整或重复，未执行。");
+      }
       cursor=page.nextCursor;
-      if (typeof cursor!=="string" || !cursor || i===31) throw Error("本次工具清单中没有该操作，未执行。");
-    }
+      seen.add(cursor);
+    } while(cursor);
+    if (matches!==1) throw Error("本次工具清单中没有该操作，未执行。");
   }
   const result=await rpc(methods[verb],params);
   if (verb==="list" && Array.isArray(result.tools)) {
     result.tools=result.tools.filter(t=>typeof t?.name==="string" && enabled(ctx,name,t.name));
   }
-  if (result.isError===true) return "工具报告失败，未自动重试。\n"+output(result.content ?? []);
+  const inner = (result.structuredContent as {isError?:unknown}|undefined)?.isError;
+  if (result.isError===true || inner===true) return "工具报告失败，未自动重试。\n"+output(result.content ?? []);
+  if ([result.isError,inner].some(flag=>flag!==undefined && typeof flag!=="boolean")) {
+    throw Error("工具返回的状态格式无效，结果未确认。");
+  }
   const entries = result[{list:"tools",call:"content",read:"contents",resources:"resources"}[verb]];
   if (!Array.isArray(entries)) throw Error("工具结果格式不完整，结果未确认。");
   if (verb==="call") {
@@ -154,11 +177,11 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
     if (images.length) {
       const callId=crypto.randomUUID();
       ctx.emit.tool(callId,{
-        kind:"mcp", tool:"mcp__"+name+"__"+params.name, callId,
+        kind:"mcp", tool:"mcp__"+label+"__"+params.name, callId,
         target:String(params.name),status:"succeeded",images,
         output:"已收到 "+images.length+" 张图片。",
       });
     }
   }
-  return "DioCode · "+name+" · "+methods[verb]+"\n"+output(result);
+  return "DioCode · "+label+" · "+methods[verb]+"\n"+output(result);
 }
