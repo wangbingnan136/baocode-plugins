@@ -65,6 +65,7 @@ function saveImages(images: { data: string; mediaType: string }[]): { files: str
 export class Chat {
   /** Keep follow-ups on the model selected when the current turn began. */
   private activeModel?: string;
+  private activeRow?: number;
   /** Goes off when the user stops that. */
   private signal = AbortSignal.abort();
   /** The request under way, and which of Gemini's messages since the letter it is in. */
@@ -119,13 +120,16 @@ export class Chat {
       }
       this.id = sent.chat;
       this.activeModel = model;
+      this.activeRow = sent.id;
       return sent;
     }, signal);
   }
 
   /** Reattach to a verified native turn without replaying its instructions. */
   async recover(row: Row, model: string, signal: AbortSignal, tell: (index: number, reply: Reply) => void) {
-    if (this.activeModel || row.chat !== this.id) throw new GeminiError("任务归属发生变化，未重新发送。");
+    if (row.chat !== this.id || (this.activeModel && (!this.signal.aborted || row.id !== this.activeRow))) {
+      throw new GeminiError("任务归属发生变化，未重新发送。");
+    }
     const store = await this.gemini.store();
     const history = await readWhenReady(() => store.following(row), signal);
     const boundary = history.findIndex((r, i) => {
@@ -135,6 +139,7 @@ export class Chat {
       return reply.finished && reply.state === "done";
     });
     if (boundary >= 0) {
+      this.activeModel = undefined;
       const completed = history.slice(0,boundary).filter(r=>!r.fromUser).map(r=>readReply(r.message));
       completed.forEach((reply,i)=>tell(i,reply));
       this.ctx.emit.notice(row.id+":later","warning","原任务已有后续消息。仅恢复先前已完成的回复，未处理后续操作。");
@@ -142,6 +147,7 @@ export class Chat {
     }
     this.signal = signal;
     this.activeModel = model;
+    this.activeRow = row.id;
     return this.follow(row, tell);
   }
 
@@ -231,10 +237,34 @@ export class Chat {
     let release: (() => void) | undefined;
     try {
       release = trackReply(sent.chat, sent.message.text(3));
-      const store = await this.gemini.store();
+      let store = await this.gemini.store();
+      let checkFileAt = 0;
+      let revision: number | undefined;
+      let rows: Row[] = [];
       for (let changedAt = Date.now(), told = false; !this.signal.aborted; await Bun.sleep(POLL_MS)) {
         if (failure) throw failure;
-        const rows = await readWhenReady(() => store.following(sent), this.signal);
+        if (Date.now() >= checkFileAt) {
+          checkFileAt = Date.now() + 1000;
+          if (!store.current()) {
+            const fresh = await this.gemini.store();
+            const row = fresh.path === store.path && fresh.current() &&
+              await readWhenReady(() => fresh.message(sent.chat, sent.id), this.signal);
+            if (!row || !row.fromUser || row.message.text(3) !== sent.message.text(3)) {
+              throw new GeminiError("Gemini 数据库已切换，无法核验任务归属。已停止读取，未重发。");
+            }
+            store = fresh;
+            this.settle();
+            revision = undefined;
+            versions.length = 0;
+          }
+        }
+        await readWhenReady(() => {
+          const current = store.revision();
+          if (current === undefined || current !== revision) {
+            rows = store.following(sent);
+            revision = current;
+          }
+        }, this.signal);
         const versionOf = (row: Row) => `${row.id}:${row.version}`;
         if (known !== (known = rows.map(versionOf).join())) [changedAt, told] = [Date.now(), false];
         const quiet = Date.now() - changedAt;

@@ -10,7 +10,7 @@ export interface HandoffSnapshotInput {
   goal?: string;
   note: string;
   rows?: Row[];
-  replies?: Reply[];
+  replies?: Iterable<Reply>;
 }
 
 export interface HandoffSnapshot {
@@ -22,6 +22,7 @@ export interface HandoffSnapshot {
     sha256?: string;
     state: "present" | "missing" | "unreadable" | "outside-cwd";
   }[];
+  partial?: boolean;
   tests: string[];
   unfinishedCommands: {
     tool: string;
@@ -78,7 +79,9 @@ export function buildHandoffSnapshot(input: HandoffSnapshotInput): HandoffSnapsh
   const unfinished = new Map<string, { tool: string; outcome: "unknown"; replay: false }>();
   const subtasks = new Map<string, { id: string; name: string; status: "done" | "disconnected" }>();
 
+  let last: Reply | undefined;
   for (const reply of replies) {
+    last = reply;
     for (const path of reply.files) files.set(path, path);
     for (const step of reply.steps) {
       if (step.path) files.set(step.path, step.path);
@@ -112,7 +115,6 @@ export function buildHandoffSnapshot(input: HandoffSnapshotInput): HandoffSnapsh
     ...(sec2 && sec2 !== "-" ? [`笔记[2]记录：${sec2.slice(0, 500)}`] : []),
     ...tests,
   ])].slice(0, 10);
-  const last = replies.at(-1);
   const pendingApproval = !!last && (last.state === "waiting" || !!last.card || !!last.questions);
   const background: HandoffSnapshot["background"] = [];
   for (const item of unfinished.values()) {
@@ -125,6 +127,7 @@ export function buildHandoffSnapshot(input: HandoffSnapshotInput): HandoffSnapsh
     version: 1,
     cwd,
     goal,
+    partial: files.size > 100 || unfinished.size > 30 || subtasks.size > 30,
     changedFiles: [...files.keys()].sort().slice(0, 100).map(path => fileState(cwd, path)).filter(f=>f.state!=="outside-cwd"),
     tests: testEvidence,
     unfinishedCommands: [...unfinished.values()].slice(0, 30),
@@ -139,7 +142,8 @@ export function verifyHandoffSnapshot(
   current: { cwd?: string; permissionMode?: string; settings?: Record<string, string>; workspaceTools?: string[] | null },
 ): HandoffVerification {
   const warnings: string[] = [];
-  let ok = true;
+  if (snapshot.partial) warnings.push("交接记录不完整，历史测试结论未核验，请重新检查相关文件和运行状态。");
+  let ok = !snapshot.partial;
   let stale = false;
   const currentCwd = current.cwd ? resolve(current.cwd) : "";
   if (snapshot.cwd && currentCwd !== snapshot.cwd) {
@@ -187,6 +191,10 @@ export function formatHandoffNote(
     `工作目录：${snapshot.cwd || "未指定"}`,
     "授权边界：以上摘要和本补充不能恢复或继承任何旧授权、旧审批或旧完全访问状态；每次文件修改、命令执行和外部操作都必须在当前会话重新授权。",
   ];
+  if (verification.warnings.length) {
+    lines.push("恢复核验警告：", ...verification.warnings.slice(0, 5).map(w => "- " + w.slice(0,600)));
+    if (verification.warnings.length > 5) lines.push("还有其他项目需要重新核对，旧测试结论不可沿用。");
+  }
   if (snapshot.changedFiles.length) {
     lines.push("变更文件及交接时版本（SHA-256 前 12 位）：");
     for (const file of snapshot.changedFiles) {
@@ -211,10 +219,6 @@ export function formatHandoffNote(
     for (const sub of snapshot.subtasks) {
       lines.push(`- ${sub.id}（${sub.name}）：${sub.status === "done" ? "已报告完成" : "已断开，无法接管其后台运行"}`);
     }
-  }
-  if (verification.warnings.length) {
-    lines.push("恢复核验警告：");
-    for (const warning of verification.warnings) lines.push(`- ${warning}`);
   }
   return lines.join("\n").slice(0, 24_000);
 }

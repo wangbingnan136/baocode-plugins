@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -143,7 +144,23 @@ test("two interleaved deep sessions never decode unchanged history again", async
   }
 });
 
-test("a manual summary remembers file versions across restart, without reloading entire history", async()=>{
+test("a corrupt historic row never blocks later turns or turns unverified history into evidence",async()=>{
+  const {f,store,check}=fixture();
+  f.add("c_1",true,[[3,"goal"]]);
+  const broken=f.add("c_1",false,[[3,"unreadable"]]);
+  const writer=new Database(f.path);
+  writer.run("UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=X'01' WHERE Z_PK=?",[broken]);
+  writer.close();
+  f.add("c_1",true,[[3,"recent"]]);
+  f.add("c_1",false,[[3,"done"],[32,2]]);
+  expect(await check()).toEqual({});
+  f.add("c_1",true,[[3,summaryRequest]]);
+  f.add("c_1",false,[[3,checkpoint("test report")],[32,2]]);
+  expect((await check())?.note).toContain("交接记录不完整");
+  expect(store.lastPair("c_1")).toHaveLength(2);
+});
+
+test("a manual summary remembers early file versions across restart with 96 intervening messages", async()=>{
   const { f,store }=fixture();
   const root=mkdtempSync(join(tmpdir(),"checkpoint-"));
   cleanups.push(()=>rmSync(root,{recursive:true,force:true}));
@@ -151,6 +168,10 @@ test("a manual summary remembers file versions across restart, without reloading
   writeFileSync(filename,"before");
   f.add("c_1",true,[[3,"original"]]);
   f.add("c_1",false,[[31,[[2,[[1,"file://"+filename],[2,"value.txt"]]]]], [32,2]]);
+  for(let i=0;i<48;i++) {
+    f.add("c_1",true,[[3,"question "+i]]);
+    f.add("c_1",false,[[3,"answer "+i],[32,2]]);
+  }
   f.add("c_1",true,[[3,summaryRequest]]);
   f.add("c_1",false,[[3,checkpoint("tests passed")],[32,2],[47,"Neon"]]);
   const run=async (text:string,db:Store)=>taskContext({id:"c_1"} as Chat,{store:async()=>db} as Gemini,"Neon","default",{text},new AbortController().signal,()=>{throw Error("must not resend")},{cwd:root,host:{pluginDataDir:root} as any});

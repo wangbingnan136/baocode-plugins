@@ -22,7 +22,8 @@ export function usage(store: Store, chat: string) {
     if (tokens === undefined) {
       const current = "fromUser" in row ? row as Row : store.message(chat, row.id);
       if (!current) continue;
-      tokens = estimate(current.message.text(3));
+      try { tokens = estimate(current.message.text(3)); }
+      catch { continue; } // A damaged old row cannot make every subsequent turn fail.
       if (current.version !== row.version) { total += tokens; continue; }
     }
     if (Number.isSafeInteger(row.version)) next.set(key, tokens);
@@ -35,8 +36,21 @@ export function usage(store: Store, chat: string) {
   return total;
 }
 
-function replyOfRows(rows: Row[]): Reply[] {
-  return rows.filter(row => !row.fromUser).map(row => readReply(row.message));
+function handoffEvidence(store: Store, chat: string, scope: TaskScope, text: string, signal: AbortSignal) {
+  let partial = false;
+  function* replies() {
+    for (const message of store.replyMessages(chat)) {
+      signal.throwIfAborted();
+      if (!message) { partial = true; continue; }
+      let reply: Reply;
+      try { reply = readReply(message); }
+      catch { partial = true; continue; }
+      yield reply;
+    }
+  }
+  const snapshot = buildHandoffSnapshot({cwd:scope.cwd, note:text, replies:replies()});
+  if (partial) snapshot.partial = true;
+  return snapshot;
 }
 
 function note(rows: Row[]) {
@@ -72,9 +86,6 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   }
   const manual = command === "/compact";
   const rows = store && chat.id ? await readWhenReady(()=>store.lastPair(chat.id!),signal) : [];
-  const lastReply = rows.findLast(row => !row.fromUser);
-  const parsedLast = lastReply ? readReply(lastReply.message) : undefined;
-
   let summary = note(rows);
   let generated = false;
   if (summary && mismatch(model, summary.reported)) {
@@ -85,6 +96,8 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     const original = chat.id;
     if (!manual && (!limit || !store || !original || await readWhenReady(()=>usage(store,original),signal) < limit)) return {};
     if (!original || !store || !rows.length) throw new GeminiError("当前任务还没有可接力的内容。");
+    const lastReply = rows.findLast(row => !row.fromUser);
+    const parsedLast = lastReply ? readReply(lastReply.message) : undefined;
     if (parsedLast?.card || parsedLast?.questions || parsedLast?.state === "waiting") {
       throw new GeminiError("原任务仍有待处理的审批或提问卡片，已停止接力并保留原对话，请先在原任务处理。");
     }
@@ -104,14 +117,14 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     if (!summary || mismatch(model, summary.reported)) throw new GeminiError("接力笔记不完整或无法核验，原任务保留。");
   }
 
-  const allRows = store && chat.id ? await readWhenReady(()=>store.tail(chat.id!,14),signal) : rows;
-  if (note(allRows)?.text !== summary.text) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
-  const replies = replyOfRows(allRows);
-  const snapshot = buildHandoffSnapshot({
-    cwd: scope.cwd, note: summary.text, rows: allRows, replies,
-  });
-  const marker = allRows.at(-1)?.id;
-  const verifiedVersions = marker && chat.id && checkpointFiles(scope,chat.id,marker,summary.text,snapshot.changedFiles,manual || generated);
+  const original = chat.id;
+  if (!store || !original) throw new GeminiError("未找到接力原任务。");
+  const text = summary.text;
+  const snapshot = await readWhenReady(()=>handoffEvidence(store, original, scope, text, signal), signal);
+  const latest = await readWhenReady(()=>store.lastPair(original),signal);
+  if (note(latest)?.text !== text) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
+  const marker = latest.at(-1)?.id;
+  const verifiedVersions = marker && checkpointFiles(scope,original,marker,text,snapshot.changedFiles,manual || generated);
   if (manual) return { reply: handoffNotice };
   const verification = verifyHandoffSnapshot(snapshot, {
     cwd: scope.cwd, permissionMode: scope.permissionMode, settings: scope.settings,

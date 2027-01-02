@@ -445,6 +445,21 @@ test("a malformed task note cannot switch chats after a restart", async () => {
   expect(received("c_2")).toHaveLength(0);
 });
 
+test("a long task with no preference hands off once, while an explicit manual mode stays on the original",async()=>{
+  for(const manual of [false,true]){
+    const f=converse(async(db,_,text,chat)=>say(db,chat,text===summaryRequest?checkpoint("persisted-marker"):text.startsWith("initial")?"长".repeat(256000):"ok"));
+    const session=manual?new Conversation({...f.context,settings:{context:"default"}} as any,f.shared as any):f.conversation;
+    const send=(text:string)=>session.send({id:crypto.randomUUID(),text},f.emit as any);
+    expect((await session.contextUsage()).isAutoCompactEnabled).toBe(!manual);
+    await send("initial");
+    expect(f.received(CHAT)).toHaveLength(1);
+    await send("follow-up");
+    expect(f.received(CHAT).at(-1)).toBe(manual?"follow-up":summaryRequest);
+    if(manual)expect(f.received("c_2")).toHaveLength(0);
+    else expect(f.received("c_2")[0]).toContain("persisted-marker");
+  }
+});
+
 test("a long task hands off into another task in the same workspace and keeps the selected model", async () => {
   const { conversation, send, calls, used, received } = converse(async (app, _, text, chat) => {
     say(app, chat, text === summaryRequest ? checkpoint("handoff-42") : chat === CHAT ? "测".repeat(256_000) : "ok");
@@ -1432,6 +1447,32 @@ test("a disabled MCP configuration stays disabled and does not expose transport 
   expect(JSON.stringify(f.calls)).not.toContain("unrelated");
 });
 
+test("after restart, a distinct follow-up is delivered once and a duplicate is only recovered", async()=>{
+  for (const duplicate of [false,true]) {
+    const dir = mkdtempSync(join(tmpdir(),"resume-next-"));
+    const f = converse(async(db,_,text,chat)=>say(db,chat,text.startsWith("first")?"late answer":"next answer"),undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"shared"});
+    const store=await f.shared.store();
+    const follow=store.following.bind(store);
+    try {
+      store.following=()=>{throw Error("storage disconnected")};
+      await new Conversation(f.context as any,f.shared as any).send({id:"original",text:"first request"},f.emit as any);
+      store.following=follow;
+      const copy=f.restart(CHAT);
+      await copy.send({id:"later",text:duplicate?"   first   request  ":"new request"},f.emit as any);
+      expect(f.received(CHAT).slice(1)).toEqual(duplicate?[]:["new request"]);
+      const answers=f.calls.filter(([name])=>name==="assistantDone");
+      expect(answers.map(row=>row[2])).toEqual(duplicate?["late answer"]:["late answer","next answer"]);
+      expect(answers.filter(row=>row[3]?.final)).toHaveLength(1);
+      expect(new Set(answers.map(row=>row[1])).size).toBe(answers.length);
+      expect(f.used.filter(s=>s.startsWith("task "))).toHaveLength(1);
+      for(const file of readdirSync(join(dir,"task-receipts"))) {
+        expect(readFileSync(join(dir,"task-receipts",file),"utf8")).not.toContain("request");
+      }
+    } finally {rmSync(dir,{recursive:true,force:true})}
+  }
+});
+
 test("a plugin restart follows the submitted task by receipt without re-sending or dispatching a colleague", async () => {
   const dir = mkdtempSync(join(tmpdir(),"continue-"));
   let fixture!: FakeGemini;
@@ -1495,6 +1536,25 @@ test("cancelling just after handoff submission stops the new task, not the old o
   await cancelling;
   expect(f.used.slice(-2)).toEqual(["show c_2 new", "stop"]);
   expect(ended(f.calls)).toEqual([false, false, true]);
+});
+
+test("a missed stop button cannot wedge recovery when the answer completes during cancellation",async()=>{
+  let db!:FakeGemini, id=0;
+  const f=converse(async(g,_id,text,chat)=>{
+    db=g;
+    if(text.startsWith("work"))id=db.add(chat,false,[[3,"pending"],goal(4),[32,1]]);
+    else say(g,chat,"next result");
+  });
+  f.app.stop=async()=>false;
+  const sending=f.send("work");
+  while(!f.calls.some(([name])=>name==="textDelta"))await Bun.sleep(10);
+  await expect(f.conversation.cancel()).rejects.toThrow("停止");
+  await sending;
+  db.change(id,[[3,"actual result"],goal(1),finished]);
+  await f.send("/recover");
+  await f.send("next");
+  expect(f.received(CHAT).slice(1)).toEqual(["next"]);
+  expect(f.calls.some(([k,,s])=>k==="assistantDone"&&s==="actual result")).toBe(true);
 });
 
 test("failure to stop is reported and can be retried without sending another prompt", async () => {

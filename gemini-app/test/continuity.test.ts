@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { renameSync, rmSync } from "node:fs";
+import { dirname } from "node:path";
 import { Store } from "../src/store";
 import { Chat } from "../src/chat";
 import { withWindow } from "../src/window-lock";
@@ -72,6 +74,55 @@ test("a listed task does not require decrypting any titles to resume", async()=>
   Object.assign(app,{listed:(id:string)=>id===chat.id});
   store.name=()=>{throw Error("unexpected title scan")};
   await turn(chat,"two");
+  store.close();
+});
+
+test("a replaced database reattaches to a matching message only, never a reused row id",async()=>{
+  for(const matches of [true,false]){
+    const first=new FakeGemini(), next=new FakeGemini();
+    const home=dirname(first.path);
+    const stale=home+"-stale";
+    const id=first.add("task",true,[[3,"original"]]);
+    first.add("task",false,[[3,"partial"],[32,1]]);
+    next.add("task",true,[[3,matches?"original":"unrelated"]]);
+    next.add("task",false,[[3,matches?"complete":"foreign"],[32,2]]);
+    const old=new Store(first.path,first.key);
+    let current=old;
+    const seen:string[]=[];
+    const task=new Chat({emit:{notice(){}}} as any,{app:{},store:async()=>current} as any,"task");
+    try{
+      const result=task.recover(old.message("task",id)!,"Neon",AbortSignal.timeout(3800),(_,r)=>seen.push(r.text));
+      await Bun.sleep(100);
+      renameSync(home,stale);
+      renameSync(dirname(next.path),home);
+      current=new Store(first.path,next.key);
+      if(matches)expect((await result)?.at(-1)?.text).toBe("complete");
+      else await expect(result).rejects.toThrow("归属");
+      expect(seen).not.toContain("foreign");
+    } finally {
+      old.close();
+      if(current!==old)current.close();
+      rmSync(home,{recursive:true,force:true});
+      rmSync(stale,{recursive:true,force:true});
+    }
+  }
+},12000);
+
+test("waiting for a long reply does not reread the entire turn on idle polls", async()=>{
+  const {make,store,db,sent}=sharedWindow();
+  const chat=make(null);
+  const start=await chat.send({text:"long"},"Neon",AbortSignal.timeout(3000));
+  const id=store.lastPair(start!.chat).at(-1)!.id;
+  db.change(id,[[3,"x".repeat(400000)],[32,1]]);
+  const read=store.following.bind(store);
+  let scans=0;
+  store.following=r=>{scans++;return read(r)};
+  const result=chat.follow(start!,()=>{});
+  await Bun.sleep(500);
+  db.change(id,[[3,"finished"],[32,2]]);
+  expect((await result)?.at(-1)?.text).toBe("finished");
+  expect(scans).toBe(2);
+  expect(sent).toHaveLength(1);
   store.close();
 });
 

@@ -71,7 +71,8 @@ export class Conversation {
     this.chat = new Chat(ctx, gemini, chatOf(ctx.resume?.id));
     this.model = ctx.model || ctx.settings.model || MODELS[0]!.id;
     if (!MODELS.some(m => m.id === this.model)) throw new GeminiError("请选择可用的 Gemini 模型。");
-    this.contextSize = picked(ctx).contextSize ?? "default";
+    const explicit = ctx.settings.contextSize ?? ctx.settings.context ?? ctx.autocompact;
+    this.contextSize = picked(ctx).contextSize ?? (explicit == null ? "256K" : "default");
     ctx.emit.state({
       sessionId: this.chat.id, model: { options: MODELS, selected: this.model }, commands: [...contextCommands, ...reviewCommands, ...localCommands,
         { name: "recover", description: "只接收上次中断的任务结果，不重复发送" },
@@ -98,7 +99,8 @@ export class Conversation {
     let chat = this.chat;
     const { cwd: folder, afterEdit } = this.ctx;
     const startedAt = Date.now();
-    const feed = (this.feed = new Feed(emit, turn.id, gemini.app.say("Picture", "图片")));
+    const picture = gemini.app.say("Picture", "图片");
+    let feed = (this.feed = new Feed(emit, turn.id, picture));
     const { signal } = (this.stopping = new AbortController());
     emit.turnStarted(turn.id);
     emit.userMessage(turn.id, turn);
@@ -152,10 +154,23 @@ export class Conversation {
           chat = this.chat = chat.id ? chat : new Chat(this.ctx, gemini, found.row.chat);
           emit.state({sessionId:found.row.chat});
           emit.notice(`${turn.id}:resume`, "info", "继续接收原任务，不重复执行已提交的步骤。");
+          const followUp = !recover && !turn.images?.length && this.delivery.distinct(turn.id, question);
+          this.reviewing = true;
           const replies = await chat.recover(found.row, found.model, signal, (n,r)=>feed.update(n,r));
+          this.reviewing = false;
           answered = !!replies;
-          if (replies?.at(-1)?.state === "done") this.delivery.finish();
-          if (!recover && !signal.aborted) emit.notice(`${turn.id}:held`, "warning", "上次任务已恢复。本次输入尚未发送，请核对结果后再继续。");
+          const complete = replies?.at(-1)?.state === "done";
+          if (complete) this.delivery.finish();
+          if (complete && followUp && !signal.aborted && model === found.model &&
+              !replies?.some(r=>mismatch(model,r.reported) || r.errands.length || r.card || r.questions) &&
+              await readWhenReady(()=>store.lastPair(found.row.chat).at(-2)?.id === found.row.id,signal)) {
+            // Keep the recovered text separate. Only the new user message can start further work.
+            feed.close(false);
+            feed = this.feed = new Feed(emit, turn.id+":next", picture);
+            answered = false;
+          } else if (!recover && !signal.aborted) {
+            emit.notice(`${turn.id}:held`, "warning", "已接收原任务状态。为避免重复执行，本次输入未发送，请核对后继续。");
+          }
         } else {
           emit.notice(`${turn.id}:idle`, "info", "没有待恢复的任务。没有发送任何消息。");
           answered = true;
@@ -187,7 +202,7 @@ export class Conversation {
       if (target !== chat) this.transferring = target;
       const sent = context && !answered && !signal.aborted && await target.send(letter, model, signal);
       if (sent) {
-        this.delivery.sent(sent, model);
+        this.delivery.sent(sent, model, turn.id, question);
         this.nativeMcp.begin();
         this.chat = target;
         if (context?.summary && known) {

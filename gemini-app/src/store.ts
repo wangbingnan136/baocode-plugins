@@ -76,19 +76,30 @@ export function unseal(sealed: Uint8Array, key: Uint8Array): Uint8Array {
 /** Gemini's saved chats, only ever read. */
 export class Store {
   private readonly db: Database;
+  private readonly inode: number;
 
   constructor(
-    path: string,
+    readonly path: string,
     private readonly key: Uint8Array,
   ) {
+    this.inode = statSync(path).ino;
     this.db = new Database(path, { readonly: true });
     // Gemini writes all the time; wait for it rather than fail.
     this.db.run("PRAGMA busy_timeout = 80");
   }
 
+  current() {
+    return statSync(this.path, { throwIfNoEntry: false })?.ino === this.inode;
+  }
+
   /** The id of the latest message in any chat. */
   latest(): number {
     return this.db.query<{ id: number | null }, []>("SELECT max(Z_PK) AS id FROM ZCHATMESSAGESTOREDMODEL").get()?.id ?? 0;
+  }
+
+  /** SQLite changes this counter when another connection commits, including WAL writes. */
+  revision(): number | undefined {
+    return this.db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version;
   }
 
   /** How Gemini names a chat, and whether no other has that name; null when it has no such chat. */
@@ -110,7 +121,7 @@ export class Store {
 
   /** The messages saved after another one, in the chat or in any. */
   saved(id: number, chat: string | null): Row[] {
-    return this.rows("Z_PK > ?1 AND (?2 IS NULL OR ZCHATUUID = ?2)", id, chat);
+    return chat === null ? this.rows("Z_PK > ?1", id) : this.rows("Z_PK > ?1 AND ZCHATUUID = ?2", id, chat);
   }
 
   message(chat: string, id: number) {
@@ -127,6 +138,17 @@ export class Store {
   /** A completed handoff can be recognized after restart without loading the whole task. */
   lastPair(chat: string): Row[] {
     return this.tail(chat, 2);
+  }
+
+  /** Stream only this task's replies at handoff. Never retain or replay the full transcript. */
+  *replyMessages(chat: string): Generator<Message | null> {
+    const rows = this.db.query<{ sealed: Uint8Array }, [string]>(
+      "SELECT ZENCRYPTEDPROTOBYTES AS sealed FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 0 ORDER BY ZMESSAGEINDEX, Z_PK",
+    );
+    for (const row of rows.iterate(chat)) {
+      try { yield new Message(unseal(row.sealed, this.key)); }
+      catch { yield null; }
+    }
   }
 
   tail(chat: string, limit: number): Row[] {

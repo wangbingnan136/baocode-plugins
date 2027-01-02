@@ -7,7 +7,7 @@ export const contextCommands = [
   { name: "compact", description: "生成接力笔记，下一轮在新对话里继续" },
 ];
 export const contextChoices = sizes.map((id) => ({
-  id, label: id === "default" ? "默认" : id,
+  id, label: id === "default" ? "仅手动" : id,
   description: id === "default" ? "仅手动接力" : `估算达到 ${id} 时在新 Gemini 对话接力，不改变模型窗口`,
 }));
 // A pending handoff survives upgrades because Gemini stores the literal request with its answer.

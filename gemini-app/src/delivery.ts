@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { Row, Store } from "./store";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-type Receipt = { chat: string; message: number; match: string; model: string; done: boolean };
+type Receipt = { chat: string; message: number; match: string; model: string; done: boolean; input?: string; turn?: string };
+const inputHash = (text: string) => hash(text.replace(/\s+/g, " ").trim());
 
 /** The shared DioCode session survives process changes. Never persist the user's message or authorization. */
 export class Delivery {
@@ -45,8 +46,17 @@ export class Delivery {
     }
   }
 
-  sent(row: Row, model: string) {
-    this.save({chat:row.chat,message:row.id,match:hash(row.message.text(3)),model,done:false});
+  sent(row: Row, model: string, turn?: string, question?: string) {
+    this.save({
+      chat: row.chat, message: row.id, match: hash(row.message.text(3)), model, done: false,
+      ...(turn && question ? { turn: hash(turn), input: inputHash(question) } : {}),
+    });
+  }
+
+  distinct(turn: string, question: string) {
+    const previous = this.pending;
+    return !!previous?.input && !!previous.turn && previous.turn !== hash(turn) &&
+      previous.input !== inputHash(question) && !!question.trim();
   }
 
   finish() {
