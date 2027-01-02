@@ -56,6 +56,18 @@ test("approval failure, stale edits, cancellation and missing reviewers cannot i
   }
 });
 
+test("a failed status with exit zero and a passing status with exit one cannot certify a fix",async()=>{
+  for(const [status,exitCode] of [["failed",0],["passed",1]] as const){
+    const {work,events}=setup();
+    work.test=async()=>({status,exitCode,output:""});
+    work.reviewer=()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:"OK"})});
+    const result=await reviewLoop(work);
+    expect(result).not.toContain("审查通过");
+    expect(result).toContain("未判定通过");
+    expect(events).not.toContain("repair");
+  }
+});
+
 test("absent tests cannot certify a clean review, even with a model saying OK",async()=>{
   const {work}=setup();
   work.test=undefined;

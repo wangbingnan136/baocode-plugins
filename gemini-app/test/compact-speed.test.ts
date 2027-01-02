@@ -7,6 +7,7 @@ import type { Chat, Gemini } from "../src/chat";
 import { noteFrom, summaryRequest } from "../src/handoff";
 import { taskContext } from "../src/task-context";
 import { Store } from "../src/store";
+import { recordTaskHandoff } from "../src/task-history";
 import { checkpoint } from "./checkpoint";
 import { FakeGemini } from "./fake_gemini";
 
@@ -23,6 +24,98 @@ function fixture() {
     new AbortController().signal, () => { throw Error("threshold crossed"); }, { host: {} as any });
   return { f, store, check };
 }
+
+test("the original acceptance criteria, later correction and prohibitions survive a lossy third summary",async()=>{
+  const { f,store }=fixture();
+  const data=mkdtempSync(join(tmpdir(),"carry-"));
+  cleanups.push(()=>rmSync(data,{recursive:true,force:true}));
+  const scope={host:{pluginDataDir:data} as any,sessionId:"same-session"};
+  const old=checkpoint("removed earlier state").replace("goal","Conserve 713 units").replace("constraints","Never modify golden.csv");
+  const correction=checkpoint("Correction: use half-even rounding").replace("facts","irrelevant private marker");
+  const recent=checkpoint("-").replace("goal","finish migration");
+  for (const [id,note] of [["one",old],["two",correction],["three",recent]] as const) {
+    f.add(id,true,[[3,summaryRequest]]);
+    f.add(id,false,[[3,note],[32,2],[47,"Neon"]]);
+  }
+  expect(recordTaskHandoff(scope,"two","one",old)).toBe(true);
+  expect(recordTaskHandoff(scope,"three","two",correction)).toBe(true);
+  const run=(sessionId:string)=>taskContext({id:"three"} as Chat,{store:async()=>store} as Gemini,
+    "Neon","default",{text:"continue"},new AbortController().signal,()=>{}, {...scope,sessionId});
+  const carried=(await run("same-session"))?.note!;
+  expect(carried).toContain("Conserve 713 units");
+  expect(carried).toContain("Never modify golden.csv");
+  expect(carried).toContain("half-even rounding");
+  expect(carried).not.toContain("irrelevant private marker");
+  expect(carried).not.toContain("removed earlier state");
+  expect((await run("other"))?.note).not.toContain("Conserve 713 units");
+  f.change(store.lastPair("one").at(-1)!.id,[[3,old.replace("713","999")],[32,2]]);
+  expect((await run("same-session"))?.note).not.toContain("999 units");
+});
+
+test("verified local test results survive two handoffs and become stale after a dependency changes",async()=>{
+  const {f,store}=fixture();
+  const cwd=mkdtempSync(join(tmpdir(),"tested-"));
+  const data=mkdtempSync(join(tmpdir(),"evidence-"));
+  cleanups.push(()=>{rmSync(cwd,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})});
+  const scope={cwd,host:{pluginDataDir:data} as any,sessionId:"session"};
+  const {recordTest}=await import("../src/task-history");
+  const {checkedRun}=await import("../src/loop");
+  for(const id of ["one","two","three"]){
+    f.add(id,true,[[3,summaryRequest]]);
+    f.add(id,false,[[3,checkpoint("unspecified")],[32,2],[47,"Neon"]]);
+  }
+  const note=checkpoint("unspecified");
+  expect(recordTaskHandoff(scope,"two","one",note)).toBe(true);
+  expect(recordTaskHandoff(scope,"three","two",note)).toBe(true);
+  writeFileSync(join(cwd,"dependency.js"),"exports.value=713");
+  const result=await checkedRun(cwd,async()=>({exitCode:0,output:"private console output",argv:["never expose"]}));
+  recordTest(scope,"one",result);
+  const ask=async(sessionId="session")=>(await taskContext({id:"three"} as Chat,{store:async()=>store} as Gemini,
+    "Neon","default",{text:"finish"},new AbortController().signal,()=>{}, {...scope,sessionId}))?.note!;
+  const green=await ask();
+  expect(green).toContain("退出码 0");
+  expect(green).not.toContain("private console output");
+  expect(green).not.toContain("never expose");
+  expect(await ask("other")).not.toContain("退出码 0");
+  writeFileSync(join(cwd,"dependency.js"),"exports.value=700");
+  expect(await ask()).toContain("已过期");
+  recordTest(scope,"two",{status:"denied",exitCode:null,output:""});
+  expect(await ask()).toContain("未获批准");
+  expect(await ask()).not.toContain("退出码 0");
+});
+
+test("a third task detects a changed file from the first even when both later summaries omit the path",async()=>{
+  const { f,store }=fixture();
+  const cwd=mkdtempSync(join(tmpdir(),"ancient-"));
+  const data=mkdtempSync(join(tmpdir(),"receipts-"));
+  cleanups.push(()=>{rmSync(cwd,{recursive:true,force:true});rmSync(data,{recursive:true,force:true})});
+  const scope={cwd,host:{pluginDataDir:data} as any,sessionId:"s"};
+  const file=join(cwd,"allocation.ts");
+  writeFileSync(file,"first version");
+  f.add("one",false,[[31,[[2,[[1,"file://"+file],[2,"allocation.ts"]]]]], [32,2]]);
+  const run=async(id:string,text:string)=>taskContext({id} as Chat,{store:async()=>store} as Gemini,
+    "Neon","default",{text},new AbortController().signal,()=>{},scope);
+  let parent="";
+  for (const id of ["one","two","three"]){
+    if (parent) expect(recordTaskHandoff(scope,id,parent,checkpoint(parent))).toBe(true);
+    f.add(id,true,[[3,summaryRequest]]);
+    f.add(id,false,[[3,checkpoint(id)],[32,2],[47,"Neon"]]);
+    await run(id,"/compact");
+    parent=id;
+  }
+  expect((await run("three","continue"))?.note).not.toContain("已过期");
+  writeFileSync(file,"second version");
+  const note=(await run("three","continue"))?.note!;
+  expect(note).toContain("allocation.ts");
+  expect(note).toContain("已过期");
+});
+
+test("a reply with a file action cannot masquerade as a plain handoff",async()=>{
+  const { f,check }=fixture();
+  f.add("c_1",true,[[3,summaryRequest]]);
+  f.add("c_1",false,[[3,checkpoint("do not adopt")],[31,[[2,[[1,"file:///tmp/changed"],[2,"changed"]]]]], [32,2]]);
+  expect((await check())?.note).toBeUndefined();
+});
 
 test("manual and already prepared task summaries use only the latest pair even with auto enabled", async () => {
   const { f, store, check } = fixture();
@@ -122,6 +215,21 @@ test("unfinished command from an earlier turn is marked unknown at handoff and n
   expect(result!.note).toMatch(/未确认|unknown|核对/);
   expect(result!.note).toContain("out.txt");
   expect(result!.note).toMatch(/不重放|禁止自动重放|非幂等/);
+
+  const scope={host:{pluginDataDir:folder} as any,cwd:folder,sessionId:"s"};
+  const run=(id:string,text:string)=>taskContext({id} as Chat,{store:async()=>storeOf(f)} as Gemini,
+    "Neon","default",{text},new AbortController().signal,()=>{},scope);
+  await run("c_1","/compact");
+  for(const id of ["c_2","c_3"]){
+    f.add(id,true,[[3,summaryRequest]]);
+    f.add(id,false,[[3,checkpoint("-")],[32,2],[47,"Neon"]]);
+    await run(id,"/compact");
+  }
+  expect(recordTaskHandoff(scope,"c_2","c_1",checkpoint("写入结果未确认"))).toBe(true);
+  expect(recordTaskHandoff(scope,"c_3","c_2",checkpoint("-"))).toBe(true);
+  const next=(await run("c_3","继续"))?.note;
+  expect(next).toContain("禁止自动重放");
+  expect(next).not.toContain("运行写入脚本");
 });
 
 function storeOf(f: FakeGemini) {

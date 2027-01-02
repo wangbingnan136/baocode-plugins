@@ -1,6 +1,7 @@
 import { ReviewPending } from "./app";
 import type { Reviewer } from "./reviewer";
 import { lstatSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { verifiedReviewer } from "./model";
 import {
@@ -15,7 +16,7 @@ import {
 export type { Patch, TestResult } from "./task-test";
 
 // Local metadata only. Skip dependency trees like the task change tracker.
-function stamp(root: string) {
+export function projectRevision(root: string) {
   const dirs = [root];
   const rows: string[] = [];
   const end = performance.now() + 750;
@@ -33,14 +34,14 @@ function stamp(root: string) {
         }
       }
     }
-    return rows.sort().join("\n");
+    return createHash("sha256").update(rows.sort().join("\n")).digest("hex");
   } catch { return null; }
 }
 
-export async function checkedRun(root: string, run: () => Promise<TestResult>): Promise<TestResult> {
-  const before = stamp(root);
+export async function checkedRun(root: string, run: () => Promise<TestResult>, before = projectRevision(root)): Promise<TestResult> {
   const result = await run();
-  return { ...result, dirty: result.dirty === true || before === null || before !== stamp(root) };
+  const dirty = result.dirty === true || before === null || before !== projectRevision(root);
+  return { ...result, dirty, revision: dirty ? undefined : before, cwd: root };
 }
 export interface ReviewWork {
   question: string;
@@ -59,12 +60,15 @@ const incomplete = "未完成独立审查，保留已有工作，未判定通过
 const stale = "文件在审查期间发生变化，请重新检查。未继续修复或判定通过。";
 const expired = "测试期间项目发生了变化、写出了产物或结果已过期，未判定通过。";
 
-function deriveStatus(test: TestResult): TestStatus {
+export function deriveStatus(test: TestResult): TestStatus {
   if (test.aborted) return "cancelled";
   if (test.timedOut) return "timeout";
   if (test.status === "denied" || test.status === "timeout" || test.status === "cancelled" ||
       test.status === "stale" || test.status === "error" || test.status === "not_run") return test.status;
   if (test.signal) return "error";
+  if ((test.status === "failed" && test.exitCode === 0) ||
+      (test.status === "passed" && test.exitCode !== 0)) return "error";
+  if (test.exitCode != null && (!Number.isInteger(test.exitCode) || test.exitCode < 0)) return "error";
   if (typeof test.exitCode === "number") return test.exitCode === 0 ? "passed" : "failed";
   return test.status ?? "error";
 }
@@ -181,6 +185,7 @@ export async function reviewLoop(work: ReviewWork): Promise<string> {
       work.signal.throwIfAborted();
       if (!work.current()) return stale;
     }
+    if (test?.revision && (!test.cwd || projectRevision(test.cwd) !== test.revision)) return stale;
     const findings = [...new Set(reviews.filter((v): v is string => !!v))];
     for (const risk of testChangeFindings(changes, previousChanges)) {
       if (!findings.includes(risk)) findings.push(risk);

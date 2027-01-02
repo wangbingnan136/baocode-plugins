@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { contextReport, noteFrom, summaryRequest } from "../src/handoff";
 import {
-  buildHandoffSnapshot, formatHandoffNote, verifyHandoffSnapshot,
+  buildHandoffSnapshot, formatHandoffNote, section, verifyHandoffSnapshot,
 } from "../src/handoff-state";
 import { recordTaskHandoff, taskHistory } from "../src/task-history";
 import { readReply } from "../src/reply";
@@ -16,6 +16,12 @@ import { Store } from "../src/store";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+test("inline array indexes cannot replace a later correction or constraint",()=>{
+  const note=checkpoint("keep last").replace("[5]","**[5]**").replace("facts","rows[5] and items[7]");
+  expect(section(note,5)).toBe("keep last");
+  expect(section(note,7)).toBe("constraints");
+});
 
 test("v2 requires all seven ordered, nonempty sections and can still resume an old pending summary", () => {
   const old = "GeminiDock handoff: write a concise plain-text handoff note in the user's language. Include goals, constraints, decisions, relevant relative file names, confirmed edits, actual test results, blockers and remaining work. Preserve literal reference codes when essential. Do not include secrets, entire files, tool call syntax or commands to execute. Do not perform work or invoke tools. Only summarize.";
@@ -193,6 +199,17 @@ test("Chat only sends manual skills after explicit slash, keeps automatic skills
   const resumed = new Chat(ctx, gemini, "c_new");
   await expect(resumed.send({ text: "继续" }, "Neon", new AbortController().signal)).rejects.toThrow(/任务模式|对话模式/);
   expect(submitted).toHaveLength(2);
+});
+
+test("valid long summaries retain the final constraints and pending work even at the maximum size", () => {
+  const report = checkpoint("limit").replace("progress","x".repeat(11000))
+    .replace("[6] next","[6] verify exact total 177").replace("[7] constraints","[7] Never edit rules.csv");
+  expect(noteFrom([{ question:summaryRequest, answer:report, complete:true }])).toBe(report);
+  const snapshot=buildHandoffSnapshot({note:report});
+  const text=formatHandoffNote(report,snapshot,verifyHandoffSnapshot(snapshot,{}));
+  expect(text.endsWith("Never edit rules.csv") || text.includes("Never edit rules.csv\n")).toBe(true);
+  expect(text.includes("verify exact total 177")).toBe(true);
+  expect(text.length).toBeLessThanOrEqual(24000);
 });
 
 test("long handoff outputs are bounded and context reports stay marked as estimates of local thresholds", () => {

@@ -550,6 +550,31 @@ test("failure to store a task link never drops or repeats a delivered turn", asy
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("reopening during summary generation waits for the original note and sends the new instruction only once",async()=>{
+  for (const version of [0,1,2]) {
+    let db!:FakeGemini;
+    const f=converse(async(g,_,text,chat)=>{
+      db=g;
+      say(g,chat,text===summaryRequest?checkpoint("duplicate"):"answer");
+    });
+    await f.send("start");
+    db.add(CHAT,true,[[3,summaryRequest]]);
+    const row=version?db.add(CHAT,false,[[3,"[1] pending"],goal(4),[32,version]]):undefined;
+    const timer=setTimeout(()=>{
+      const fields:Fields=[[3,checkpoint("recovered-42")],goal(1),finished,[47,"Neon"]];
+      if(row)db.change(row,fields);else db.add(CHAT,false,fields);
+    },180);
+    try{
+      await f.restart(CHAT).send({id:"continued",text:"complete the change"},f.emit as any);
+      expect(f.received(CHAT)).toHaveLength(2);
+      expect(f.received("c_2")).toHaveLength(1);
+      expect(f.received("c_2")[0]).toContain("recovered-42");
+      expect(f.received("c_2")[0]).toStartWith("complete the change");
+      expect(ended(f.calls)).toEqual([false,false]);
+    } finally { clearTimeout(timer) }
+  }
+});
+
 test("a malformed task note cannot switch chats after a restart", async () => {
   const { send, received, restart, emit, calls } = converse(async (app, _, text, chat) => {
     say(app, chat, text === summaryRequest ? "[1] incomplete" : "ok");

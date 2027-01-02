@@ -17,7 +17,7 @@ import { taskContext, usage, verifiedNote } from "./task-context";
 import { TaskReview } from "./task-review";
 import { reviewLoop } from "./loop";
 import { type Draft, independentReview, reviewCommands, reviewHeading, reviewRequest, reviewSkipped, reviewUsage, selfCheck } from "./review";
-import { recordTaskHandoff, taskHistory } from "./task-history";
+import { recordTaskHandoff, recordTest, taskHistory } from "./task-history";
 import { Delivery } from "./delivery";
 import { readWhenReady } from "./store";
 import { reserveProject } from "./colleagues";
@@ -292,11 +292,16 @@ export class Conversation {
             emit.notice(`${turn.id}:skip`, "info", "本轮包含插话、图片或没有完整文字，已跳过独立复核。");
           } else if (audit?.changed) {
             this.reviewing = true;
+            const runTest = audit.testRunner();
             const result = await reviewLoop({
               question, model, signal, parallel: this.ctx.host.config?.parallelReview === true,
               reviewer: () => gemini.reviewer(model, this.ctx),
               snapshot: () => audit.snapshot(), current: () => audit.current(),
-              test: audit.testRunner(),
+              test: runTest && (async () => {
+                const result = await runTest();
+                recordTest(this.ctx, sent.chat, result);
+                return result;
+              }),
               progress: message => emit.notice(`${turn.id}:audit`, "info", message),
               repair: async note => {
                 const approved = await audit.approveRepair(note);

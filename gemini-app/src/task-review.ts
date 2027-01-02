@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { stretch, type Changes } from "./changes";
-import { checkedRun, type Patch, type TestResult } from "./loop";
+import { checkedRun, projectRevision, type Patch, type TestResult } from "./loop";
 import {
   approvalForTest,
   detectTestPlan,
@@ -144,33 +144,23 @@ export class TaskReview {
       if (!plan) {
         return withPlan(initial, { status: "not_run", exitCode: null, output: "未检测到与本轮改动明确相关的可验证测试，未运行测试。" });
       }
-      const view = approvalForTest(plan);
-      const approved = await this.ask(view.title, { type: "command", command: view.command, description: view.description });
-      this.signal.throwIfAborted();
-      if (!approved) {
-        return withPlan(plan, {
-          status: this.signal.aborted ? "cancelled" : "denied",
-          exitCode: null,
-          output: "测试未获批准，未运行。",
-          aborted: this.signal.aborted,
-        });
-      }
-      if (!this.current()) {
-        return withPlan(plan, { status: "stale", exitCode: null, output: "文件在测试前发生变化。", dirty: true });
-      }
-      return await withProjectTestLock(plan.cwd, this.signal, async () => {
+      return withProjectTestLock(plan.cwd, this.signal, async () => {
+        const revision = projectRevision(plan.cwd);
+        if (!revision || !this.current()) {
+          return withPlan(plan, { status:"stale",exitCode:null,output:"无法核验待执行的项目版本。",dirty:true });
+        }
+        const view = approvalForTest(plan);
+        const approved = await this.ask(view.title, { type: "command", command: view.command, description: view.description });
         this.signal.throwIfAborted();
-        if (!this.current()) {
+        if (!approved) {
+          return withPlan(plan, {status:"denied",exitCode:null,output:"测试未获批准，未运行。"});
+        }
+        if (!this.current() || projectRevision(plan.cwd) !== revision ||
+            this.ctx.permissionMode === "plan" || this.ctx.settings?.mode === "plan" || !this.permits("Bash")) {
           return withPlan(plan, { status: "stale", exitCode: null, output: "文件在执行前发生变化。", dirty: true });
         }
         try {
-          const raw = await checkedRun(plan.cwd, async () => {
-            try {
-              return await runTestPlan(plan, this.signal);
-            } catch (error) {
-              return { status: "error" as const, exitCode: null, output: error instanceof Error ? error.message : String(error) };
-            }
-          });
+          const raw = await checkedRun(plan.cwd, () => runTestPlan(plan, this.signal), revision);
           const dirty = raw.dirty === true || !this.current();
           const status = raw.aborted ? "cancelled" : raw.timedOut ? "timeout" : dirty ? "stale" : raw.status;
           return withPlan(plan, { ...raw, dirty, status });

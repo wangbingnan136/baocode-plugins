@@ -1,28 +1,56 @@
-import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { KernelSessionContext } from "@baocode/kernel-sdk";
 import type { HandoffSnapshot } from "./handoff-state";
 import { transientRead } from "./store";
+import { MAX_NOTE_LENGTH } from "./handoff";
+import { deriveStatus, projectRevision, type TestResult } from "./loop";
 
 export type TaskScope = Pick<KernelSessionContext, "host" | "cwd" | "persist"> &
-  Partial<Pick<KernelSessionContext, "brief" | "switches" | "workspace" | "permissionMode" | "settings" | "instanceId">>;
+  Partial<Pick<KernelSessionContext, "brief" | "switches" | "workspace" | "permissionMode" | "settings" | "instanceId" | "sessionId" | "accountId">>;
 const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const CHAT_ID = /^[\w-]{1,128}$/;
+const owner = (ctx: TaskScope) => digest(ctx.sessionId ?? "",ctx.accountId ?? "");
 
-// Keep fingerprints only. Paths and chat text must never be recovered from an untrusted local file.
-export function checkpointFiles(scope:TaskScope, chat:string, message:number, note:string, files:HandoffSnapshot["changedFiles"], create:boolean) {
-  if (!scope.host?.pluginDataDir || scope.persist===false) return false;
+function versionsPath(scope:TaskScope, chat:string, message:number, note:string) {
+  return linkPath(scope,chat)+"."+digest(String(message),note)+".versions";
+}
+
+function versions(path:string) {
+  const stat=lstatSync(path);
+  if (!stat.isFile() || stat.uid!==process.getuid!() || stat.nlink!==1 || stat.size>32000 || stat.mode&0o077) throw Error("Invalid checkpoint");
+  return JSON.parse(readFileSync(path,"utf8"));
+}
+
+// Reopen only rows with file events. Never trust a local index with a path to read.
+export function checkpointIndex(scope:TaskScope, chat:string, message:number, note:string) {
   try {
-    const path=linkPath(scope,chat)+"."+digest(String(message),note)+".versions";
+    const saved=versions(versionsPath(scope,chat,message,note));
+    const rows=saved.rows;
+    if (saved.owner===owner(scope) && Array.isArray(rows) && rows.length<=100 &&
+        rows.every(r=>Array.isArray(r) && r.length===2 && r.every(Number.isSafeInteger))) {
+      return {rows:rows as [number,number][], partial:saved.partial===true, disconnected:saved.disconnected===true};
+    }
+  } catch { /* Legacy or unreadable versions are not evidence. */ }
+}
+
+export function checkpointFiles(scope:TaskScope, chat:string, message:number, note:string, snapshot:HandoffSnapshot, rows?:[number,number][]) {
+  if (!scope.host?.pluginDataDir || scope.persist===false) return false;
+  const files = snapshot.changedFiles;
+  try {
+    const path=versionsPath(scope,chat,message,note);
     const before=lstatSync(path,{throwIfNoEntry:false});
     if (!before) {
-      if (!create) return false;
-      writeFileSync(path,JSON.stringify(Object.fromEntries(files.map(f=>[digest(f.path),f.sha256??f.state]))),{mode:0o600,flag:"wx"});
+      if (!rows) return false;
+      const hashes=Object.fromEntries(files.map(f=>[digest(f.path),f.sha256??f.state]));
+      const data={owner:owner(scope),rows,hashes,partial:snapshot.partial,disconnected:snapshot.background.length>0};
+      writeFileSync(path,JSON.stringify(data),{mode:0o600,flag:"wx"});
       return true;
     }
-    if (!before.isFile() || before.uid!==process.getuid!() || before.nlink!==1 || before.size>32000 || before.mode&0o077) return false;
-    const old=JSON.parse(readFileSync(path,"utf8"));
+    const saved=versions(path);
+    if (saved.owner!==undefined && saved.owner!==owner(scope)) return false;
+    const old=saved.hashes ?? saved;
     for (const file of files) {
       const id=digest(file.path);
       const prior=old[id];
@@ -55,13 +83,48 @@ function safeEntry(stat: ReturnType<typeof lstatSync> | undefined): stat is Retu
     stat.uid === process.getuid!() && stat.size > 0 && stat.size <= 1024;
 }
 
+// Keep the outcome of the last local test, never its command, output, approval or project files.
+export function recordTest(ctx: TaskScope, chat: string, result: TestResult) {
+  if (!ctx.cwd || !ctx.host?.pluginDataDir || ctx.persist === false) return;
+  try {
+    const path = linkPath(ctx, chat) + "." + owner(ctx) + ".test";
+    const temp = path + "." + randomUUID();
+    const status = result.dirty ? "stale" : deriveStatus(result);
+    const data = {status, code:result.exitCode, revision:result.revision};
+    try {
+      writeFileSync(temp, JSON.stringify(data), {mode:0o600,flag:"wx"});
+      renameSync(temp,path);
+    } finally { rmSync(temp,{force:true}); }
+  } catch {
+    ctx.host.log?.("warn","Unable to retain the local test outcome for handoff");
+  }
+}
+
+export function previousTest(ctx: TaskScope, chat: string): string | undefined {
+  if (!ctx.cwd || !ctx.host?.pluginDataDir || ctx.persist === false) return;
+  const stale = "上次本机测试已过期或无法核验，须按当前版本重新验证。";
+  try {
+    const path = linkPath(ctx, chat) + "." + owner(ctx) + ".test";
+    const stat = lstatSync(path,{throwIfNoEntry:false});
+    if (!stat) return;
+    if (!safeEntry(stat) || stat.mode & 0o077) return stale;
+    const { status, code, revision } = JSON.parse(readFileSync(path,"utf8"));
+    if (status === "denied") return "最近一次本机测试未获批准，未执行。";
+    if (status === "timeout" || status === "cancelled") return "最近一次本机测试超时或已取消，结果未确认。";
+    if (status === "not_run") return "最近一次本机测试没有执行有效用例。";
+    if (!Number.isInteger(code) || code < 0 || status !== (code===0 ? "passed" : "failed") ||
+        typeof revision !== "string" || projectRevision(ctx.cwd) !== revision) return stale;
+    return `本机历史测试记录，退出码 ${code}。项目文件元数据未变，仅证明该次运行，不代表整项任务已验收。`;
+  } catch { return stale; }
+}
+
 // One immutable backlink per new task. The note itself stays in Gemini.
 export function recordTaskHandoff(ctx: TaskScope, child: string, parent: string, note: string) {
   if (ctx.persist === false || !ctx.host?.pluginDataDir) return true;
-  if (!CHAT_ID.test(child) || !CHAT_ID.test(parent) || child === parent || !note || note.length > 12_000) return false;
+  if (!CHAT_ID.test(child) || !CHAT_ID.test(parent) || child === parent || !note || note.length > MAX_NOTE_LENGTH) return false;
   try {
     const path = linkPath(ctx, child);
-    const entry = { parent, hash: digest(ctx.cwd ?? "", child, parent, note) };
+    const entry = { parent, owner: owner(ctx), hash: digest(ctx.cwd ?? "", child, parent, note, owner(ctx)) };
     const existing = lstatSync(path, { throwIfNoEntry: false });
     if (existing) return false;
     writeFileSync(path, JSON.stringify(entry), { flag: "wx", mode: 0o600 });
@@ -72,7 +135,8 @@ export function recordTaskHandoff(ctx: TaskScope, child: string, parent: string,
   }
 }
 
-export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => string | undefined, depth = Infinity, ancestor?: string) {
+export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => string | undefined, depth = Infinity,
+  ancestor?: string, visit?: (parent: string, text: string) => void) {
   let count = 0;
   if (ctx.persist === false || !ctx.host?.pluginDataDir || !CHAT_ID.test(chat)) return { count };
   if (!(depth > 0)) return { count };
@@ -83,10 +147,14 @@ export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => 
       const path = linkPath(ctx, chat);
       const stat = lstatSync(path, { throwIfNoEntry: false });
       if (!safeEntry(stat)) break;
-      const { parent, hash } = JSON.parse(readFileSync(path, "utf8"));
+      const { parent, hash, owner: savedOwner } = JSON.parse(readFileSync(path, "utf8"));
       if (typeof parent !== "string" || !CHAT_ID.test(parent) || seen.has(parent) || typeof hash !== "string") break;
+      if (savedOwner !== undefined && savedOwner !== owner(ctx)) break;
+      // Old links may be browsed explicitly but never inject their text into another task.
+      if (visit && savedOwner === undefined) break;
       const note = read(parent);
-      if (!note || digest(ctx.cwd ?? "", chat, parent, note) !== hash) break;
+      if (!note || digest(ctx.cwd ?? "", chat, parent, note, ...savedOwner === undefined ? [] : [savedOwner]) !== hash) break;
+      visit?.(parent,note);
       count++;
       if (parent === ancestor) return { count, ancestor: parent };
       if (count === maxDepth) return { count, note };
@@ -94,7 +162,7 @@ export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => 
       chat = parent;
     }
   } catch (error) {
-    if (ancestor && transientRead(error)) throw error;
+    if ((ancestor || visit) && transientRead(error)) throw error;
     // Only the verified part of the chain is available.
   }
   return { count };

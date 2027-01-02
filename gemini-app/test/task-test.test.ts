@@ -170,6 +170,31 @@ test("runs commands without a shell and reports exit codes and combined output",
   expect(missing.exitCode).toBeNull();
 });
 
+test("zero exit with no executed tests is not a successful verification",async()=>{
+  const root=project();
+  write(root,"none.test.js","import { test } from 'bun:test'; test.skip('later',()=>{});");
+  const run=(...argv:string[])=>runTestPlan(plan(root,argv),new AbortController().signal);
+  const skip=await run(process.execPath,"test","none.test.js");
+  expect(skip.exitCode).toBe(0);
+  expect(skip.status).toBe("not_run");
+  expect(skip.reason).toContain("未执行");
+  for(const report of [
+    "TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n# fail 0",
+    "ℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ skipped 1",
+    "No tests found, exiting with code 0",
+    "Tests:       2 skipped, 2 total",
+    "Tests  3 skipped (3)",
+    "  0 passing (4ms)",
+    "1 skipped in 0.01s",
+  ]){
+    const result=await run(process.execPath,"-e","console.log("+JSON.stringify(report)+")");
+    expect(result.status).toBe("not_run");
+  }
+  write(root,"none.test.js","import { test } from 'bun:test'; test.skip('later',()=>{});test('now',()=>{});");
+  expect((await run(process.execPath,"test","none.test.js")).status).toBe("passed");
+  expect((await run(process.execPath,"-e","console.log('1 passed, 1 skipped in 0.01s')")).status).toBe("passed");
+});
+
 test("timeout kills the whole test process group", async () => {
   const root = project();
   write(

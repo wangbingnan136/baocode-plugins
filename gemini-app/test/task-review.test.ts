@@ -94,6 +94,42 @@ test("a red project is repaired once, verified green and kept separate from an i
   } finally {clearInterval(approvals)}
 });
 
+test("test runner replacement while approval is open cannot execute unreviewed code", async()=>{
+  const f=setup({testArgv:JSON.stringify([process.execPath,"check.js"])});
+  f.change("sum.js","old","new");
+  const script=join(f.root,"check.js");
+  writeFileSync(script,"process.exit(0)");
+  const result=f.review.testRunner()!();
+  while(!f.requested.length)await Bun.sleep(5);
+  writeFileSync(script,'require("node:fs").writeFileSync("unexpected","ran")');
+  await f.answerNext();
+  expect((await result).status).toBe("stale");
+  expect(existsSync(join(f.root,"unexpected"))).toBe(false);
+});
+
+test("a changed test file or unedited dependency during review invalidates a real exit zero",async()=>{
+  for(const path of ["check.js","dependency.js"]){
+    const f=setup({testArgv:JSON.stringify([process.execPath,"check.js"])});
+    writeFileSync(join(f.root,"check.js"),'process.exit(require("./dependency.js")===42?0:1)');
+    writeFileSync(join(f.root,"dependency.js"),'module.exports=42');
+    f.change("index.js","old","new");
+    const result=reviewLoop({
+      question:"preserve 42",signal:f.controller.signal,model:"Neon",parallel:true,
+      current:()=>f.review.current(),snapshot:()=>f.review.snapshot(),test:f.review.testRunner(),
+      reviewer:()=>({reported:"Neon",turn:async()=>{
+        writeFileSync(join(f.root,path),"throw Error('no longer green')");
+        return {chat:crypto.randomUUID(),text:"OK"};
+      }}),
+      repair:async()=>{throw Error("must not repair against stale evidence")},
+    });
+    await f.answerNext();
+    await f.answerNext();
+    const report=await result;
+    expect(report).not.toContain("审查通过");
+    expect(report).toMatch(/过期|变化/);
+  }
+});
+
 test("only named text changes can be shared after explicit approval, and external edits stop review", async () => {
   const f = setup();
   f.change("src/a.ts", "", "one\n");
@@ -180,6 +216,7 @@ test("files changed during approval or written by the test make the result stale
   stale.change("src/a.ts", "", "x\n");
   writeFileSync(join(stale.root, "check.js"), 'import { writeFileSync } from "node:fs"; writeFileSync("ran.txt", "yes");');
   const waiting = stale.review.testRunner()!();
+  while (!stale.requested.length) await Bun.sleep(5);
   writeFileSync(join(stale.root, "src/a.ts"), "changed while waiting\n");
   await stale.answerNext(true);
   const stopped = await waiting;

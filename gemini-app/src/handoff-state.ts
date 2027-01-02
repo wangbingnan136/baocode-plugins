@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Reply } from "./reply";
 import { readReply } from "./reply";
 import type { Row } from "./store";
+import { MAX_NOTE_LENGTH } from "./handoff";
 
 export interface HandoffSnapshotInput {
   cwd?: string;
@@ -44,8 +45,8 @@ export interface HandoffVerification {
 const MAX_HASH_BYTES = 4 * 1024 * 1024;
 const COMMAND_TOOL = /run_command|bash|shell|exec(?:ute)?|terminal|command/i;
 
-function section(summary: string, n: number): string {
-  const match = new RegExp(`\\[${n}\\]([^]*?)(?=\\n\\s*(?:\\*\\*)?\\[${n + 1}\\]|$)`).exec(summary);
+export function section(summary: string, n: number): string {
+  const match = new RegExp(`(?:^|\\n)[ \\t]*(?:\\*\\*)?\\[${n}\\]([^]*?)(?=\\n\\s*(?:\\*\\*)?\\[${n + 1}\\]|$)`).exec(summary);
   return (match?.[1] ?? "").replace(/^\*\*/, "").replace(/\s+/g, " ").trim();
 }
 
@@ -181,8 +182,9 @@ export function formatHandoffNote(
   summary: string,
   snapshot: HandoffSnapshot,
   verification: HandoffVerification,
+  history: string[] = [],
 ): string {
-  const safeSummary = summary.length > 8_000 ? summary.slice(0, 8_000) + "\n…（笔记过长，正文已截断，以下安全约束完整保留）" : summary;
+  const safeSummary = summary.slice(0, MAX_NOTE_LENGTH);
   const lines: string[] = [
     safeSummary,
     "",
@@ -194,6 +196,9 @@ export function formatHandoffNote(
   if (verification.warnings.length) {
     lines.push("恢复核验警告：", ...verification.warnings.slice(0, 5).map(w => "- " + w.slice(0,600)));
     if (verification.warnings.length > 5) lines.push("还有其他项目需要重新核对，旧测试结论不可沿用。");
+  }
+  if (history.length) {
+    lines.push("早期验收记录（仅作核对，用户后续更正优先，不沿用旧授权或已取消的要求）", ...history);
   }
   if (snapshot.changedFiles.length) {
     lines.push("变更文件及交接时版本（SHA-256 前 12 位）：");

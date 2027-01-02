@@ -14,7 +14,13 @@ const threads = 6, turns = 100, interval = 10;
 const root = mkdtempSync(join(tmpdir(),"neon-soak-"));
 const fixture = new FakeGemini(), store = new Store(fixture.path,fixture.key);
 const owners = new Map<string,string>(), delivered = new Set<string>();
-let selected = "", summaries = 0, replays = 0;
+let selected = "", summaries = 0, replays = 0, recoveries = 0;
+const epochs = new Map<string,number>();
+function note(tag:string,epoch:number) {
+  if (epoch===1) return checkpoint(tag).replace("goal","accept-"+tag).replace("constraints","protect-"+tag);
+  // Subsequent summaries progressively drop the goal, prohibitions and last correction.
+  return checkpoint(epoch===2 || epoch===6 ? tag+" policy-"+epoch : "-").replace("facts","owner-"+tag);
+}
 const start = performance.now();
 const app = {
   say: (_:string, zh:string) => zh,
@@ -34,7 +40,9 @@ const app = {
     let reply: string;
     if (text===summaryRequest) {
       assert(owner);
-      reply = checkpoint(owner);
+      const epoch = (epochs.get(owner)??0)+1;
+      epochs.set(owner,epoch);
+      reply = note(owner,epoch);
       summaries++;
     } else {
       const [tag,round] = text.split("\n")[0]!.split(" ");
@@ -42,7 +50,15 @@ const app = {
       if (owner) assert.equal(owner,tag,"cross-session delivery");
       else {
         owners.set(chat,tag);
-        if (Number(round)>1) assert(text.includes("[5] "+tag),"missing handoff marker");
+        if (Number(round)>1) {
+          const epoch=(Number(round)-1)/interval;
+          assert(text.includes(note(tag,epoch).replaceAll("\n","\\n")),"missing or wrong handoff");
+          assert(text.includes("accept-"+tag)&&text.includes("protect-"+tag),"lost criteria or prohibition");
+          if(epoch>=2)assert(text.includes(tag+" policy-"+(epoch>=6?6:2)),"lost latest correction");
+          if(epoch>=6)assert(!text.includes("policy-2"),"superseded correction");
+          for(const other of epochs.keys()) if(other!==tag)assert(!text.includes(other),"foreign task");
+          recoveries++;
+        }
       }
       const key=tag+"-"+round;
       assert(!delivered.has(key),"duplicate operation: "+key);
@@ -83,7 +99,7 @@ async function exercise() {
     if(n%11===0)delayed.push([t,question]);
   }
   for (const [turnId,text] of delayed) {assert.equal(await run(turnId,text),"");replays++}
-  assert.equal(await run(crypto.randomUUID(),"/context "+Math.floor((turns-1)/interval)), checkpoint(owner));
+  assert.equal(await run(crypto.randomUUID(),"/context "+Math.floor((turns-1)/interval)), note(owner,1));
 }
 
 try {
@@ -92,7 +108,8 @@ try {
   assert.equal(delivered.size,threads*turns);
   assert.equal(summaries,threads*Math.floor((turns-1)/interval));
   assert.equal(owners.size,summaries+threads);
-  console.log({threads,turns:delivered.size,summaries,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
+  assert.equal(recoveries,summaries);
+  console.log({threads,turns:delivered.size,summaries,recoveries,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
 }finally{
   store.close();
   rmSync(root,{recursive:true,force:true});

@@ -25,6 +25,8 @@ export type TestPlan = {
 };
 
 export type TestResult = {
+  /** Local fingerprint only. Never include the project inventory in review material. */
+  revision?: string;
   exitCode?: number | null;
   signal?: unknown;
   output: string;
@@ -487,6 +489,16 @@ export function sanitizeTestOutput(
   return { output: normalized, truncated: false };
 }
 
+// Some runners return exit 0 when every case is skipped or no file matched.
+function emptyTestReport(output: string) {
+  return /^(?:#|ℹ) pass 0\n(?:#|ℹ) fail 0$/m.test(output) ||
+    /^ *0 pass\n(?: *\d+ (?:skip|todo)\n)* *0 fail$/m.test(output) ||
+    /^No test(?:s| files) found,? exiting with code 0$/im.test(output) ||
+    /^ *Tests(?:: +\d+ skipped, \d+ total| +\d+ skipped \(\d+\))$/m.test(output) ||
+    /^ *0 passing \([\d.ms]+\)$/m.test(output) ||
+    /^(?:=+ )?\d+ (?:skipped|deselected|xfailed) in [\d.]+s(?: =+)?$/m.test(output);
+}
+
 export async function runTestPlan(plan: TestPlan, signal: AbortSignal): Promise<TestResult> {
   const metadata = {
     source: plan.source,
@@ -534,7 +546,7 @@ export async function runTestPlan(plan: TestPlan, signal: AbortSignal): Promise<
         aborted ? "cancelled"
           : timedOut ? "timeout"
             : exitSignal ? "error"
-              : exitCode === 0 ? "passed"
+              : exitCode === 0 ? (emptyTestReport(clean.output) ? "not_run" : "passed")
                 : typeof exitCode === "number" ? "failed"
                   : "error"
       );
@@ -547,6 +559,7 @@ export async function runTestPlan(plan: TestPlan, signal: AbortSignal): Promise<
         timedOut,
         aborted,
         status,
+        ...(status === "not_run" && {reason:"测试程序退出码为 0，但报告未执行有效用例。"}),
         ...extra,
       });
     };

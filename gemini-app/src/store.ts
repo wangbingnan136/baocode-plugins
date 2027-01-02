@@ -141,12 +141,12 @@ export class Store {
   }
 
   /** Stream only this task's replies at handoff. Never retain or replay the full transcript. */
-  *replyMessages(chat: string): Generator<Message | null> {
-    const rows = this.db.query<{ sealed: Uint8Array }, [string]>(
-      "SELECT ZENCRYPTEDPROTOBYTES AS sealed FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 0 ORDER BY ZMESSAGEINDEX, Z_PK",
+  *replyMessages(chat: string): Generator<Pick<Row, "id" | "version" | "message"> | null> {
+    const rows = this.db.query<{ id:number; version:number; sealed: Uint8Array }, [string]>(
+      "SELECT Z_PK AS id, Z_OPT AS version, ZENCRYPTEDPROTOBYTES AS sealed FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 0 ORDER BY ZMESSAGEINDEX, Z_PK",
     );
     for (const row of rows.iterate(chat)) {
-      try { yield new Message(unseal(row.sealed, this.key)); }
+      try { yield {id:row.id, version:row.version, message:new Message(unseal(row.sealed, this.key))}; }
       catch { yield null; }
     }
   }

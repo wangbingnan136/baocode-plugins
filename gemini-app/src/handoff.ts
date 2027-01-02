@@ -2,6 +2,7 @@ import { GeminiError } from "./app";
 type Pair = { question: string; answer: string; complete: boolean };
 
 export const sizes = ["default", "256K", "512K", "786K", "900K"];
+export const MAX_NOTE_LENGTH = 12_000;
 export const contextCommands = [
   { name: "context", description: "查看上下文和模型，/context 1 回看上一份接力笔记" },
   { name: "compact", description: "生成接力笔记，下一轮在新对话里继续" },
@@ -40,7 +41,7 @@ export function isSummaryRequest(text: string) {
 }
 
 export function validNote(question: string, answer: string) {
-  if (!isSummaryRequest(question) || !answer.trim() || answer.length > 12_000) return false;
+  if (!isSummaryRequest(question) || !answer.trim() || answer.length > MAX_NOTE_LENGTH) return false;
   // Never carry markup that the plugin's own reply parser could treat as delegation or hidden instructions.
   if (/<\s*\/?\s*(?:colleague|system-reminder|tool_call|invoke_subagent)\b/i.test(answer)) return false;
   if (question === legacyRequest) return true;
