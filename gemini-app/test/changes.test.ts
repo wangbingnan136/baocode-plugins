@@ -172,9 +172,75 @@ test("goes on telling changes after a step that changed very many files", async 
   mkdirSync(file("many"));
   for (let i = 0; i < 80; i++) writeFileSync(file(`many/${i}.txt`), "x\n");
   expect(changes.take(0)).toHaveLength(50);
+  expect(changes.partial).toBe(true);
   await Bun.sleep(20);
   writeFileSync(file("zz.txt"), "最后\n");
   expect(changes.take(0)).toMatchObject([{ path: file("zz.txt") }]);
+});
+
+test("audited take collects every batch in full, reports each file once and never marks partial", async () => {
+  const { folder, copy, backUp, file } = project();
+  backUp();
+  await Bun.sleep(20);
+  const changes = new Changes(folder, [copy], Date.now());
+  changes.audited = true;
+  mkdirSync(file("many"));
+  const seen: string[] = [];
+  changes.onChange = (path, before, after, named) => {
+    seen.push(`${path.slice(folder.length + 1)}:${before}->${after}:${named}`);
+  };
+  changes.begin("many", true);
+  const paths = Array.from({ length: 125 }, (_, i) => file(`many/f${String(i).padStart(3, "0")}.txt`));
+  for (const path of paths) writeFileSync(path, `内容 ${path}\n`);
+  changes.name(paths.filter((_, i) => i % 3 !== 0));
+
+  const first = changes.take(0);
+  expect(first).toHaveLength(125);
+  expect(seen).toHaveLength(125);
+  expect(changes.partial).toBe(false);
+  expect(changes.take(0)).toEqual([]);
+
+  const told = first.map((change) => change.path);
+  expect(new Set(told).size).toBe(125);
+  expect([...told].sort()).toEqual([...paths].sort());
+  expect(seen).toHaveLength(125);
+  expect(seen.filter((row) => row.endsWith(":false"))).toHaveLength(42);
+});
+
+test("audited end collects binary, new and deleted files in full for display and undo", async () => {
+  const { folder, copy, backUp, file } = project();
+  for (let i = 0; i < 70; i++) writeFileSync(file(`del-${i}.txt`), "bye\n");
+  backUp();
+  await Bun.sleep(20);
+  const changes = new Changes(folder, [copy], Date.now());
+  changes.audited = true;
+  const told: string[] = [];
+  changes.onChange = (path) => { told.push(path); };
+  changes.begin("cmd", true);
+  for (let i = 0; i < 60; i++) writeFileSync(file(`f${i}.txt`), "x\n");
+  writeFileSync(file("image.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0]));
+  writeFileSync(file("big.bin"), "x".repeat((2 << 20) + 1));
+  for (let i = 0; i < 70; i++) rmSync(file(`del-${i}.txt`));
+
+  const shown = changes.end(["cmd"]);
+  expect(shown).toHaveLength(132);
+  expect(told).toHaveLength(132);
+  expect(new Set(told).size).toBe(132);
+  expect(told.filter((path) => path.includes("del-"))).toHaveLength(70);
+  expect(changes.partial).toBe(false);
+  expect(changes.end(["cmd"])).toEqual([]);
+});
+
+test("non-audited end keeps returning at most 50 cards without losing later named edits", () => {
+  const { folder, copy, file } = project();
+  const changes = new Changes(folder, [copy], Date.now() - 2000);
+  const paths = Array.from({ length: 65 }, (_, i) => file(`n${i}.txt`));
+  changes.begin("edit", false);
+  for (const path of paths) writeFileSync(path, "v\n");
+  changes.name(paths);
+  const shown = changes.end(["edit"]);
+  expect(shown).toHaveLength(50);
+  expect(changes.partial).toBe(true);
 });
 
 test("tells of files moved and removed, not of those the project ignores", async () => {

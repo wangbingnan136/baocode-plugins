@@ -2,7 +2,7 @@ import type { ApprovalPreview, KernelSessionContext } from "@baocode/kernel-sdk"
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import { MAX_BYTES, MAX_FILES, stretch, type Changes } from "./changes";
+import { MAX_BYTES, stretch, type Changes } from "./changes";
 import { checkedRun, projectRevision, reviewParts, type Patch, type TestResult } from "./loop";
 import {
   approvalForTest,
@@ -36,6 +36,7 @@ export class TaskReview {
     private changes: Changes,
     private readonly timeoutMs = TEST_TIMEOUT_MS,
   ) {
+    changes.audited = true;
     const previous = changes.onChange;
     changes.onChange = (file, before, after, named) => {
       previous?.(file, before, after, named);
@@ -43,7 +44,7 @@ export class TaskReview {
       const first = this.files.get(name);
       if (!named || (this.repair && !this.repair.allowed.has(name)) || before === undefined || after === undefined ||
           Buffer.byteLength(after)>MAX_BYTES || Buffer.byteLength(before)>MAX_BYTES ||
-          first && first.after !== before || this.files.size >= MAX_FILES && !first) {
+          first && first.after !== before) {
         this.incomplete = true;
         return;
       }
@@ -108,9 +109,16 @@ export class TaskReview {
 
   async snapshot(): Promise<Patch[]> {
     if (!this.permits("Read") || !this.current()) return [];
+    const root = realpathSync(this.ctx.cwd!);
+    const valid = (file: Patch) => {
+      try {
+        return !this.incomplete && !this.changes.partial && this.permits("Read") && unchanged(root, file);
+      } catch { return false; }
+    };
     const out: Patch[]=[];
     for (const file of this.files.values()) {
       if(file.before===file.after) continue;
+      if (!valid(file)) return [];
       const patch = {path:file.path, ...stretch(file.before,file.after)};
       const lines = (text:string,type:"removed"|"added") => text.split("\n").map((text,i)=>({type,lineNumber:i+1,text}));
       const before=reviewParts(patch.before), after=reviewParts(patch.after);
@@ -121,11 +129,11 @@ export class TaskReview {
           type:"diff",path:resolve(this.ctx.cwd!,file.path),
           lines:[...lines(before[part]??"","removed"),...lines(after[part]??"","added")],
         })) return [];
-        if (!this.permits("Read") || !this.current()) return [];
+        if (!valid(file)) return [];
       }
       out.push(patch);
     }
-    return out;
+    return this.permits("Read") && this.current() ? out : [];
   }
 
   testRunner() {

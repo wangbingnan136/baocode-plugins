@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { InteractionRequest } from "@baocode/kernel-sdk";
+import { Changes } from "../src/changes";
 import { TaskReview } from "../src/task-review";
 import { hostTools } from "../src/host-tools";
 import { projectRevision, reviewLoop } from "../src/loop";
@@ -43,12 +45,12 @@ function setup(config: Record<string, unknown> = {}, options: { tools?: string[]
     }
     changes.onChange?.(join(root, rel), before, after, named);
   };
-  const answerNext = async (allow = true) => {
+  const answerNext = async (allow = true, target: TaskReview = review) => {
     for (let i = 0; i < 600; i++) {
       const request = requested.find((each) => !answered.has(each.id));
       if (request) {
         answered.add(request.id);
-        return review.answer(request.id, allow);
+        return target.answer(request.id, allow);
       }
       await Bun.sleep(5);
     }
@@ -164,20 +166,211 @@ test("a long change requires approval of every part, without dropping the leadin
   }
 });
 
-test("a hidden fifty-first file cannot be certified even when all displayed edits are named",async()=>{
+test("a fifty-first tracked file is reviewed and returned rather than hidden",async()=>{
   const f=setup();
-  const {Changes}=await import("../src/changes");
   const tracker=new Changes(f.root,[],Date.now()-100);
   const audit=new TaskReview(f.ctx,f.controller.signal,tracker);
   const paths=Array.from({length:51},(_,i)=>join(f.root,"file-"+i+".ts"));
   tracker.name(paths);
   for(const file of paths)writeFileSync(file,"export const n=1;");
-  expect(tracker.take(0)).toHaveLength(50);
+  for(let i=0;i<5;i++) tracker.take(0);
   expect(audit.changed).toBe(true);
-  expect(audit.current()).toBe(false);
-  expect(await audit.snapshot()).toEqual([]);
-  expect(audit.testRunner()).toBeUndefined();
-  expect(f.requested).toBeEmpty();
+  expect(audit.current()).toBe(true);
+  const pending=audit.snapshot();
+  for(let i=0;i<51;i++) await f.answerNext(true, audit);
+  const snapshot=await pending;
+  expect(snapshot).toHaveLength(51);
+  expect(new Set(snapshot.map(file=>file.path)).size).toBe(51);
+  expect(f.requested).toHaveLength(51);
+  expect(f.requested.every(request=>request.type==="approval" && request.preview?.type==="diff")).toBe(true);
+});
+
+async function drainBatches(tracker: Changes) {
+  for (let i = 0; i < 50; i++) { tracker.take(0); tracker.gone(); }
+}
+
+test("real tracker batches over 120 files are all reviewed and returned through reviewLoop",async()=>{
+  const f=setup({}, {tools:["Read"]});
+  const tracker=new Changes(f.root,[],Date.now()-1000);
+  const audit=new TaskReview(f.ctx,f.controller.signal,tracker);
+  tracker.begin("many",true);
+  const expected:string[]=[];
+  for(let i=0;i<123;i++){
+    const rel=`src/m${String(i).padStart(3,"0")}.ts`;
+    const path=join(f.root,rel);
+    mkdirSync(dirname(path),{recursive:true});
+    writeFileSync(path,`export const v${i} = ${i};\n`);
+    tracker.name([path]);
+    expected.push(rel);
+  }
+  await drainBatches(tracker);
+  expect(tracker.partial).toBe(false);
+  expect(audit.current()).toBe(true);
+
+  const prompts:string[]=[];
+  const progress:string[]=[];
+  const running=reviewLoop({
+    question:"check 123 modules",signal:f.controller.signal,model:"Neon",parallel:true,
+    current:()=>audit.current(),snapshot:()=>audit.snapshot(),test:undefined,
+    progress:(message)=>progress.push(message),
+    reviewer:()=>({reported:"Neon",turn:async(prompt)=>{
+      prompts.push(prompt);
+      return {chat:crypto.randomUUID(),text:"OK"};
+    }}),
+    repair:async()=>false,
+  });
+  for(let i=0;i<123;i++) await f.answerNext(true, audit);
+  const report=await running;
+  expect(f.requested).toHaveLength(123);
+  expect(progress.some(message=>message.includes("123 个文件"))).toBe(true);
+  expect(report).toContain("L3 未发现明确缺陷");
+  expect(prompts.length).toBeGreaterThan(0);
+  for(const prompt of prompts){
+    const parts=prompt.split("\n\n");
+    const json=parts.slice(1).join("\n\n");
+    const data=JSON.parse(json);
+    expect(data.changes).toHaveLength(123);
+  }
+  const shared=new Set(prompts.flatMap(prompt=>{
+    const parts=prompt.split("\n\n");
+    return JSON.parse(parts.slice(1).join("\n\n")).changes.map((c:any)=>c.path);
+  }));
+  expect([...shared].sort()).toEqual(expected.sort());
+});
+
+test("snapshot verifies only the file awaiting approval until the final full check (no O(N^2) rereads)",async()=>{
+  const f=setup();
+  for(let i=0;i<60;i++) f.change(`src/f${i}.ts`,"",`export const n${i}=${i};\n`);
+  const spy=spyOn(fs,"readFileSync");
+  try{
+    const pending=f.review.snapshot();
+    for(let i=0;i<60;i++) await f.answerNext();
+    const snapshot=await pending;
+    expect(snapshot).toHaveLength(60);
+    const projectReads=spy.mock.calls.filter(([path])=>String(path).startsWith(f.root)).map(([path])=>String(path));
+    // Initial current(), per-file before/after approval checks, and one final current(): linear in N, never N².
+    expect(projectReads).toHaveLength(60*4);
+    expect(new Set(projectReads).size).toBe(60);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("conflicting or cross-batch edits to a file and unsafe files fail closed without partial approval",async()=>{
+  // Same file reported twice with a mismatched base.
+  {
+    const f=setup();
+    f.change("a.ts","","v1\n");
+    f.change("a.ts","other\n","v2\n");
+    expect(f.review.current()).toBe(false);
+    expect(await f.review.snapshot()).toEqual([]);
+    expect(f.requested).toEqual([]);
+  }
+  // Same file edited again in a later batch keeps its original base and latest after.
+  {
+    const f=setup();
+    const tracker=new Changes(f.root,[],Date.now()-1000);
+    const audit=new TaskReview(f.ctx,f.controller.signal,tracker);
+    const paths=Array.from({length:52},(_,i)=>join(f.root,`f${i}.ts`));
+    tracker.begin("cmd",true);
+    for(const path of paths) writeFileSync(path,"first\n");
+    tracker.name(paths);
+    tracker.take(0);
+    await Bun.sleep(20);
+    writeFileSync(paths[0]!,"second\n");
+    await Bun.sleep(20);
+    for(let i=0;i<4;i++) tracker.take(0);
+    expect(tracker.partial).toBe(false);
+    const pending=audit.snapshot();
+    for(let i=0;i<52;i++) await f.answerNext(true, audit);
+    const snapshot=await pending;
+    expect(snapshot).toHaveLength(52);
+    expect(snapshot.find(file=>file.path==="f0.ts")).toEqual({path:"f0.ts",before:"",after:"second\n"});
+  }
+  // Unnamed, binary, oversized and deleted files all block certification.
+  for(const kind of ["unnamed","binary","large","deleted"]){
+    const f=setup();
+    const extra=join(f.root,`extra-${kind}`);
+    writeFileSync(extra,"text\n");
+    const tracker=new Changes(f.root,[],Date.now()-1000);
+    const audit=new TaskReview(f.ctx,f.controller.signal,tracker);
+    tracker.begin("cmd",true);
+    const paths=Array.from({length:55},(_,i)=>join(f.root,`ok${i}.txt`));
+    for(const path of paths) writeFileSync(path,"ok\n");
+    if(kind==="binary") writeFileSync(extra,Buffer.from([0,1,2,3]));
+    else if(kind==="large") writeFileSync(extra,"x".repeat((2<<20)+10));
+    else writeFileSync(extra,"text\n");
+    tracker.name(paths);
+    if(kind==="deleted") rmSync(extra);
+    await drainBatches(tracker);
+    expect(audit.changed).toBe(true);
+    expect(audit.current()).toBe(false);
+    expect(await audit.snapshot()).toEqual([]);
+    expect(audit.testRunner()).toBeUndefined();
+    expect(f.requested).toEqual([]);
+  }
+});
+
+test("denial, cancellation and permission withdrawal on file 51 abort snapshot without sending the rest",async()=>{
+  {
+    const f=setup();
+    for(let i=0;i<55;i++) f.change(`f${i}.ts`,"",`v${i}\n`);
+    const pending=f.review.snapshot();
+    for(let i=0;i<50;i++) await f.answerNext(true);
+    await f.answerNext(false);
+    expect(await pending).toEqual([]);
+    await Bun.sleep(20);
+    expect(f.requested).toHaveLength(51);
+    expect(f.resolved).toHaveLength(51);
+  }
+  {
+    const f=setup();
+    for(let i=0;i<55;i++) f.change(`f${i}.ts`,"",`v${i}\n`);
+    const pending=f.review.snapshot();
+    for(let i=0;i<50;i++) await f.answerNext(true);
+    while(f.requested.length<51) await Bun.sleep(5);
+    f.controller.abort();
+    expect(await pending).toEqual([]);
+    expect(f.requested).toHaveLength(51);
+  }
+  {
+    const f=setup();
+    for(let i=0;i<55;i++) f.change(`f${i}.ts`,"",`v${i}\n`);
+    const pending=f.review.snapshot();
+    for(let i=0;i<50;i++) await f.answerNext(true);
+    while(f.requested.length<51) await Bun.sleep(5);
+    f.ctx.workspace.tools=["Bash"];
+    await f.answerNext(true);
+    expect(await pending).toEqual([]);
+    expect(f.requested).toHaveLength(51);
+  }
+});
+
+test("an edit to a later-batch file while approving an earlier batch is caught without rereading everything",async()=>{
+  // Editing the file under approval stops immediately before the next request.
+  {
+    const f=setup();
+    for(let i=0;i<60;i++) f.change(`f${i}.ts`,"",`v${i}\n`);
+    const pending=f.review.snapshot();
+    while(!f.requested.length) await Bun.sleep(5);
+    writeFileSync(join(f.root,"f0.ts"),"externally modified\n");
+    const id=f.requested[0]!.id;
+    expect(f.review.answer(id,true)).toBe(true);
+    expect(await pending).toEqual([]);
+    expect(f.requested).toHaveLength(1);
+  }
+  // Editing a file from a later batch is caught by the final full check before any patch is returned.
+  {
+    const f=setup();
+    for(let i=0;i<60;i++) f.change(`f${i}.ts`,"",`v${i}\n`);
+    const pending=f.review.snapshot();
+    await f.answerNext(true);
+    writeFileSync(join(f.root,"f58.ts"),"externally modified\n");
+    for(let i=0;i<57;i++) await f.answerNext(true);
+    expect(await pending).toEqual([]);
+    // The externally changed file is rejected by its pre-approval check before asking about it.
+    expect(f.requested).toHaveLength(58);
+  }
 });
 
 test("only named text changes can be shared after explicit approval, and external edits stop review", async () => {
