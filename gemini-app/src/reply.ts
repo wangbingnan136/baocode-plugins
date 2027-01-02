@@ -2,7 +2,7 @@ import type { Question } from "@baocode/kernel-sdk";
 import { type Errand, takeApart } from "./errands";
 import type { Media } from "./media";
 import { reportedModel } from "./model";
-import type { Message } from "./proto";
+import { Message } from "./proto";
 
 // Where Gemini keeps things in a saved message. Worked out from this Mac's own chats (Gemini 1.159.5): Google does not
 // document it, so a new version may move them.
@@ -21,6 +21,7 @@ export interface Todo {
 
 export interface Step {
   id: string;
+  denied?: boolean;
   /** Who offers the tool: "client" is this Mac, "google" its services; Gemini's own computer goes by the tool's name. */
   source: string;
   tool: string;
@@ -84,6 +85,14 @@ const GOAL_STATE = { 1: "done", 2: "waiting", 4: "running" } as const;
 function step(call: Message): Step {
   const tool = call.at(8, 1);
   return { id: call.text(10), source: tool.text(1), tool: tool.text(2), title: call.text(1) || call.text(5) };
+}
+
+/** Ignore storage-only revisions, never a changed native folder call or permission payload. */
+export function folderRequest(message: Message, id: string) {
+  const forms = message.at(BLOCKS).messages(1).flatMap(block => block.bytes(24));
+  const call = message.messages(EVENTS).flatMap(event => event.bytes(1)).at(-1);
+  if (forms.length !== 1 || !call || new Message(call).text(10) !== id) return;
+  return [forms[0]!, call].map(bytes => Buffer.from(bytes).toString("base64"));
 }
 
 function questions(body: Message): Question[] | undefined {
@@ -168,6 +177,11 @@ export function readReply(message: Message): Reply {
     state: finished ? "done" : "running",
   };
   const steps = new Map<string, Step>();
+  const addStep = (call: Message) => {
+    const item = step(call);
+    const key = JSON.stringify([item.source, item.tool, item.id || steps.size]);
+    steps.set(key, item);
+  };
   const files = new Map<string, string>();
   const helpers = new Map<string, Helper>();
   for (const event of message.messages(EVENTS)) {
@@ -179,10 +193,7 @@ export function readReply(message: Message): Reply {
         status: TODO_STATUS[todo.number(2) as keyof typeof TODO_STATUS] ?? "pending",
       }));
     }
-    for (const call of event.messages(1)) {
-      const known = step(call);
-      steps.set(known.id, known);
-    }
+    for (const call of event.messages(1)) addStep(call);
     for (const file of event.messages(2)) {
       const path = pathOf(file.text(1));
       files.set(file.text(2), path);
@@ -193,7 +204,7 @@ export function readReply(message: Message): Reply {
       const id = update.text(2);
       // A stretch of work in the Mac's own apps comes as a helper too, but is never told to be done.
       if (id.startsWith("__cua_phase__")) {
-        for (const call of work.messages(1)) steps.set(call.text(10), step(call));
+        for (const call of work.messages(1)) addStep(call);
         continue;
       }
       const before = helpers.get(id);

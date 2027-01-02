@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { independentReview, reviewRequest } from "../src/review";
 import { GeminiApp, ReviewPending } from "../src/app";
 import { TaskReviewer } from "../src/reviewer";
+import { reviewLoop } from "../src/loop";
 import { Store } from "../src/store";
 import { FakeGemini, type Fields } from "./fake_gemini";
 import pkg from "../package.json";
@@ -54,8 +55,10 @@ function fixture() {
   Object.assign(app, {
     app: { flag: () => state.front }, window: () => window, windows: () => Array(state.windows).fill(window),
     composer: () => ({ text: () => state.draft }),
-    control: (id: string) => id === "send_button" ? state.attachment : id === "stop_button" && state.busy,
+    control: (id: string) => id === "send_button" ? state.attachment : id === "stop_button" ? state.busy :
+      id==="chat-input-mode-assign" ? {flag:()=>state.task} : null,
     selected: (_id?: string, ids?: Set<string>) => { if (state.chat) ids?.add(state.chat); return state.chat || null; },
+    listed: (id: string) => id === state.chat,
     startTask: async (folder?: string) => { expect(folder).toBeUndefined(); state.task = true; state.chat = ""; state.busy = false; },
     checkEmptyTask: () => { expect(state.task).toBe(true); expect(state.chat).toBe(""); },
     pickModel: async (...args: unknown[]) => { expect(args).toHaveLength(2); expect(args[0]).toBe("Neon"); },
@@ -76,8 +79,55 @@ function fixture() {
     for (let i = 0; !replies.has(q) && i < 100; i++) await Bun.sleep(5);
     expect(replies.has(q)).toBe(true);
   };
-  return { state, sent, stopped, run, finish, started, db, store };
+  return { state, sent, stopped, run, finish, started, db, store, app };
 }
+
+test("oversize L3 uses consecutive verified receipts in one isolated task and tests the whole change once", async()=>{
+  for(const fault of ["none","early-ok","wrong-model","stale","foreign"]){
+    const f=fixture();
+    const messages:string[]=[];
+    const body="甲😀".repeat(10900);
+    const changes=[{path:"calc.ts",before:body,after:body+"Z"}, {path:"index.ts", before:"", after:"end-of-input"}];
+    let runs=0, current=true;
+    const id="audit";
+    Object.assign(f.app,{submit:async(text:string)=>{
+      f.state.chat=id;
+      f.db.add(id,true,[[3,text]]);
+      messages.push(text);
+      const part=/^分段复核 (\d+)\/(\d+)/.exec(text);
+      const ack=part && part[1]!==part[2] && fault!=="early-ok" ? "ACK "+part[1]+"/"+part[2] : "OK";
+      f.db.add(id,false,[[3,ack],[32,2],[47,fault==="wrong-model"?"Carbon":"Neon"]]);
+      if(fault==="stale")current=false;
+      return "";
+    }});
+    if(fault==="foreign")Object.assign(f.app,{show:async()=>{f.db.add(id,true,[[3,"other"]])}});
+    try {
+      const report=await reviewLoop({
+        question:"conserve 713",signal:AbortSignal.timeout(2000),model:"Neon",parallel:false,
+        current:()=>current,snapshot:async()=>changes,
+        reviewer:()=>new TaskReviewer({cwd:"/do-not-share",brief:{instructions:"secret rule"}} as any,
+          {app:f.app,store:async()=>f.store} as any,"Neon"),
+        test:async()=>{runs++;return {exitCode:0,output:"real test evidence"}},
+        repair:async()=>{throw Error("no repair")},
+      });
+      expect(runs).toBe(1);
+      if(fault==="none"){
+        expect(report).toContain("审查通过");
+        expect(messages).toHaveLength(2);
+        const input=messages.map(s=>s.split("\n\n").at(-1)).join("");
+        expect(JSON.parse(input)).toMatchObject({question:"conserve 713",changes,test:{output:"real test evidence"}});
+      }else{
+        expect(report).not.toContain("审查通过");
+        expect(messages).toHaveLength(1);
+      }
+      for(const m of messages){
+        expect(m.length).toBeLessThanOrEqual(48000);
+        expect(m).not.toContain("secret rule");
+        expect(m).not.toContain("/do-not-share");
+      }
+    }finally{f.store.close();f.db.close()}
+  }
+});
 
 test("reviews use independent native tasks with no project or instructions and wait for the final version", async () => {
   const f = fixture();

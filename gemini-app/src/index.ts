@@ -11,8 +11,9 @@ import { TaskReviewer } from "./reviewer";
 import { loadKey } from "./key";
 import { quotaOf } from "./quota";
 import { findStore, Store } from "./store";
+import { fastServer } from "./fast-install";
 
-const CAPABILITIES: KernelCapability[] = ["model", "contextSize", "commands", "context", "usage", "images", "watchEdits", "mcp", "subagents", "quota"];
+const CAPABILITIES: KernelCapability[] = ["model", "contextSize", "commands", "context", "usage", "images", "watchEdits", "mcp", "subagents", "backgroundTasks", "actions", "quota"];
 
 /** Gemini's limits when the user last asked. */
 let quota: PluginQuotaSnapshot = { groups: [] };
@@ -70,6 +71,12 @@ export default defineKernel({
   },
 
   async getModels() { return picker; },
+
+  async runAction(host, action, _, signal) {
+    if (action !== "updateAddon:gemini-fast") return {ok:false};
+    await fastServer(host,signal);
+    return {ok:true,message:"已核验当前插件支持的 agy-fast 版本。"};
+  },
 
   async getQuota(host, options) {
     const { app } = gemini(host);

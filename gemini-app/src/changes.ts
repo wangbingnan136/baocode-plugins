@@ -21,9 +21,9 @@ export interface Change {
 /** Folders full of files that nobody edits by hand. */
 const SKIPPED = [".git", "node_modules", "__pycache__", ".venv"].flatMap((name) => ["-o", "-name", name]).slice(1);
 /** Files beyond this are only listed. */
-const MAX_BYTES = 2 << 20;
+export const MAX_BYTES = 2 << 20;
 const MAX_LINES = 2000;
-const MAX_FILES = 50;
+export const MAX_FILES = 50;
 
 /** Folders with too many files to look through again after every step. */
 const tooLarge = new Set<string>();
@@ -69,12 +69,17 @@ export function stretch(before: string, after: string): { before: string; after:
   while (start < shorter && old[start] === now[start]) start++;
   let end = 0;
   while (end < shorter - start && old.at(-1 - end) === now.at(-1 - end)) end++;
-  for (; ; start = Math.max(0, start - 1), end = Math.max(0, end - 1)) {
-    const text = now.slice(start, now.length - end).join("");
-    if ((text && after.indexOf(text) === after.lastIndexOf(text)) || start + end === 0) {
-      return { before: old.slice(start, old.length - end).join(""), after: text };
-    }
+  // Once a stretch is unique every longer stretch containing it is unique too.
+  const extract = (lines:string[], extra:number) =>
+    lines.slice(Math.max(0,start-extra),lines.length-Math.max(0,end-extra)).join("");
+  let lo=0, hi=Math.max(start,end);
+  while(lo<hi){
+    const extra=lo===0 ? 0 : Math.floor((lo+hi)/2);
+    const text=extract(now,extra);
+    if (text && after.indexOf(text)===after.lastIndexOf(text)) hi=extra;
+    else lo=extra+1;
   }
+  return {before:extract(old,lo),after:extract(now,lo)};
 }
 
 function compare(before: Uint8Array | null, path: string): Pick<Change, "lines" | "added" | "removed"> {
@@ -94,6 +99,9 @@ function compare(before: Uint8Array | null, path: string): Pick<Change, "lines" 
 }
 
 export class Changes {
+  partial = false;
+  /** L3 collects every batch in full; non-L3 keeps the original per-call cap and partial flag. */
+  audited = false;
   onChange?: (path: string, before: string | undefined, after: string | undefined, named: boolean) => void;
   /** The files that were there as the turn began; null when there are too many to tell. */
   private readonly existing: ReadonlySet<string> | null;
@@ -150,8 +158,25 @@ export class Changes {
   take(from: number, any = from): Change[] {
     // By the time of any change, as moving a file into place leaves the time it was last written.
     const since = new Date(this.since - 1000).toLocaleString("sv-SE");
+    const paths=files(this.folder, "-newerct", since);
+    if (!paths || !this.able) this.partial=true;
+    const kept = this.kept(paths ?? []);
+    if (this.audited) {
+      const ours: { path: string; at: number }[] = [];
+      for (const path of kept) {
+        const at = statSync(path, { throwIfNoEntry: false })?.ctimeMs ?? 0;
+        if (this.seen.get(path)?.at === at) continue;
+        if (at >= this.since && (at >= any || (at >= from && this.isNamed(path)))) ours.push({ path, at });
+        else if (![...this.steps.values()].some((step) => at >= step.at)) this.seen.set(path, { at, held: read(path) });
+      }
+      const changes: Change[] = [];
+      for (let start = 0; start < ours.length; start += MAX_FILES) {
+        for (const { path, at } of ours.slice(start, start + MAX_FILES)) changes.push(...this.become(path, at));
+      }
+      return changes;
+    }
     let told = 0;
-    return this.kept(files(this.folder, "-newerct", since) ?? []).flatMap((path) => {
+    return kept.flatMap((path) => {
       const at = statSync(path, { throwIfNoEntry: false })?.ctimeMs ?? 0;
       if (this.seen.get(path)?.at === at) return [];
       const ours = at >= this.since && (at >= any || (at >= from && this.isNamed(path)));
@@ -161,6 +186,7 @@ export class Changes {
         return change;
       }
       // A step still under way may yet turn out to have done it.
+      if (ours) this.partial=true;
       if (ours || ![...this.steps.values()].some((step) => at >= step.at)) this.seen.set(path, { at, held: read(path) });
       return [];
     });
@@ -169,7 +195,15 @@ export class Changes {
   /** The files that are no longer there. */
   gone(): Change[] {
     const missing = [...(this.existing ?? [])].filter((path) => !existsSync(path));
-    return missing.slice(0, MAX_FILES).flatMap((path) => this.become(path, 0));
+    if (!this.audited) {
+      if (missing.length>MAX_FILES) this.partial=true;
+      return missing.slice(0, MAX_FILES).flatMap((path) => this.become(path, 0));
+    }
+    const changes: Change[] = [];
+    for (let start = 0; start < missing.length; start += MAX_FILES) {
+      for (const path of missing.slice(start, start + MAX_FILES)) changes.push(...this.become(path, 0));
+    }
+    return changes;
   }
 
   private isNamed(path: string): boolean {

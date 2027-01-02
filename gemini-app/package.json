@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-gemini-app",
-  "version": "0.5.1",
+  "version": "0.6.3",
   "description": "Native Gemini tasks on macOS",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -10,10 +10,12 @@
   },
   "files": [
     "src",
+    "examples/duel",
     "helper",
     "icon.svg",
     "LICENSE-icon",
-    "README.md"
+    "README.md",
+    "TASK-VERIFICATION.md"
   ],
   "peerDependencies": {
     "@baocode/kernel-sdk": "^0.1.0"
@@ -42,12 +44,37 @@
       "watchEdits",
       "mcp",
       "subagents",
+      "backgroundTasks",
+      "actions",
       "quota"
     ],
     "platforms": [
       "macos"
     ],
     "configSchema": {
+      "blindSuite": {
+        "type": "string",
+        "title": { "zh": "双方案盲测清单（可选）", "en": "Blind comparison suite (optional)" },
+        "description": {
+          "zh": "留空关闭。填仓库外 JSON 清单的绝对路径。/duel run 经确认使用两个 Neon 任务和本机隔离测试，保留候选改动供复验，不自动合并。",
+          "en": "Leave empty to disable. Set a JSON suite path outside the repository. /duel run requests two Neon tasks and sandboxed tests after approval. Candidate edits are retained for replay. No automatic merge."
+        }
+      },
+      "localWorktrees": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "独立 Git 工作树", "en": "Isolated Git worktrees" },
+        "description": { "zh": "在可信仓库使用 /worktrees。创建前确认，从已提交的 HEAD 复制。合并预检不会修改原工作区。", "en": "Use /worktrees in trusted repositories. Confirm creation from committed HEAD and check merges without updating the original checkout." }
+      },
+      "localJobs": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "手动后台命令与工作流", "en": "Manual background jobs and workflows" },
+        "description": { "zh": "仅允许用户用 /jobs 启动。确认后以本机权限执行，命令可能联网或访问项目外的文件。", "en": "Use /jobs to run approved local commands. Commands can access your network and other files." }
+      },
+      "hostTools": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "手动调用宿主工具", "en": "Manual host tools" },
+        "description": { "zh": "用 /host-tools 查询、逐次确认并执行。参数会进入本地记录，请勿输入密钥。", "en": "Choose and approve individual /host-tools calls. Do not enter secrets." }
+      },
       "reviewMode": {
         "type": "enum",
         "enum": ["off", "l2", "l3"],
@@ -59,16 +86,23 @@
           "l3": { "zh": "L3 · 自查和独立复核", "en": "L3 · Independent review" }
         },
         "description": {
-          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给独立的 Gemini 任务，额外使用 App 额度。代码任务可运行预设测试，最多交回主会话修复一次并复验。",
-          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to separate Gemini tasks and costs extra quota. Code review can run preset tests and return findings to the main session for one repair and a fresh check."
+          "zh": "也可用 /l2 或 /l3 加任务临时选择。L3 将文字问答或本轮改动片段发给独立的 Gemini 任务，额外使用 App 额度。代码任务可运行预设测试，按设定次数交回主会话修复并逐轮复验。",
+          "en": "Use /l2 or /l3 for one turn. L3 sends text or changed snippets to separate Gemini tasks and costs extra quota. Code review can run preset tests and return findings to the main session for bounded repairs and fresh checks."
         }
+      },
+      "repairLimit": {
+        "type": "enum",
+        "enum": ["0", "1", "2", "3"],
+        "default": "3",
+        "title": { "zh": "L3 最多修复次数", "en": "L3 repair limit" },
+        "description": { "zh": "每轮重新审批和复验。重复版本、相同失败或失效证据会提前停止。0 表示只审阅。", "en": "Reapprove and retest each round. Repeated states or stale evidence stop the loop. Use 0 for review only." }
       },
       "parallelReview": {
         "type": "boolean", "default": false,
         "title": { "zh": "L3 双人代码审查（实验）", "en": "L3 parallel code review (experimental)" },
         "description": {
-          "zh": "两个独立任务分别检查需求与回归，依次发题、同时等待。每轮多用一次额度，可能因窗口忙而未完成。",
-          "en": "Queue two independent tasks for correctness and regression checks. Costs an extra call per round and requires a free window."
+          "zh": "两个独立任务分别检查需求与回归。短材料同时等待，长材料逐人分段复核，每段单独使用 App 额度。窗口忙时可能无法完成。",
+          "en": "Two independent tasks check requirements and regressions. For large reviews each reviewer receives consecutive parts, each using App quota. A free window is required."
         }
       },
       "compactReview": {
@@ -84,8 +118,8 @@
         "title": { "zh": "L3 测试命令（JSON 数组）", "en": "L3 test command (JSON array)" },
         "placeholder": "[\"npm\",\"test\"]",
         "description": {
-          "zh": "留空禁用。命令在当前项目执行，可能运行项目代码。只在可信项目中批准，不要填密钥。",
-          "en": "Empty disables tests. Runs project code in the selected folder. Approve only trusted projects; do not include secrets."
+          "zh": "留空时只建议与本轮改动直接相关的测试。执行前确认目录和参数。仅在可信项目中批准，不要填密钥。",
+          "en": "When empty, suggest only directly related tests. Check the folder and arguments before approving. Never include secrets."
         }
       }
     }

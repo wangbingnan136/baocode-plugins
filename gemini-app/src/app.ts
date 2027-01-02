@@ -87,7 +87,7 @@ export class GeminiApp {
         this.window();
         this.away = !this.app?.flag("AXFrontmost");
         return work();
-      }, 60_000, signal);
+      }, signal ? 300_000 : 60_000, signal);
     } catch (error) {
       if (error instanceof WindowBusy) throw new GeminiError(error.message);
       throw error;
@@ -233,13 +233,23 @@ export class GeminiApp {
    * takes it in with what it is working on.
    */
   async submit(text: string, files: string[] = [], atOnce = false, signal?: AbortSignal, expected?: Element,
-    selection?: { model: string; background?: boolean }): Promise<string | null> {
+    selection?: { model: string; background?: boolean; chat?: string | null }): Promise<string | null> {
     const box = await until(() => this.composer(), PATIENCE_MS, signal);
     // Gemini takes a moment to wrap up a reply, and would take what comes in between for a part of it.
     const idle = atOnce || await until(() => !this.control("stop_button"), 10_000, signal);
     if (signal?.aborted) return null;
     if (!idle) throw new GeminiError(this.say("Gemini is still answering. Nothing was sent.", "Gemini 仍在回答，未发送。"));
     const changed = () => new GeminiError(this.say("Gemini's chat or draft changed. Nothing was sent.", "Gemini 对话或草稿已变，未发送。"));
+    const verifyTarget = (beforeClick: boolean) => {
+      if (selection?.chat === undefined) return;
+      const task = this.control("chat-input-mode-assign");
+      if (this.control("chat-input-mode-ask")?.flag("AXSelected") || (task && !task.flag("AXSelected"))) throw changed();
+      if (selection.chat === null) {
+        // Only the empty task composer has a mode switch. Scan the entire sidebar once, at the click.
+        if (!task || (beforeClick && this.selected())) throw changed();
+      } else if (!this.selected(selection.chat)) throw changed();
+    };
+    verifyTarget(false);
     if (!box || !box.is(this.composer())) throw changed();
     const draft = box.text("AXValue");
     if (selection?.background) this.checkReviewWindow(true);
@@ -279,6 +289,7 @@ export class GeminiApp {
       }
       if (signal?.aborted) return null;
       if (selection?.background) this.checkReviewWindow();
+      verifyTarget(true);
       submitted = send?.perform() ?? false;
       if (!submitted) throw new GeminiError(this.say("Gemini did not take the message.", "Gemini 没有收下这条消息。"));
       return draft;
@@ -568,6 +579,10 @@ export class GeminiApp {
   }
 
   /** The chat's row, if the sidebar is open and lists it. */
+  listed(chat: string): boolean {
+    return !!this.sidebarRow(chat);
+  }
+
   protected sidebarRow(chat: string): Element | null {
     const id = `sidebar.conversation.${chat}`;
     // Going through the sidebar takes a fifth of a second. A row may be given to another chat since, which its id tells.

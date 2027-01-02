@@ -49,6 +49,8 @@ export class FakeGemini {
     );
   }
 
+  close() { this.db.close(); }
+
   name(chat: string, title: string): void {
     this.db.run("INSERT INTO ZCHATINFOSTOREDMODEL VALUES (?, ?)", [chat, seal(encode([[1, chat], [10, title]]), this.key)]);
   }
