@@ -1381,6 +1381,17 @@ export class AgyTransportConnection {
 
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
+  /** An independent provider owns its history and constrains the CLI's choices. */
+  readonly provider?: {
+    id: string;
+    remoteOnly?: boolean;
+    check(model: string | null, effort: string | null): void;
+    available(configOptions: unknown): {id: string; label: string}[];
+    select(model?: string, effort?: string): {model: string; effort?: string};
+    ready(): Promise<void>;
+    acquire?(signal?: AbortSignal): Promise<() => void> | undefined;
+    onClose?(session: AgyTransport): void;
+  };
   version(): Promise<string | null>;
   /** The account's models, as last asked for. */
   readonly cachedModels?: AgyModel[] | null;
@@ -1419,6 +1430,25 @@ export interface AgyTransportRuntime {
   /** What agy's terminal answers to a command. */
   terminalCommand?(command: string, cwd: string): Promise<string>;
   setSetting?(key: string, value: unknown): Promise<void>;
+}
+
+// A provider may serve only part of agy's catalog. An empty RPC success cannot
+// prove which model will receive the prompt.
+async function confirmSelection(
+  connection: AgyTransportConnection, sessionId: string, { model, effort }: Seat, timeoutMs = 60_000,
+): Promise<Record<string, unknown>[]> {
+  if (!model) throw new Error("Select an available model first.");
+  let options: Record<string, unknown>[] = [];
+  for (const [configId, value] of [["model", model], ["thought_level", effort]] as const) {
+    if (!value) continue;
+    const reply = await connection.request("session/set_config_option", { sessionId, configId, value }, { timeoutMs });
+    options = Array.isArray(reply.configOptions) ? reply.configOptions.filter(isRecord) : [];
+    const current = (key: string) => options.find(o => (o.id ?? o.configId) === key)?.currentValue;
+    if (current("model") !== model || current(configId) !== value) {
+      throw new Error(`agy did not confirm ${model} (${configId} = ${value}). No prompt sent.`);
+    }
+  }
+  return options;
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -1897,6 +1927,8 @@ export class AgyTransport implements KernelSession {
   private startedWindow: number | null | undefined;
   /** Whose turn it was when agy was last told a model, on the orchestrator. */
   private seated: string | null = null;
+  private confirmed: Seat | null = null;
+  private rejected: {model: string; reason: string} | null = null;
   /** What agy noted of the context with its last request; undefined until looked up. */
   private noted: AgyContextRecord | null | undefined;
   /** When agy last told anything of the session. */
@@ -2151,20 +2183,25 @@ export class AgyTransport implements KernelSession {
     return this.closed;
   }
 
+  get busy(): boolean {
+    return !this.isSessionIdle() || this.hasBackgroundWork || this.queue.length > 0 || this.starting !== null;
+  }
+
   knownAgySessionIds(): Set<string> {
     const ids = new Set<string>();
     // One to be forked still is another conversation's.
     if (this.agySession && this.forkAt === null) ids.add(this.agySession);
     for (const entry of this.extras) {
       if (
-        entry.type === AGY_SYNC_TYPE &&
+        !this.runtime.provider && entry.type === AGY_SYNC_TYPE &&
         typeof entry.agySessionId === "string" &&
         entry.agySessionId
       ) {
         ids.add(entry.agySessionId);
       } else if (
         entry.type === KERNEL_SYNC_TYPE &&
-        (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY) &&
+        this.ownsMarker(entry) &&
+        !entry.forkFrom &&
         typeof entry.remoteSessionId === "string" &&
         entry.remoteSessionId
       ) {
@@ -2371,14 +2408,29 @@ export class AgyTransport implements KernelSession {
     }
   }
 
-  private static markerOf(entry: Record<string, unknown>): SyncMarker | null {
+  private ownsMarker(entry: Record<string, unknown>): boolean {
+    const id = this.runtime.provider?.id;
+    return id ? entry.kernelId === id : entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY;
+  }
+
+  private sessionMarker(session: string | null, fork = false): Record<string, unknown> {
+    const id = this.runtime.provider?.id;
+    return id
+      ? { type: KERNEL_SYNC_TYPE, kernelId: id, forkable: true,
+          ...(fork ? { forkFrom: session, remoteSessionId: null } : { remoteSessionId: session }) }
+      : { type: fork ? AGY_FORK_TYPE : AGY_SYNC_TYPE, agySessionId: session };
+  }
+
+  private markerOf(entry: Record<string, unknown>): SyncMarker | null {
     const step = nonEmptyString(entry.step);
     const session =
-      entry.type === AGY_SYNC_TYPE || (entry.type === AGY_FORK_TYPE && step !== null)
+      !this.runtime.provider && (entry.type === AGY_SYNC_TYPE || (entry.type === AGY_FORK_TYPE && step !== null))
         ? entry.agySessionId
         : entry.type === KERNEL_SYNC_TYPE &&
-            (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY)
-          ? entry.remoteSessionId
+            this.ownsMarker(entry)
+          ? entry.forkFrom
+            ? entry.forkable === true && step !== null ? entry.forkFrom : null
+            : entry.remoteSessionId
           : null;
     if (typeof session !== "string" || session.length === 0) return null;
     return {
@@ -2400,7 +2452,7 @@ export class AgyTransport implements KernelSession {
     let point: SyncMarker | null = null;
     let at = 0;
     for (const entry of this.extras) {
-      const marker = AgyTransport.markerOf(entry);
+      const marker = this.markerOf(entry);
       const place = marker?.step ? places.get(marker.synced) : undefined;
       if (place === undefined || place < at) continue;
       point = marker;
@@ -2410,13 +2462,13 @@ export class AgyTransport implements KernelSession {
   }
 
   private applySyncMarkerFromExtras(): void {
-    const entry = this.extras.findLast((e) => AgyTransport.markerOf(e) !== null);
-    const marker = entry && AgyTransport.markerOf(entry);
+    const entry = this.extras.findLast((e) => this.markerOf(e) !== null);
+    const marker = entry && this.markerOf(entry);
     if (!marker) return;
     this.agySession = marker.session;
     this.synced = marker.synced;
     // The session is of the conversation this one was forked from.
-    this.forkAt = entry.type === AGY_FORK_TYPE ? marker.step : null;
+    this.forkAt = entry.type === AGY_FORK_TYPE || entry.forkFrom ? marker.step : null;
     this.handedOff = marker.handedOff;
     this.used = marker.used;
     this.size = marker.size;
@@ -2509,7 +2561,8 @@ export class AgyTransport implements KernelSession {
         }
         this.extrasHydrated = true;
         // Forked in the app, a conversation leaves the goal to the other one, as in agy.
-        if (this.forkAt !== null && !this.extras.some((e) => e.type === AGY_SYNC_TYPE)) {
+        if (this.forkAt !== null && !this.extras.some((e) =>
+          this.runtime.provider ? e.type === KERNEL_SYNC_TYPE && this.ownsMarker(e) && !e.forkFrom : e.type === AGY_SYNC_TYPE)) {
           this.recordGoal({ met: true, sentinel: true });
         }
       }
@@ -2699,6 +2752,12 @@ export class AgyTransport implements KernelSession {
       }
       case "set_model": {
         const raw = request.model;
+        if (this.runtime.provider && typeof raw === "string") {
+          const effort = isOrchestrator(this.model) === isOrchestrator(raw) ? this.effort : null;
+          try { await this.choose(raw, effort); }
+          catch (error) { return err(String(error)); }
+          return ok();
+        }
         if (typeof raw === "string" && raw.length > 0 && raw !== "default") {
           if (raw !== this.model) this.noted = null;
           this.model = raw;
@@ -2710,8 +2769,13 @@ export class AgyTransport implements KernelSession {
       case "apply_flag_settings": {
         const settings = asRecord(request.settings);
         if (typeof settings.effortLevel === "string") {
-          this.effort = settings.effortLevel;
-          void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
+          if (this.runtime.provider) {
+            try { await this.choose(this.rejected?.model ?? this.model!, settings.effortLevel); }
+            catch (error) { return err(String(error)); }
+          } else {
+            this.effort = settings.effortLevel;
+            void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
+          }
         }
         if ("contextSize" in settings) {
           const picked = contextTokens(settings.contextSize);
@@ -2725,6 +2789,7 @@ export class AgyTransport implements KernelSession {
       case "set_max_thinking_tokens":
         return ok();
       case "get_settings":
+        if (this.runtime.provider) return ok({ applied: this.confirmed ?? {} });
         return ok({ applied: { model: this.model, effort: this.effort } });
       case "set_permission_mode": {
         const nextMode =
@@ -2928,6 +2993,7 @@ export class AgyTransport implements KernelSession {
     const isLater = priority === "later" || priority === undefined;
     if (priority !== "next" && priority !== "now" && !isLater) return false;
     if (priority === "next" && this.hasRunningForegroundTool) return false;
+    if (this.runtime.provider && (this.rejected || this.seated !== seatName(this.seat))) return false;
     if (
       turn === null ||
       turn.quiet ||
@@ -3239,10 +3305,18 @@ export class AgyTransport implements KernelSession {
         failedInSession = false;
         turn.held = null;
         let stopWatching = (): void => {};
+        let release: (() => void) | undefined;
         try {
+          if (this.runtime.provider) {
+            if (this.rejected) throw new Error(this.rejected.reason);
+            await this.runtime.provider.ready();
+            this.runtime.provider.check(this.model, this.effort);
+            release = await this.runtime.provider.acquire?.();
+            if (this.closed || turn.cancelled) break;
+          }
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
-          if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
+          if ((this.runtime.provider || isOrchestrator(this.model)) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
           preCheckpoints = (await this.readMainCheckpointsAsync()).length;
           this.mainTranscript.goalRounds = 0;
@@ -3356,6 +3430,9 @@ export class AgyTransport implements KernelSession {
           }
           const watches = [this.watchRetries(), this.watchSilence()];
           stopWatching = () => watches.forEach((stop) => stop());
+          if (this.runtime.provider && (this.rejected || this.seated !== seatName(this.seat))) {
+            throw new Error("Model selection changed during setup. No prompt sent.");
+          }
           this.ahead = true;
           this.prompted = 0;
           turn.prompt = this.connection.request(
@@ -3505,6 +3582,7 @@ export class AgyTransport implements KernelSession {
           break;
         } finally {
           stopWatching();
+          release?.();
         }
       }
     } finally {
@@ -3561,9 +3639,13 @@ export class AgyTransport implements KernelSession {
           : models.find((model) => model.id === this.model)?.efforts ?? [];
         if (args) {
           if (!options.includes(args)) throw new Error(say({ en: "Choose a listed value.", zh: "请选择当前可用的选项。" }));
-          await this.applyOption(name === "model" ? "model" : "thought_level", args, true);
-          if (name === "model") { this.model = args; this.noted = null; }
-          else this.effort = args;
+          if (this.runtime.provider) {
+            await this.choose(name === "model" ? args : this.rejected?.model ?? this.model!, name === "model" ? this.effort : args);
+          } else {
+            await this.applyOption(name === "model" ? "model" : "thought_level", args, true);
+            if (name === "model") { this.model = args; this.noted = null; }
+            else this.effort = args;
+          }
         }
         return [name === "model" ? this.model ?? "default" : this.effort ?? "default", options.join(" · ")].filter(Boolean).join("\n\n");
       }
@@ -3919,8 +4001,7 @@ export class AgyTransport implements KernelSession {
     this.synced = this.leaf;
     this.ahead = false;
     const syncNote: Record<string, unknown> = {
-      type: AGY_SYNC_TYPE,
-      agySessionId: this.agySession,
+      ...this.sessionMarker(this.agySession),
       syncedUuid: this.synced,
       handedOff: this.handedOff,
     };
@@ -3943,8 +4024,36 @@ export class AgyTransport implements KernelSession {
     return (this.turn?.executing && executor) || planner;
   }
 
+  private async choose(model: string, effort: string | null): Promise<void> {
+    try {
+      const selected = this.runtime.provider!.select(model, effort ?? undefined);
+      if (selected.model !== this.model) this.noted = null;
+      this.model = selected.model;
+      this.effort = selected.effort ?? null;
+      this.rejected = null;
+      if (this.open && this.isSessionIdle() && this.seated !== seatName(this.seat)) await this.takeSeat();
+    } catch (error) {
+      // Keep the last confirmed pair for the UI and block sends until the pick is corrected.
+      this.rejected = {model, reason: error instanceof Error ? error.message : String(error)};
+      throw error;
+    }
+  }
+
   private async takeSeat(): Promise<void> {
     const { seat } = this;
+    if (this.runtime.provider) {
+      this.runtime.provider.check(seat.model, seat.effort);
+      this.seated = null;
+      const applied = await confirmSelection(this.connection!, this.agySession!, seat);
+      if (seatName(this.seat) !== seatName(seat)) throw new Error("Model selection changed during setup.");
+      this.seated = seatName(seat);
+      this.confirmed = {model: this.model, effort: this.effort};
+      if (!isOrchestrator(this.model)) {
+        const options = this.runtime.provider.available(applied);
+        this.ctx.emit.state({model: {options, selected: seat.model}, effort: {selected: seat.effort}});
+      }
+      return;
+    }
     this.seated = seatName(seat);
     await this.applyOption("model", seat.model);
     await this.applyOption("thought_level", seat.effort);
@@ -4028,6 +4137,7 @@ export class AgyTransport implements KernelSession {
     const set = this.ctx.host.config ?? {};
     if (
       set.keepWarm === false ||
+      this.rejected !== null ||
       this.approvesAll ||
       // Asked for one word, agy would go on toward its goal, unseen.
       this.agyGoal !== null ||
@@ -4086,6 +4196,7 @@ export class AgyTransport implements KernelSession {
   /** Asks agy between turns: nothing of it shows but a compaction, and what it took is told apart. */
   private async askQuietly(text: string): Promise<void> {
     const { connection, agySession, lastUsed, used } = this;
+    let release: (() => void) | undefined;
     const turn = (this.turn = createTurn(randomUUID()));
     turn.quiet = true;
     turn.compacting = text === "/compact";
@@ -4096,7 +4207,12 @@ export class AgyTransport implements KernelSession {
     );
     try {
       const before = (await this.readMainCheckpointsAsync()).length;
-      if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
+      if (this.runtime.provider) {
+        await this.runtime.provider.ready();
+        this.runtime.provider.check(this.model, this.effort);
+        release = await this.runtime.provider.acquire?.();
+      }
+      if ((this.runtime.provider || isOrchestrator(this.model)) && this.seated !== seatName(this.seat)) await this.takeSeat();
       if (!turn.cancelled) {
         turn.prompt = connection!.request(
           "session/prompt",
@@ -4116,6 +4232,8 @@ export class AgyTransport implements KernelSession {
       }
     } catch {
       // The process ended or Google turned it down: the conversation is as it was.
+    } finally {
+      release?.();
     }
     clearTimeout(limit);
     this.turn = null;
@@ -5574,7 +5692,7 @@ export class AgyTransport implements KernelSession {
         // For the app not to write the history out as text for the next message.
         if (point) {
           const { session, synced, ...rest } = point;
-          this.storeNote({ type: AGY_FORK_TYPE, agySessionId: session, syncedUuid: synced, ...rest });
+          this.storeNote({ ...this.sessionMarker(session, true), syncedUuid: synced, ...rest });
         }
       }
       this.cutOff = null;
@@ -5659,14 +5777,14 @@ export class AgyTransport implements KernelSession {
     const entry = this.storeAppend({
       type: "system",
       subtype: "account_switch",
-      kernel: KERNEL_ID_LEGACY,
+      kernel: this.runtime.provider?.id ?? KERNEL_ID_LEGACY,
       ...(masked !== null ? { account: masked } : {}),
       ...(maskedFrom !== null ? { from_account: maskedFrom } : {}),
     });
     this.emitStream({
       type: "system",
       subtype: "account_switch",
-      kernel: KERNEL_ID_LEGACY,
+      kernel: this.runtime.provider?.id ?? KERNEL_ID_LEGACY,
       ...(masked !== null ? { account: masked } : {}),
       ...(maskedFrom !== null ? { from_account: maskedFrom } : {}),
       uuid: typeof entry.uuid === "string" ? entry.uuid : randomUUID(),
@@ -6837,6 +6955,12 @@ export class AgyTransport implements KernelSession {
   private async allows(call: TrackedCall, why: string | null = null): Promise<boolean> {
     const input = call.input;
     if (this.isHostRemoteMcpCall(call)) return true;
+    if (this.runtime.provider?.remoteOnly && (
+      call.edits || call.name === "Bash" || call.acp.name === "run_workflow" || call.acp.name === "read_file"
+    )) {
+      this.emitStream({type: "system", subtype: "permission_denied", tool_use_id: call.claudeId, tool_name: call.name});
+      return false;
+    }
     if (call.edits && this.isBrainArtifact(call)) return true;
     if (call.edits && this.isAutoMemory(call)) return true;
     // The orchestrator's planner looks and decides; what is to be done is the executor's.
@@ -7370,6 +7494,11 @@ export class AgyTransport implements KernelSession {
       const id = raw.id ?? raw.configId;
       const value = trimmedString(raw.currentValue ?? raw.value);
       if (!value) continue;
+      if (this.runtime.provider) {
+        if ((id === "model" && this.seat.model !== value) ||
+            (id === "thought_level" && this.seat.effort && this.seat.effort !== value)) this.seated = null;
+        continue;
+      }
       // On the orchestrator agy tells whose turn it is, not what was picked.
       if (isOrchestrator(this.model)) return;
       if (id === "model") this.model = value;
@@ -8355,6 +8484,7 @@ export class AgyTransport implements KernelSession {
     }
     this.queuedTurnDone.clear();
     this.turn?.done.resolve();
+    this.runtime.provider?.onClose?.(this);
   }
 
   async end(): Promise<void> {
@@ -8384,7 +8514,7 @@ export async function runAgyAuxiliaryPrompt(
     Partial<
       Pick<
         AgyTransportRuntime,
-        "ensureTurnAccount" | "failoverAccount" | "isApiKeyMode"
+        "ensureTurnAccount" | "failoverAccount" | "isApiKeyMode" | "provider"
       >
     >,
   params: AuxiliaryPromptParams,
@@ -8423,6 +8553,7 @@ export async function runAgyAuxiliaryPrompt(
 
   for (let attempt = 0; ; attempt++) {
     let cancelled: boolean = signal.aborted;
+    let release: (() => void) | undefined;
     let connection: AgyTransportConnection | null = null;
     let sessionId: string | null = null;
     let reply = "";
@@ -8440,6 +8571,8 @@ export async function runAgyAuxiliaryPrompt(
 
     try {
       const workDir = params.cwd ?? safeRealPath(tmpdir());
+      release = await runtime.provider?.acquire?.(signal);
+      if (cancelled) throw cancelledError();
       const transport = (await runtime.start(workDir)) as AgyAcpTransport;
       if (cancelled) {
         void transport.close();
@@ -8533,7 +8666,11 @@ export async function runAgyAuxiliaryPrompt(
       sessionId = id;
       if (cancelled) throw cancelledError();
 
-      if (params.model) {
+      if (runtime.provider) {
+        const seat = {model: params.model ?? null, effort: params.effort ?? null};
+        runtime.provider.check(seat.model, seat.effort);
+        await confirmSelection(connection, sessionId, seat, setupTimeoutMs);
+      } else if (params.model) {
         await withTimeout(
           connection.request("session/set_config_option", {
             sessionId,
@@ -8544,7 +8681,7 @@ export async function runAgyAuxiliaryPrompt(
           () => new Error("Antigravity took too long to answer."),
         );
       }
-      if (params.effort) {
+      if (params.effort && !runtime.provider) {
         try {
           await withTimeout(
             connection.request("session/set_config_option", {
@@ -8664,6 +8801,7 @@ export async function runAgyAuxiliaryPrompt(
       throw err;
     } finally {
       signal.removeEventListener("abort", onAbort);
+      release?.();
       connection?.close();
       if (connection) {
         try {

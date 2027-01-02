@@ -774,6 +774,8 @@ export type AgyAddon =
 export interface AgyRuntimeOptions {
   /** Override `<dataDir>/antigravity` root (primarily for tests). */
   root?: string;
+  /** Preserve an existing provider's isolated agy data and add-ons. */
+  home?: string;
   isRemote?: boolean;
   hostName?: string;
   platform?: string;
@@ -926,6 +928,7 @@ export class AgyRuntimeManager {
     this.root = this.resolveRoot();
     this.managed = new ManagedAgy(this.root, {
       platform: this.platform,
+      home: options.home,
       systemCandidates: options.systemCandidates,
     });
     this.accountStore = new AgyAccountStore(this.root, {
@@ -1213,7 +1216,7 @@ export class AgyRuntimeManager {
       const { modelProvider, ...rest } = current;
       return rest;
     }).catch((error) => {
-      if (error instanceof SyntaxError) return;
+      if (error instanceof SyntaxError && !this.options.home) return;
       throw error;
     });
   }
@@ -1284,7 +1287,7 @@ export class AgyRuntimeManager {
 
   /** What agy takes its add-ons from, laid out as `~/.gemini` is. */
   private get addonsDir(): string {
-    return path.join(this.root, "addons");
+    return this.options.home ?? path.join(this.root, "addons");
   }
 
   private addonAt(name: string): string {
@@ -1342,7 +1345,7 @@ export class AgyRuntimeManager {
       let kept: string[] | undefined;
       if (!existsSync(record)) {
         const legacy = path.join(this.home, "config");
-        if (existsSync(legacy)) await cp(legacy, path.dirname(dir), { recursive: true, force: false });
+        if (legacy !== path.dirname(dir) && existsSync(legacy)) await cp(legacy, path.dirname(dir), { recursive: true, force: false });
       } else {
         const saved = JSON.parse(await readFile(record, "utf8"));
         if (!Array.isArray(saved) || !saved.every((name) => typeof name === "string" && /^[a-z0-9][\w.-]*$/i.test(name))) {

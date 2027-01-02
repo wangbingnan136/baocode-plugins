@@ -1,0 +1,501 @@
+{
+  "name": "@baocode/kernel-ai-studio",
+  "version": "0.2.0",
+  "description": "Google AI Studio coding agent plugin for DioCode powered by managed AIStudio2API and agy CLI",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "vendor",
+    "icon.svg",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@baocode/kernel-sdk": "^0.1.0",
+    "@baocode/kernel-acp": "^0.1.0"
+  },
+  "baocode": {
+    "type": "kernel",
+    "apiVersion": 2,
+    "id": "ai-studio",
+    "label": "AI Studio",
+    "description": {
+      "en": "Use your Google AI Studio accounts in DioCode with managed AIStudio2API backend and agy CLI tools.",
+      "zh": "通过托管的 AIStudio2API 后端与魔改 agy CLI，在 DioCode 中使用 Google AI Studio 账号写代码。"
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "entry": "./src/index.ts",
+    "capabilities": [
+      "model",
+      "mode",
+      "permission",
+      "autoApprove",
+      "effort",
+      "contextSize",
+      "commands",
+      "context",
+      "usage",
+      "backgroundTasks",
+      "queue",
+      "watchEdits",
+      "images",
+      "mcp",
+      "startPlans",
+      "swarm",
+      "subagents",
+      "quota",
+      "auxiliary",
+      "remote",
+      "auth",
+      "actions",
+      "statusPanel",
+      "claudeStream"
+    ],
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "cli": {
+      "binary": "agy",
+      "alternates": [
+        "antigravity"
+      ],
+      "homepage": "https://aistudio.google.com",
+      "loginHint": {
+        "en": "Sign in to Google AI Studio from the plugin status panel (Admin Page or Paste Cookie).",
+        "zh": "请在插件状态面板中点击「打开账号管理页」或「粘贴 Cookie 登录」完成 Google 账号导入。"
+      }
+    },
+    "configSchema": {
+      "dataDir": {
+        "type": "string",
+        "pathKind": "directory",
+        "group": {
+          "en": "AI Studio Backend",
+          "zh": "AI Studio 后端"
+        },
+        "title": {
+          "en": "AI Studio data directory",
+          "zh": "AI Studio 数据目录"
+        },
+        "description": {
+          "en": "Folder for AIStudio2API accounts, config, and binary. Leave blank to reuse ~/.local/share/magpie-ai-studio.",
+          "zh": "存放 AIStudio2API 账号、配置和后端程序的目录。留空默认复用 ~/.local/share/magpie-ai-studio。"
+        },
+        "placeholder": {
+          "en": "~/.local/share/magpie-ai-studio",
+          "zh": "默认复用 ~/.local/share/magpie-ai-studio"
+        }
+      },
+      "proxy": {
+        "type": "string",
+        "group": {
+          "en": "AI Studio Backend",
+          "zh": "AI Studio 后端"
+        },
+        "title": {
+          "en": "Google proxy URL",
+          "zh": "访问 Google 的代理地址"
+        },
+        "description": {
+          "en": "Optional HTTP/HTTPS/SOCKS5 proxy passed to AIStudio2API (for example http://127.0.0.1:7890). Leave blank to use backend saved settings or app proxy.",
+          "zh": "可选的 HTTP/HTTPS/SOCKS5 代理地址（例如 http://127.0.0.1:7890）。留空则沿用后端已保存的代理或应用代理。"
+        },
+        "placeholder": {
+          "en": "http://127.0.0.1:7890",
+          "zh": "http://127.0.0.1:7890"
+        }
+      },
+      "autoUpdate": {
+        "type": "boolean",
+        "default": true,
+        "group": {
+          "en": "AI Studio Backend",
+          "zh": "AI Studio 后端"
+        },
+        "title": {
+          "en": "Auto-follow official AIStudio2API updates",
+          "zh": "自动跟随官方 AIStudio2API 更新"
+        },
+        "description": {
+          "en": "Keep the managed AIStudio2API binary on the latest official stable release when idle.",
+          "zh": "在空闲时自动检查并更新托管的官方 AIStudio2API 稳定版。"
+        }
+      },
+      "externalBaseUrl": {
+        "type": "string",
+        "group": {
+          "en": "External Backend (Optional)",
+          "zh": "连接已有后端（可选）"
+        },
+        "title": {
+          "en": "Existing AIStudio2API URL",
+          "zh": "已有 AIStudio2API 地址"
+        },
+        "description": {
+          "en": "Optional URL of an independently running AIStudio2API server (for example http://127.0.0.1:2048). Leave blank to use the local managed backend.",
+          "zh": "可选：连接你自己独立运行的 AIStudio2API 地址（例如 http://127.0.0.1:2048）。留空则自动管理本机后端。"
+        },
+        "placeholder": {
+          "en": "http://127.0.0.1:2048",
+          "zh": "http://127.0.0.1:2048"
+        }
+      },
+      "externalApiKey": {
+        "type": "string",
+        "secret": true,
+        "group": {
+          "en": "External Backend (Optional)",
+          "zh": "连接已有后端（可选）"
+        },
+        "title": {
+          "en": "External AIStudio2API Key",
+          "zh": "已有 AIStudio2API 密钥"
+        },
+        "description": {
+          "en": "API key for the external AIStudio2API server above. Stored securely in the OS keychain.",
+          "zh": "连接上方独立 AIStudio2API 时使用的 API Key，加密保存在系统钥匙串中。"
+        },
+        "placeholder": {
+          "en": "API key",
+          "zh": "API Key"
+        }
+      },
+      "binaryPath": {
+        "type": "string",
+        "pathKind": "file",
+        "group": {
+          "en": "Agent Engine (agy CLI)",
+          "zh": "执行引擎（agy CLI）"
+        },
+        "title": {
+          "en": "agy CLI path",
+          "zh": "agy CLI 路径"
+        },
+        "description": {
+          "en": "Optional path to your custom agy executable. Leave blank to auto-detect agy from ~/.local/bin, PATH, or DioCode's installed Antigravity CLI.",
+          "zh": "可选：指定你的魔改 agy 可执行文件路径。留空会自动从 ~/.local/bin、PATH 或 DioCode 已安装的 Antigravity CLI 探测。"
+        },
+        "placeholder": {
+          "en": "~/.local/bin/agy",
+          "zh": "留空自动探测 ~/.local/bin/agy"
+        }
+      },
+      "extraArgs": {
+        "type": "string",
+        "group": {
+          "en": "Agent Engine (agy CLI)",
+          "zh": "执行引擎（agy CLI）"
+        },
+        "title": {
+          "en": "Extra agy ACP arguments",
+          "zh": "附加 agy ACP 参数"
+        },
+        "description": {
+          "en": "Optional extra CLI arguments passed to `agy acp` (for example `--sandbox`).",
+          "zh": "可选：启动 `agy acp` 时追加的参数（例如 `--sandbox`）。"
+        }
+      },
+      "showAllAgyModels": {
+        "type": "boolean",
+        "default": false,
+        "group": {
+          "en": "Agent Engine (agy CLI)",
+          "zh": "执行引擎（agy CLI）"
+        },
+        "title": {
+          "en": "Show all agy models (skip backend filter)",
+          "zh": "显示全部 agy 模型（不过滤后端列表）"
+        },
+        "description": {
+          "en": "When off, only models reported available by AIStudio2API are listed in the model picker.",
+          "zh": "关闭时，只列出当前 AIStudio2API 账号可用的模型；开启后显示 agy 自身的全部模型。"
+        }
+      },
+      "orchestratorPlanner": {
+        "type": "enum",
+        "enum": [
+          "gemini-4-neon:xhigh",
+          "gemini-4-neon:high",
+          "gemini-4-neon:medium",
+          "gemini-4-neon:low",
+          "gemini-4-carbon:high",
+          "gemini-4-carbon:medium",
+          "gemini-4-carbon:low"
+        ],
+        "default": "gemini-4-neon:xhigh",
+        "group": {
+          "en": "Orchestrator",
+          "zh": "编排模式"
+        },
+        "title": {
+          "en": "Planning model",
+          "zh": "规划模型"
+        },
+        "description": {
+          "en": "For \"Orchestrator\" in the model picker: reads the code, writes the plan and looks at the work, but changes nothing. Beside \"Orchestrator\" you can pick another for one conversation alone.",
+          "zh": "用于模型菜单里的 Orchestrator：看代码、写计划、复核，不动手改。想只为一个对话换，在 Orchestrator 旁边的子菜单里挑。"
+        },
+        "enumLabels": {
+          "gemini-4-neon:xhigh": {
+            "en": "Neon · XHigh",
+            "zh": "Neon · XHigh",
+            "vi": "Neon · XHigh"
+          },
+          "gemini-4-neon:high": {
+            "en": "Neon · High",
+            "zh": "Neon · High",
+            "vi": "Neon · High"
+          },
+          "gemini-4-neon:medium": {
+            "en": "Neon · Medium",
+            "zh": "Neon · Medium",
+            "vi": "Neon · Medium"
+          },
+          "gemini-4-neon:low": {
+            "en": "Neon · Low",
+            "zh": "Neon · Low",
+            "vi": "Neon · Low"
+          },
+          "gemini-4-carbon:high": {
+            "en": "Carbon · High",
+            "zh": "Carbon · High",
+            "vi": "Carbon · High"
+          },
+          "gemini-4-carbon:medium": {
+            "en": "Carbon · Medium",
+            "zh": "Carbon · Medium",
+            "vi": "Carbon · Medium"
+          },
+          "gemini-4-carbon:low": {
+            "en": "Carbon · Low",
+            "zh": "Carbon · Low",
+            "vi": "Carbon · Low"
+          }
+        }
+      },
+      "orchestratorExecutor": {
+        "type": "enum",
+        "enum": [
+          "gemini-4-hydrogen:xhigh",
+          "gemini-4-hydrogen:high",
+          "gemini-4-hydrogen:medium",
+          "gemini-4-hydrogen:low",
+          "gemini-4-neon:xhigh",
+          "gemini-4-neon:high",
+          "gemini-4-neon:medium",
+          "gemini-4-neon:low"
+        ],
+        "default": "gemini-4-neon:high",
+        "group": {
+          "en": "Orchestrator",
+          "zh": "编排模式"
+        },
+        "title": {
+          "en": "Execution model",
+          "zh": "执行模型"
+        },
+        "description": {
+          "en": "Carries the plan out: edits, commands, tests. It hands back when a step fails twice, the plan does not fit, every 30 steps, or when you write meanwhile. The same as the planning model: one model does it all.",
+          "zh": "照着计划改代码、跑命令、做验证。同一步失败两次、计划对不上、每做 30 步，或你中途发话时，会交回规划模型。和规划模型选成一样，就由它一个干到底。"
+        },
+        "enumLabels": {
+          "gemini-4-hydrogen:xhigh": {
+            "en": "Hydrogen · XHigh",
+            "zh": "Hydrogen · XHigh",
+            "vi": "Hydrogen · XHigh"
+          },
+          "gemini-4-hydrogen:high": {
+            "en": "Hydrogen · High",
+            "zh": "Hydrogen · High",
+            "vi": "Hydrogen · High"
+          },
+          "gemini-4-hydrogen:medium": {
+            "en": "Hydrogen · Medium",
+            "zh": "Hydrogen · Medium",
+            "vi": "Hydrogen · Medium"
+          },
+          "gemini-4-hydrogen:low": {
+            "en": "Hydrogen · Low",
+            "zh": "Hydrogen · Low",
+            "vi": "Hydrogen · Low"
+          },
+          "gemini-4-neon:xhigh": {
+            "en": "Neon · XHigh",
+            "zh": "Neon · XHigh",
+            "vi": "Neon · XHigh"
+          },
+          "gemini-4-neon:high": {
+            "en": "Neon · High",
+            "zh": "Neon · High",
+            "vi": "Neon · High"
+          },
+          "gemini-4-neon:medium": {
+            "en": "Neon · Medium",
+            "zh": "Neon · Medium",
+            "vi": "Neon · Medium"
+          },
+          "gemini-4-neon:low": {
+            "en": "Neon · Low",
+            "zh": "Neon · Low",
+            "vi": "Neon · Low"
+          }
+        }
+      },
+      "contextWindow": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "Default context size (tokens)",
+          "zh": "默认上下文大小（token）"
+        },
+        "description": {
+          "en": "Default agy compaction threshold in tokens. It cannot raise the backend's context limit.",
+          "zh": "默认自动压缩阈值。填 780 代表 780000 个 token。实际容量受后端限制。"
+        },
+        "default": 780000
+      },
+      "keepWarm": {
+        "type": "boolean",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "Keep idle conversations warm",
+          "zh": "闲置时给缓存保温"
+        },
+        "description": {
+          "en": "Optional idle prompts use AI Studio quota. Actual cache savings vary by backend.",
+          "zh": "空闲时给模型发短消息，会消耗 AI Studio 额度。实际能否节省用量取决于后端，默认关闭。"
+        },
+        "default": false
+      },
+      "keepWarmPings": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "Times at most",
+          "zh": "最多保温几次"
+        },
+        "description": {
+          "en": "After each reply, 0 to 10. With 0 only the compaction below is done.",
+          "zh": "每次回复后最多保温几次，0 到 10。填 0 就只做下面的趁热压缩。"
+        },
+        "default": 3
+      },
+      "keepWarmSessions": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "Conversations at once",
+          "zh": "最多同时保温几个对话"
+        },
+        "description": {
+          "en": "Beyond that, the one you left longest ago is let go. Each keeps a process of about 160 MB.",
+          "zh": "超过时先放掉你最久没用的那个。每个会多占一个进程，约 160 MB。"
+        },
+        "default": 10
+      },
+      "keepWarmMinTokens": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "From this many tokens",
+          "zh": "对话多大才保温（token）"
+        },
+        "description": {
+          "en": "A smaller conversation is let be: to read it again costs little.",
+          "zh": "上下文不到这么多就不管它：小对话重读一遍也花不了多少。"
+        },
+        "default": 150000
+      },
+      "idleCompactTokens": {
+        "type": "number",
+        "group": {
+          "en": "Context and cache",
+          "zh": "上下文与缓存"
+        },
+        "title": {
+          "en": "Then compact from this many tokens",
+          "zh": "对话多大才趁热压缩（token）"
+        },
+        "description": {
+          "en": "After idle prompts, compact at this many tokens. Set 0 to disable.",
+          "zh": "保温结束时，上下文达到该值就压缩。填 0 关闭。"
+        },
+        "default": 280000
+      },
+      "agent": {
+        "type": "string",
+        "default": "",
+        "title": {
+          "en": "Custom agent",
+          "zh": "自定义代理"
+        },
+        "description": {
+          "en": "Name from agy agents for new local ACP sessions. Leave empty for the default.",
+          "zh": "使用 agy agents 列出的名称，新建本机 ACP 会话时生效。留空使用默认代理。"
+        }
+      },
+      "terminalSandbox": {
+        "type": "boolean",
+        "default": false,
+        "title": {
+          "en": "Terminal sandbox",
+          "zh": "终端沙箱"
+        },
+        "description": {
+          "en": "Start agy ACP with --sandbox. An unsupported CLI will report a startup error.",
+          "zh": "启动 agy ACP 时传入 --sandbox。CLI 不支持时会提示启动失败。"
+        }
+      },
+      "stageUpdates": {
+        "type": "boolean",
+        "title": {
+          "en": "Progress updates",
+          "zh": "阶段汇报"
+        },
+        "description": {
+          "en": "Ask agy to share progress while working. Applies to new conversations.",
+          "zh": "让 agy 在工作中简短汇报进展。对新对话生效。"
+        },
+        "default": true
+      },
+      "autoWarm": {
+        "type": "boolean",
+        "title": {
+          "en": "Pre-warm background process",
+          "zh": "后台预热进程"
+        },
+        "description": {
+          "en": "Prepare one idle agy process without sending prompts.",
+          "zh": "提前准备一个空闲 agy 进程，加快启动，不发模型请求。"
+        },
+        "default": true
+      }
+    },
+    "protocolMode": "claude-stream",
+    "minAppVersion": "0.8.0",
+    "supportsRemote": true
+  }
+}

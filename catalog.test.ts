@@ -179,7 +179,7 @@ test("Ponytail ships the seven portable skills and keeps the rules for older app
   expect(addon.mode.default).toBe("full");
   expect(addon.mode.projectMap).toBe(true);
   expect(addon.mode.levels).toEqual(["lite", "full", "ultra", "off"]);
-  expect(addon.agents).toEqual(["claude-code", "codex", "antigravity"]);
+  expect(addon.agents).toEqual(["claude-code", "codex", "antigravity", "ai-studio"]);
   expect(addon.instructions).toContain("smallest complete change");
   expect(Object.keys(addon.commands).sort()).toEqual([
     "ponytail", "ponytail-audit", "ponytail-debt", "ponytail-gain",
@@ -208,5 +208,9 @@ test("only the opt-in command proxy uses the remote rewrite protocol", () => {
   const tools = catalog.filter(({ tool }) => tool?.remote !== undefined);
   expect(tools.map(({ id }) => id)).toEqual(["rtk"]);
   expect(tools[0].tool.remote).toBe("rewrite");
-  expect(Object.keys(tools[0].tool.agents)).toEqual(["codex", "antigravity"]);
+  expect(Object.keys(tools[0].tool.agents)).toEqual(["codex", "antigravity", "ai-studio"]);
+  expect(tools[0].tool.agents["ai-studio"]).toEqual(tools[0].tool.agents.antigravity);
+  const fast = catalog.find(({id}) => id === "agy-fast")!.addon;
+  expect(fast.agents).toEqual(["antigravity", "ai-studio"]);
+  expect(fast.installedByAgent["ai-studio"]).toBe("kernels/data/ai-studio/agy-gemini/config/plugins/agy-fast/package.json");
 });

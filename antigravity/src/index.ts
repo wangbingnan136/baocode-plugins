@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
+import { agyHistory, agySession, ANTIGRAVITY_CAPABILITIES } from "./engine.ts";
+export { ANTIGRAVITY_CAPABILITIES } from "./engine.ts";
 import {
   defineKernel,
   type AuxiliaryPromptParams,
   type CredentialSyncResult,
   type HealthCheckResult,
-  type KernelCapability,
   type KernelDefinition,
   type KernelHostContext,
   type KernelSessionContext,
@@ -26,43 +26,11 @@ import {
 } from "./runtime.ts";
 import { buildAgyQuotaSnapshot, defaultWindow, toModelListResult } from "./status.ts";
 import {
-  readSwarmSnapshotSync,
-  readSwarmWorkerTranscript,
-} from "./swarm_watcher.ts";
-import {
   AgyTransport,
   runAgyAuxiliaryPrompt,
   type AgyTransportTimings,
   type RunAuxiliaryPromptOptions,
 } from "./transport.ts";
-
-export const ANTIGRAVITY_CAPABILITIES: readonly KernelCapability[] = [
-  "model",
-  "mode",
-  "permission",
-  "autoApprove" as KernelCapability, // Optional capability added after the 0.11 SDK.
-  "effort",
-  "contextSize",
-  "commands",
-  "context",
-  "usage",
-  "backgroundTasks",
-  "queue",
-  "watchEdits",
-  "images",
-  "mcp",
-  "startPlans",
-  "swarm",
-  "subagents",
-  "quota",
-  "accounts",
-  "auxiliary",
-  "remote",
-  "auth",
-  "actions",
-  "statusPanel",
-  "claudeStream",
-];
 
 function t(en: string, zh: string, vi: string): LocalizedText {
   return { en, zh, vi };
@@ -748,15 +716,7 @@ export function createAntigravityKernel(
       return runAgyAuxiliaryPrompt(rt, params, signal, options.auxiliaryOptions);
     },
 
-    async forgetSession(
-      ctx: KernelHostContext,
-      params: { sessionId: string; remoteSessionId?: string },
-    ): Promise<void> {
-      const rt = ensureRuntime(ctx);
-      await AgyTransport.forget(params.sessionId, rt, {
-        remoteSessionId: params.remoteSessionId,
-      });
-    },
+    ...agyHistory(ensureRuntime),
 
     async syncCredentials(
       ctx: KernelHostContext,
@@ -771,35 +731,6 @@ export function createAntigravityKernel(
       rt.warm();
     },
 
-    async restoreSwarm(
-      ctx: KernelHostContext,
-      params: { sessionId: string; remoteSessionId?: string },
-    ): Promise<Record<string, unknown> | null> {
-      const rt = ensureRuntime(ctx);
-      const liveAgyId = AgyTransport.running.get(
-        params.sessionId,
-      )?.currentAgySessionId;
-      const swarmId =
-        params.remoteSessionId?.trim() ||
-        liveAgyId ||
-        params.sessionId.trim();
-      if (!swarmId) return null;
-      const snapshot = readSwarmSnapshotSync(rt.brainDir, swarmId);
-      return snapshot ? snapshot.toJson() : null;
-    },
-
-    async readSwarmTranscript(
-      ctx: KernelHostContext,
-      params: { conversationId: string },
-    ): Promise<Record<string, unknown>[]> {
-      const rt = ensureRuntime(ctx);
-      const steps = await readSwarmWorkerTranscript(
-        rt.brainDir,
-        params.conversationId,
-      );
-      return steps.map((step) => step.toJson());
-    },
-
     async exportLocalCredentials(
       ctx: KernelHostContext,
     ): Promise<Record<string, unknown> | null> {
@@ -808,37 +739,7 @@ export function createAntigravityKernel(
     },
 
     async createSession(ctx: KernelSessionContext): Promise<AgyTransport> {
-      const rt = ensureRuntime(ctx.host);
-      const cwd = ctx.cwd;
-      if (cwd && !existsSync(cwd)) {
-        throw new Error(`The folder ${cwd} is gone`);
-      }
-      if ((await rt.version()) === null) {
-        throw new Error(
-          "Antigravity is not installed. Install it in Plugins → Antigravity.",
-        );
-      }
-      if (
-        !rt.isApiKeyMode &&
-        ctx.accountId &&
-        typeof rt.prepareSessionAccount === "function"
-      ) {
-        const switched = await rt.prepareSessionAccount(ctx.accountId);
-        if (switched.switched && switched.toAccount) {
-          ctx.emit.accountSwitched({
-            account: maskEmail(switched.toAccount),
-            fromAccount: switched.fromAccount
-              ? maskEmail(switched.fromAccount)
-              : null,
-            name: "Antigravity",
-          });
-        }
-      }
-      return new AgyTransport(ctx, {
-        runtime: rt,
-        brainDir: rt.brainDir,
-        timings: options.timings,
-      });
+      return agySession(ctx, ensureRuntime(ctx.host), options.timings);
     },
   });
 }

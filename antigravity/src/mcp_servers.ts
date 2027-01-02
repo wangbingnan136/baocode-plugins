@@ -103,7 +103,7 @@ export async function projectMcpHome(
     await mkdir(path.join(dir, "config"));
     for (const [sub, skip] of [["", "config"], ["config", "mcp_config.json"]]) {
       for (const item of await readdir(path.join(addons, sub), { withFileTypes: true })) {
-        if (item.name === skip) continue;
+        if (item.name === skip || (dataDir && !sub && item.name === "antigravity-cli")) continue;
         const src = path.join(addons, sub, item.name);
         const dst = path.join(dir, sub, item.name);
         if (process.platform === "win32" && !item.isDirectory()) await link(src, dst);
