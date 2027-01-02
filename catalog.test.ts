@@ -66,14 +66,13 @@ test("the catalog and the installable kernel packages agree", () => {
   }
 });
 
-test("Gemini App remains a separate local Mac kernel alongside Gemini CLI", () => {
+test("Gemini App remains a separate local Mac kernel, apart from Gemini CLI", () => {
   const app = catalog.find(entry => entry.id === "gemini-app")!;
-  const cli = catalog.find(entry => entry.id === "gemini")!;
   const pkg = JSON.parse(readFileSync(at("./gemini-app/package.json"), "utf8"));
-  expect(app.source).not.toBe(cli.source);
   expect(app.platforms).toEqual(["macos"]);
   expect(app.platforms).toEqual(pkg.baocode.platforms);
-  expect(app.legacyKernelIds ?? []).not.toContain(cli.id);
+  // No longer offered here, but still installed by some: its conversations stay its own.
+  expect(app.legacyKernelIds ?? []).not.toContain("gemini");
   expect(app.supportsRemote ?? false).toBe(false);
   for (const file of ["helper/key.swift", "src/acp.ts", "LICENSE-icon"]) {
     expect(statSync(at("./gemini-app/" + file)).isFile()).toBe(true);
