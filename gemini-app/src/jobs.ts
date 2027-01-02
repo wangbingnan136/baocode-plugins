@@ -4,9 +4,12 @@ import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { KernelTask } from "@baocode/kernel-sdk";
+import { activities, activityText, type TaskScope } from "./task-history";
 
 export interface JobsOptions {
   root: string;
+  scope?:TaskScope;
+  reserve?:(root:string,signal:AbortSignal)=>Promise<(()=>void)|undefined>;
   approve: (title: string, detail: string, signal: AbortSignal) => Promise<boolean>;
   publish: (tasks: KernelTask[]) => void;
 }
@@ -80,7 +83,7 @@ const BIDI_ONLY = /[\u202a-\u202e\u2066-\u2069]/;
 const SAFE_PATH = /^[A-Za-z0-9_./+:@%=-]+$/;
 
 const USAGE = [
-  "手动后台命令与工作流（仅由用户 /jobs 发起，与 Gemini 原生后台无关；内存态，重启即失效）",
+  "手动后台命令与工作流（重启后仅可查看历史状态，不会重新执行或接管旧进程）",
   "用法：",
   "  /jobs list",
   '  /jobs start ["程序","参数1"]  或  /jobs start {"argv":["程序"],"cwd":"相对目录","timeoutMs":60000,"title":"说明"}',
@@ -196,7 +199,7 @@ export class Jobs {
   private readonly disposeWatchers = new Set<() => void>();
   private disposed = false;
 
-  constructor(options: JobsOptions) {
+  constructor(private options: JobsOptions) {
     if (!options || typeof options.root !== "string" || !options.root || typeof options.approve !== "function" || typeof options.publish !== "function") {
       throw new Error("Jobs 需要 root、approve 与 publish。");
     }
@@ -363,6 +366,7 @@ export class Jobs {
       resolveDone,
     };
     this.jobs.set(id, job);
+    activities(this.options.scope,{id,state:"started"});
     this.pruneJobs();
     return job;
   }
@@ -404,6 +408,9 @@ export class Jobs {
     job.endedAt = Date.now();
     job.task.stoppable = false;
     job.task.status = reason === "exit" && job.code === 0 && !job.signal ? "succeeded" : "failed";
+    activities(this.options.scope,reason==="exit" && job.code!==null && !job.signal
+      ? {id:job.id,state:"exit",code:job.code}
+      : {id:job.id,state:reason==="timeout" ? "timeout" : ["cancel","stop","dispose"].includes(reason) ? "stopped":"failed"});
     job.task.summary = this.summaryOf(job);
     if (job.timeoutTimer) clearTimeout(job.timeoutTimer);
     job.timeoutTimer = undefined;
@@ -701,6 +708,10 @@ export class Jobs {
         const id = singleToken(rest, "status <id>");
         const reminder = this.reminders.get(id) ?? this.firedReminders.get(id);
         if (reminder) return this.reminderText(reminder);
+        if (!this.jobs.has(id) && ID_RE.test(id)) {
+          const old=activities(this.options.scope).find(e=>e.id===id);
+          if(old)return activityText(old);
+        }
         return this.statusText(this.getJob(id));
       }
       case "input": {
@@ -709,6 +720,7 @@ export class Jobs {
         const job = this.getJob(m[1]!);
         let text = m[2]!;
         if (Buffer.byteLength(text, "utf8") > MAX_INPUT_BYTES) throw new Error(`单次输入不能超过 ${MAX_INPUT_BYTES} 字节。`);
+        if (!job.settled && !await this.askApproval("写入后台命令",JSON.stringify({id:job.id,cwd:job.spec.cwd,text}),signal)) return "未写入。";
         signal.throwIfAborted();
         const child = job.child;
         if (job.settled || !job.spawned || !child || child.exitCode !== null || child.signalCode !== null || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
@@ -807,7 +819,9 @@ export class Jobs {
     for (const reminder of this.reminders.values()) {
       lines.push(`- ${reminder.id} | 一次性提醒（未到期，剩余约 ${Math.max(0, reminder.dueAt - Date.now())} ms）| ${cleanOneLine(reminder.message, 80)}`);
     }
-    if (jobs.length === 0 && this.reminders.size === 0) lines.push("（暂无任务）");
+    const history=activities(this.options.scope).filter(e=>ID_RE.test(e.id)&&!this.jobs.has(e.id));
+    lines.push(...history.map(activityText));
+    if (!history.length && jobs.length === 0 && this.reminders.size === 0) lines.push("（暂无任务）");
     return lines.join("\n");
   }
 
@@ -815,6 +829,20 @@ export class Jobs {
     let n = 0;
     for (const job of this.jobs.values()) if (job.reserved && !job.settled) n++;
     return n;
+  }
+
+  private async claim(signal:AbortSignal) {
+    if (!this.options.reserve) return ()=>{};
+    // Never queue behind our own interactive job: its next turn may need to supply input.
+    const release=await this.options.reserve(this.root,AbortSignal.any([signal,AbortSignal.timeout(250)]));
+    if(signal.aborted || this.disposed) {release?.();this.assertOpen(signal)}
+    const ctx=this.options.scope;
+    if (ctx && (ctx.host.config?.localJobs!==true || ctx.hostInfo?.isRemote || ctx.approvesAll || ctx.workspace?.approvesAll ||
+        ctx.settings?.mode==="plan" || ctx.permissionMode==="plan" || Array.isArray(ctx.workspace?.tools))) {
+      release?.();
+      throw Error("后台任务授权已经变更，未启动。");
+    }
+    return release;
   }
 
   private async startOne(spec: JobSpec, signal: AbortSignal): Promise<string> {
@@ -825,11 +853,19 @@ export class Jobs {
     const approved = await this.askApproval(`运行本机后台命令：${cleanOneLine(spec.argv[0]!, 60)}`, this.formatSpec(spec), signal);
     this.assertOpen(signal);
     if (!approved) return "未启动：用户未批准或已取消该命令，未创建任何进程。";
-    if (this.slotsUsed() >= MAX_CONCURRENT) {
-      return `未启动：批准后并发名额已被占满（上限 ${MAX_CONCURRENT}），未创建任何进程。`;
-    }
-    if (realpathSync(spec.cwd) !== spec.cwd) throw new Error("目录在审批期间发生变化，已拒绝执行。");
-    const job = this.newRecord(spec);
+    const release=await this.claim(signal);
+    if(!release)return "项目正被其他任务占用，未启动命令。";
+    let job: Job;
+    try {
+      this.assertOpen(signal);
+      if (this.slotsUsed() >= MAX_CONCURRENT) {
+        release();
+        return `未启动：批准后并发名额已被占满（上限 ${MAX_CONCURRENT}），未创建任何进程。`;
+      }
+      if (realpathSync(spec.cwd) !== spec.cwd) throw new Error("目录在审批期间发生变化，已拒绝执行。");
+      job = this.newRecord(spec);
+    } catch(error){release();throw error}
+    void job.done.then(release);
     await this.launch(job, signal, false);
     if (!job.spawned) {
       return `启动未完成：未获得可校验的运行句柄。\n${this.statusText(job)}`;
@@ -877,6 +913,13 @@ export class Jobs {
     this.assertOpen(signal);
     if (!approved) return `未启动工作流「${name}」：用户未批准或已取消，0 个步骤被执行。`;
 
+    const release=await this.claim(signal);
+    if(!release)return "项目正被其他任务占用，未启动工作流。";
+    try {return await this.executeWorkflow(specs,totalTimeout,stepLines,name,signal)}
+    finally {release()}
+  }
+
+  private async executeWorkflow(specs:JobSpec[],totalTimeout:number,stepLines:string[],name:string,signal:AbortSignal){
     const runId = shortId();
     const deadline = Date.now() + totalTimeout;
     const summary: string[] = [

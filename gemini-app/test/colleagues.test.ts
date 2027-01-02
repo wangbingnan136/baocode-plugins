@@ -107,6 +107,26 @@ function setup(replies: Replies, folder = "/project", publish?: (tasks: KernelTa
   };
 }
 
+test("a restarted colleague list retains only session-scoped status, never a live recipient or a report",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"colleague-status-"));
+  const f=setup((g,_,_text,chat)=>say(g,chat,"private-result"),dir);
+  Object.assign(f.host,{pluginDataDir:dir});
+  Object.assign(f.ctx,{sessionId:"parent"});
+  try{
+    const signal=new AbortController().signal;
+    const report=await f.colleagues.create("private-name","test input",f.feed,"Neon",signal);
+    const id=report.match(/colleague-[a-f0-9-]+/)![0];
+    const reopened=new Colleagues(f.ctx as any,f.shared as any);
+    const list=reopened.list();
+    expect(list).toContain(id);
+    expect(list).toContain("已返回报告");
+    expect(list).not.toContain("private");
+    await expect(reopened.message(id,"no replay",f.feed,"Neon",signal)).rejects.toThrow("找不到");
+    expect(new Colleagues({...f.ctx,sessionId:"another"} as any,f.shared as any).list()).not.toContain(id);
+    expect(f.starts).toBe(1);
+  }finally{f.store.close();f.gemini.close();rmSync(dir,{recursive:true,force:true})}
+});
+
 async function waitForLog(path: string, pattern: RegExp, timeout = 4000): Promise<void> {
   const end = Date.now() + timeout;
   while (Date.now() < end) {

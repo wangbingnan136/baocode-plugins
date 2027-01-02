@@ -1,6 +1,6 @@
 import {test,expect} from "bun:test";
 import {Conversation} from "../src/conversation";
-import {mkdtempSync,rmSync} from "node:fs";
+import {mkdtempSync,readFileSync,readdirSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
@@ -43,6 +43,99 @@ test("an approved local background job can be queried, but its result never beco
     await f.send("/jobs status "+id);
     expect(f.seen.filter(r=>r[0]==="assistantDone").at(-1)?.[2]).toContain("ok");
     expect(JSON.stringify(f.seen)).not.toContain("unexpected model");
+  }finally{await f.clean()}
+});
+
+test("after reopening, only the owner can read the historical exit and never the command, input or output",async()=>{
+  const f=make({localJobs:true});
+  const reopened=(extra={})=>new Conversation({...f.ctx,...extra,instanceId:randomUUID()},
+    {app:{say:(_:string,zh:string)=>zh},store:()=>{throw Error("unexpected store")}} as any);
+  const ask=async(chat:Conversation,text:string)=>{
+    const from=f.seen.length;
+    await chat.send({id:randomUUID(),text},f.ctx.emit);
+    return f.seen.slice(from).find(r=>r[0]==="assistantDone")?.[2] || "";
+  };
+  try{
+    const sent=f.send('/jobs start ["/usr/bin/printf","private-marker"]');
+    while(!f.seen.some(r=>r[0]==="interactionRequested"))await Bun.sleep(5);
+    f.chat.answer(f.seen.find(r=>r[0]==="interactionRequested")[1].id,{type:"question",picks:[["仅本次允许"]]});
+    await sent;
+    const id=f.seen.flatMap(r=>r[0]==="tasks"?r[1]:[])[0].id;
+    await f.send("/jobs wait "+id+" 1500");
+    await f.chat.dispose();
+    const resumed=reopened();
+    expect(await ask(resumed,"/jobs list")).toContain(id);
+    const status=await ask(resumed,"/jobs status "+id);
+    expect(status).toContain("退出码 0");
+    expect(status).toContain("历史");
+    expect(status).not.toContain("private-marker");
+    for(const other of [{persist:false},{accountId:"else"},{sessionId:"other"}])
+      expect(await ask(reopened(other),"/jobs list")).not.toContain(id);
+    for(const file of readdirSync(f.ctx.cwd,{recursive:true,withFileTypes:true})){
+      if(file.isFile())expect(readFileSync(join(file.parentPath,file.name),"utf8")).not.toContain("private-marker");
+    }
+    expect(await ask(resumed,"/jobs stop "+id)).toBe("");
+    await resumed.dispose();
+  }finally{await f.clean()}
+});
+
+test("mixed case stdin needs its own approval and a second session cannot launch into an occupied root",async()=>{
+  const f=make({localJobs:true});
+  const answer=async(chat:Conversation,p:Promise<void>,allow:boolean)=>{
+    for(let i=0;i<100;i++){
+      const req=f.seen.find(r=>r[0]==="interactionRequested"&&!f.seen.some(s=>s[0]==="interactionResolved"&&s[1]===r[1].id));
+      if(req){chat.answer(req[1].id,{type:"question",picks:[[allow?"仅本次允许":"取消"]]});break}
+      await Bun.sleep(5);
+    }
+    await p;
+  };
+  try{
+    await answer(f.chat,f.send('/jobs start ["/bin/cat"]'),true);
+    const id=f.seen.flatMap(r=>r[0]==="tasks"?r[1]:[])[0].id;
+    const next=new Conversation({...f.ctx,sessionId:randomUUID(),instanceId:randomUUID()},
+      {app:{say:(_:string,zh:string)=>zh}} as any);
+    const pending=next.send({id:randomUUID(),text:'/jobs start ["/usr/bin/printf","other"]'},f.ctx.emit);
+    await answer(next,pending,true);
+    expect(f.seen.filter(r=>r[0]==="assistantDone").at(-1)?.[2]).toContain("占用");
+    await next.dispose();
+    const follow=f.send("do not wait forever behind cat");
+    const ended=await Promise.race([follow.then(()=>true),Bun.sleep(500).then(()=>false)]);
+    if (!ended) await f.chat.stopTask(id);
+    await follow;
+    expect(ended).toBe(true);
+    expect(f.seen.some(r=>r[0]==="notice"&&r[3].includes("/jobs input"))).toBe(true);
+    const before=f.seen.filter(r=>r[0]==="interactionRequested").length;
+    await answer(f.chat,f.send("/jobs InPuT "+id+" blocked"),false);
+    expect(f.seen.filter(r=>r[0]==="interactionRequested")).toHaveLength(before+1);
+    await f.send("/jobs status "+id);
+    expect(f.seen.filter(r=>r[0]==="assistantDone").at(-1)?.[2]).not.toContain("blocked");
+    await f.send("/jobs stop "+id);
+    expect(f.seen.some(r=>r[0]==="notice"&&r[3].includes("unexpected"))).toBe(false);
+  }finally{await f.clean()}
+});
+
+test("a workflow with another session in the same project cannot start and releases its lock on failure",async()=>{
+  const f=make({localJobs:true});
+  const {reserveProject}=await import("../src/colleagues");
+  const signal=new AbortController().signal;
+  const start=async()=>{
+    const count=f.seen.length;
+    const p=f.send('/jobs workflow {"steps":[["/usr/bin/false"]]}');
+    for(let n=0;n<100;n++){
+      const q=f.seen.slice(count).find(r=>r[0]==="interactionRequested");
+      if(q){f.chat.answer(q[1].id,{type:"question",picks:[["仅本次允许"]]});break}
+      await Bun.sleep(5);
+    }
+    await p;
+    return f.seen.slice(count).find(r=>r[0]==="assistantDone")?.[2];
+  };
+  try{
+    const release=await reserveProject(f.ctx.cwd,signal);
+    try {expect(await start()).toContain("占用")}finally{release?.()}
+    expect(await start()).toContain("未全部完成");
+    const again=await reserveProject(f.ctx.cwd,AbortSignal.timeout(600));
+    expect(again).toBeDefined();
+    again?.();
   }finally{await f.clean()}
 });
 

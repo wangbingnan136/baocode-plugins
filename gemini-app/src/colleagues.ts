@@ -11,6 +11,7 @@ import type { Errand } from "./errands";
 import type { Feed } from "./feed";
 import { mismatch, reportText } from "./model";
 import type { Reply } from "./reply";
+import { activities, activityText } from "./task-history";
 
 interface Run {
   task: string;
@@ -237,12 +238,14 @@ export class Colleagues {
   }
 
   list(): string {
-    if (!this.byId.size) return this.gemini.app.say("No colleagues yet.", "还没有同事。");
-    return [...this.byId.values()].map((colleague) => {
+    const history=activities(this.ctx).filter(e=>e.id.startsWith("colleague-")&&!this.byId.has(e.id));
+    if (!this.byId.size && !history.length) return this.gemini.app.say("No colleagues yet.", "还没有同事。");
+    const active=[...this.byId.values()].map((colleague) => {
       const task = this.activeTask(colleague);
       const status = task !== null ? `running | ${oneLine(task)}` : "idle";
       return `${colleague.id} | ${oneLine(colleague.name)} | ${status}`;
-    }).join("\n");
+    });
+    return [...active,...history.map(activityText)].join("\n");
   }
 
   /** Waits until every queued or running colleague task has finished its cleanup. */
@@ -412,7 +415,9 @@ export class Colleagues {
           if (!releaseFolder) return outcome;
         }
         if (combined.aborted) return outcome;
+        activities(this.ctx,{id:colleague.id,state:"started"});
         outcome = await this.entrust(colleague, task, combined, feed, shown.hear, model);
+        activities(this.ctx,{id:colleague.id,state:outcome.failed?"failed":"reported"});
         return outcome;
       } finally {
         combined.removeEventListener("abort", onAbort);

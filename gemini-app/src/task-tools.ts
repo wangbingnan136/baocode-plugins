@@ -1,7 +1,7 @@
 import type { InteractionAnswer, KernelCommand, KernelSessionContext, KernelTask } from "@baocode/kernel-sdk";
 import type { Gemini } from "./chat";
 import type { Feed } from "./feed";
-import { Colleagues } from "./colleagues";
+import { Colleagues, reserveProject } from "./colleagues";
 import { Jobs } from "./jobs";
 import { hostTools } from "./host-tools";
 import { fastEnabled, fastServer } from "./fast-install";
@@ -32,6 +32,10 @@ export class TaskTools {
   }
 
   private publish() {this.ctx.emit.tasks([...this.workers,...this.processes]);}
+
+  get runningJob() {
+    return this.processes.find(t=>t.kind==="command" && t.status==="running")?.id;
+  }
 
   private approve = async (title:string,detail:string,signal:AbortSignal) => {
     const ctx=this.ctx;
@@ -98,8 +102,8 @@ export class TaskTools {
     if(!cwd)throw Error("请先选择本机项目。");
     if(command==="jobs"){
       if(host.config?.localJobs!==true)return "本机后台命令未启用。";
-      this.jobs??=new Jobs({root:cwd,approve:this.approve,publish:tasks=>{this.processes=tasks;this.publish()}});
-      if(/^input\s/.test(input) && !await this.approve("写入后台命令",JSON.stringify({cwd,input}),signal))return "未写入。";
+      this.jobs??=new Jobs({root:cwd,scope:this.ctx,reserve:reserveProject,approve:this.approve,
+        publish:tasks=>{this.processes=tasks;this.publish()}});
       return this.jobs.run(input,signal);
     }
     if(!fastEnabled(host))return "Gemini 专用 agy-fast 未启用。";

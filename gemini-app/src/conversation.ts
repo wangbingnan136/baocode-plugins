@@ -126,8 +126,13 @@ export class Conversation {
         throw new GeminiError("Gemini 原生任务无法强制只读或限制可用工具，未发送。请检查计划和工作区权限。");
       }
       if (!listMcp) releaseSession = this.delivery.claim();
-      if ((!local && !listMcp && !/^\/context(?:\s|$)/.test(turn.text.trim())) ||
-          (local?.command==="fast" && /^(apply_edits|run_checks)\s/.test(local.input))) {
+      const needsProject=(!local && !listMcp && !/^\/context(?:\s|$)/.test(turn.text.trim())) ||
+        (local?.command==="fast" && /^(apply_edits|run_checks)\s/.test(local.input));
+      const job=this.tools.runningJob;
+      if(job && (needsProject || (local?.command==="colleagues" && /^(new|send)\s/.test(local.input)))) {
+        throw new GeminiError(`本会话的后台任务 ${job} 正占用项目，未发送。请先用 /jobs status ${job} 核对，需要时用 /jobs input 或 /jobs stop。`);
+      }
+      if (needsProject) {
         release = await reserveProject(folder, signal);
         signal.throwIfAborted();
       }
@@ -290,6 +295,8 @@ export class Conversation {
           const audit = this.audit;
           if (turn.images?.length || this.steered || !last?.text.trim() || last.state !== "done" || last.media.length) {
             emit.notice(`${turn.id}:skip`, "info", "本轮包含插话、图片或没有完整文字，已跳过独立复核。");
+          } else if (feed.changes?.partial) {
+            emit.notice(turn.id+":partial","warning","本轮文件变更清单不完整，未进行整轮验收。请分批核对。");
           } else if (audit?.changed) {
             this.reviewing = true;
             const runTest = audit.testRunner();
@@ -338,7 +345,7 @@ export class Conversation {
       // Colleagues may still be at work for it.
       if (this.delivery.pending) {
         emit.notice(`${turn.id}:reconnect`, "warning", "原任务可能仍在运行。用 /recover 接收结果，不要重发原操作。");
-      } else if (!local || local.command === "colleagues") {
+      } else if (!this.tools.runningJob && (!local || local.command === "colleagues")) {
         await this.cancel().catch(() => {});
       }
     } finally {

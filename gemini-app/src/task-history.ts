@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { KernelSessionContext } from "@baocode/kernel-sdk";
 import type { HandoffSnapshot } from "./handoff-state";
@@ -8,7 +8,7 @@ import { MAX_NOTE_LENGTH } from "./handoff";
 import { deriveStatus, projectRevision, type TestResult } from "./loop";
 
 export type TaskScope = Pick<KernelSessionContext, "host" | "cwd" | "persist"> &
-  Partial<Pick<KernelSessionContext, "brief" | "switches" | "workspace" | "permissionMode" | "settings" | "instanceId" | "sessionId" | "accountId">>;
+  Partial<Pick<KernelSessionContext, "brief" | "switches" | "workspace" | "permissionMode" | "settings" | "instanceId" | "sessionId" | "accountId" | "hostInfo" | "approvesAll">>;
 const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const CHAT_ID = /^[\w-]{1,128}$/;
 const owner = (ctx: TaskScope) => digest(ctx.sessionId ?? "",ctx.accountId ?? "");
@@ -81,6 +81,47 @@ function linkPath(ctx: TaskScope, chat: string) {
 function safeEntry(stat: ReturnType<typeof lstatSync> | undefined): stat is ReturnType<typeof lstatSync> {
   return !!stat && stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 &&
     stat.uid === process.getuid!() && stat.size > 0 && stat.size <= 1024;
+}
+
+type Activity = {id:string; state:"started"|"reported"|"failed"|"stopped"|"timeout"|"exit"; code?:number};
+const activityId = /^(?:job-[a-f0-9]{12}|colleague-[a-f0-9-]{36})$/;
+
+// History is not a process handle. Keep no pid, input, output, command, title or permission.
+export function activities(ctx?:TaskScope, update?:Activity): Activity[] {
+  if (!ctx?.sessionId || ctx.persist===false || !ctx.cwd || !ctx.host?.pluginDataDir) return [];
+  try {
+    const scope=digest(owner(ctx),realpathSync(ctx.cwd));
+    const path=linkPath(ctx,"activity")+"."+scope+".json";
+    const stat=lstatSync(path,{throwIfNoEntry:false});
+    let entries:Activity[]=[];
+    if (stat) {
+      const saved=versions(path);
+      if (saved.scope!==scope || !Array.isArray(saved.entries) || saved.entries.length>100) return [];
+      for (const {id,state,code} of saved.entries) {
+        if (typeof id!=="string" || !activityId.test(id) ||
+            !["started","reported","failed","stopped","timeout","exit"].includes(state) ||
+            (state==="exit" ? !Number.isInteger(code) || code<0 : code!==undefined)) return [];
+        entries.push({id,state,code});
+      }
+    }
+    if (update && activityId.test(update.id)) {
+      entries=[update,...entries.filter(e=>e.id!==update.id)].slice(0,100);
+      const temp=path+"."+randomUUID();
+      try {
+        writeFileSync(temp,JSON.stringify({scope,entries}),{mode:0o600,flag:"wx"});
+        renameSync(temp,path);
+      } finally {rmSync(temp,{force:true})}
+    }
+    return entries;
+  } catch {return []}
+}
+
+export function activityText(entry:Activity) {
+  const state = entry.state==="exit" ? "退出码 "+entry.code : {
+    started:"未取得最终结果，连接已断开，请先在原任务核对，不要重放",
+    reported:"同事已返回报告，未独立核验",failed:"未成功或结果未确认",stopped:"停止或取消",timeout:"超时",
+  }[entry.state];
+  return entry.id+" | 历史记录，仅供核对 | "+state;
 }
 
 // Keep the outcome of the last local test, never its command, output, approval or project files.
