@@ -1,4 +1,5 @@
-import type { KernelSessionContext } from "@baocode/kernel-sdk";
+import type { ImageAttachment, KernelSessionContext } from "@baocode/kernel-sdk";
+import { enabled } from "./native-mcp";
 
 type Approve = (title: string, detail: string, signal: AbortSignal) => Promise<boolean>;
 const namePattern = /^[\w.-]{1,128}$/;
@@ -10,7 +11,7 @@ function visible(ctx: KernelSessionContext) {
       ctx.permissionMode === "plan" || ctx.settings?.mode === "plan") throw Error("当前工作区不允许手动执行工具。");
   return new Set([...(ctx.sdkServers ?? []),
     ...ctx.workspace?.userServers === false ? [] : (ctx.mcpServers ?? []).map(s=>s.name)
-  ].filter(n=>namePattern.test(n)));
+  ].filter(n=>enabled(ctx,n) && (namePattern.test(n) || (n.length<=256 && /^plugin:[\w.-]+:[\w.-]+$/.test(n)))));
 }
 
 function target(ctx: KernelSessionContext, name: string) {
@@ -23,7 +24,7 @@ function target(ctx: KernelSessionContext, name: string) {
   const key = address.pathname.split("/")[2];
   if (address.protocol!=="http:" || address.hostname!=="127.0.0.1" || !address.port ||
       address.search || address.hash || address.username || address.password ||
-      !key || !/^[a-f0-9]{48}$/.test(key) || address.pathname!=="/mcp/"+key+"/"+encodeURIComponent(name) ||
+      !key || !/^[a-f0-9]{48}$/.test(key) || endpoint.url!=="http://127.0.0.1:"+address.port+"/mcp/"+key+"/"+encodeURIComponent(name) ||
       new Headers(endpoint.headers).get("authorization")!=="Bearer "+key) throw Error("不是本机会话提供的 MCP 端点。");
   return endpoint;
 }
@@ -32,6 +33,29 @@ function output(value: unknown) {
   const text = JSON.stringify(value, (key, v) => /^(?:authorization|token|access_token|refresh_token|api[-_]?key|password|cookie|secret|blob|data)$/i.test(key) ? "[已隐藏]" : v, 2);
   const cleaned = text.replace(/Bearer\s+[^"\s]+/gi, "Bearer [已隐藏]").replace(/\/mcp\/[\da-f]{48}\//gi, "/mcp/[已隐藏]/");
   return cleaned.length > 32_000 ? cleaned.slice(0,32_000)+"\n… 输出已截断" : cleaned;
+}
+
+// Only inline raster attachments. A path or URL in an MCP result never authorizes another read.
+function screenshots(entries: unknown[]): ImageAttachment[] {
+  const images: ImageAttachment[] = [];
+  let remaining = 8 * 1024 * 1024;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const {type, data, mimeType} = entry as Record<string,unknown>;
+    if (type !== "image" || typeof data !== "string" || data.length > remaining || data.length < 16 ||
+        typeof mimeType !== "string" || !/^image\/(?:png|jpeg|webp|gif)$/.test(mimeType)) continue;
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.toString("base64") !== data) continue;
+    const detected = bytes.subarray(0,8).toString("hex") === "89504e470d0a1a0a" ? "image/png"
+      : bytes.subarray(0,3).toString("hex") === "ffd8ff" ? "image/jpeg"
+      : /^GIF8[79]a/.test(bytes.toString("latin1",0,6)) ? "image/gif"
+      : bytes.toString("latin1",0,4) === "RIFF" && bytes.toString("latin1",8,12) === "WEBP" ? "image/webp" : "";
+    if (detected !== mimeType) continue;
+    images.push({data,mediaType:mimeType});
+    remaining -= data.length;
+    if (images.length === 4) break;
+  }
+  return images;
 }
 
 /** Only a user-confirmed local turn can use a host capability. The App never receives a transport address. */
@@ -45,13 +69,13 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
   const { instanceId: instance, sessionId, cwd, accountId } = ctx;
   const address = endpoint?.url;
   const call = ctx.host.mcpCall;
+  const params: Record<string,unknown> = {};
   const check = () => {
-    signal.throwIfAborted();
+    if (verb==="call" && !enabled(ctx,name,String(params.name))) throw Error("该工具已停用。");
     if (instance !== ctx.instanceId || cwd !== ctx.cwd || sessionId !== ctx.sessionId || accountId !== ctx.accountId ||
         target(ctx,name)!==endpoint || endpoint?.url !== address || ctx.host.mcpCall !== call)
       throw Error("工具授权已变更，请刷新。");
   };
-  const params: Record<string,unknown> = {};
   if (verb==="call") {
     const parts = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
     if (!parts || !namePattern.test(parts[1]!)) throw Error(help);
@@ -63,6 +87,8 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
     if (!rest || /[\s\0]/.test(rest)) throw Error(help);
     params.uri=rest;
   } else if (rest) params.cursor=rest;
+  signal.throwIfAborted();
+  check();
   const detail=JSON.stringify({project:ctx.cwd,server:name,method:methods[verb],params},null,2);
   if (detail.length > 12_000 || /[\u202a-\u202e\u2066-\u2069]/.test(detail)) throw Error("参数超长或含不可见方向字符。");
   if (!(await approve("仅此次在 DioCode 中执行",detail,signal))) throw Error("操作未批准，未执行。");
@@ -72,22 +98,30 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
     deadline.throwIfAborted();
     const id = crypto.randomUUID();
     const request={jsonrpc:"2.0",method,params,...notify?{}:{id}};
-    const send = async () => {
-      if (!endpoint) return ctx.host.mcpCall(name,request,instance);
-      const response=await fetch(endpoint.url,{method:"POST",redirect:"error",signal:deadline,
+    const send = async (message:Record<string,unknown>, cancel=false) => {
+      if (!endpoint) return ctx.host.mcpCall(name,message,instance);
+      const response=await fetch(endpoint.url,{method:"POST",redirect:"error",signal:cancel?AbortSignal.timeout(1500):deadline,
         headers:{Authorization:new Headers(endpoint.headers).get("authorization")!, "Content-Type":"application/json"},
-        body:JSON.stringify(request)});
+        body:JSON.stringify(message)});
       if (!response.ok) throw Error("MCP HTTP "+response.status);
-      if (notify) return null;
+      if (notify || cancel) return null;
       return await response.json() as Record<string,unknown>;
     };
     let abort!: () => void;
     const stopped=new Promise<never>((_,reject)=>{
-      abort=()=>reject(Error("MCP 超时或取消，结果未确认，未自动重试。"));
+      abort=()=>{
+        reject(Error("MCP 超时或取消，结果未确认，未自动重试。"));
+        if (notify || method==="initialize") return;
+        try {
+          check();
+          void send({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:id}},true).catch(()=>{});
+        } catch { /* A revoked endpoint must receive nothing further. */ }
+      };
       deadline.addEventListener("abort",abort,{once:true});
     });
     try {
-      const response=await Promise.race([send().catch(()=>{throw Error("MCP 连接中断，结果未确认，未自动重试。")}),stopped]);
+      const response=await Promise.race([send(request).catch(()=>{throw Error("MCP 连接中断，结果未确认，未自动重试。")}),stopped]);
+      deadline.throwIfAborted();
       check();
       if (notify) return {};
       if (!response || response.id!==id || response.error || !response.result || typeof response.result!=="object")
@@ -109,8 +143,22 @@ export async function hostTools(ctx: KernelSessionContext, input: string, signal
     }
   }
   const result=await rpc(methods[verb],params);
+  if (verb==="list" && Array.isArray(result.tools)) {
+    result.tools=result.tools.filter(t=>typeof t?.name==="string" && enabled(ctx,name,t.name));
+  }
   if (result.isError===true) return "工具报告失败，未自动重试。\n"+output(result.content ?? []);
   const entries = result[{list:"tools",call:"content",read:"contents",resources:"resources"}[verb]];
   if (!Array.isArray(entries)) throw Error("工具结果格式不完整，结果未确认。");
+  if (verb==="call") {
+    const images=screenshots(entries);
+    if (images.length) {
+      const callId=crypto.randomUUID();
+      ctx.emit.tool(callId,{
+        kind:"mcp", tool:"mcp__"+name+"__"+params.name, callId,
+        target:String(params.name),status:"succeeded",images,
+        output:"已收到 "+images.length+" 张图片。",
+      });
+    }
+  }
   return "DioCode · "+name+" · "+methods[verb]+"\n"+output(result);
 }

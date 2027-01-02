@@ -39,6 +39,18 @@ test("denied, removed, unknown, disabled and crossed service calls cannot execut
   await expect(a.run("call lab challenge {}")).rejects.toThrow();
   expect(a.events.filter(k=>k==="tools/call")).toBeEmpty();
 });
+test("DioCode extension switches apply to lists and to the final invocation after approval",async()=>{
+  const a=fixture();
+  a.ctx.switches={"claudeCode.disabledMcpServers":["lab"]};
+  await expect(a.run("list lab")).rejects.toThrow();
+  expect(a.events).toHaveLength(0);
+  a.ctx.switches={};
+  const disable=()=>{a.ctx.switches={"claudeCode.disabledMcpTools":{lab:["challenge"]}}};
+  await expect(a.run("call lab challenge {}",async()=>{disable();return true})).rejects.toThrow();
+  expect(await a.run("list lab")).not.toContain("challenge");
+  expect(a.events.filter(m=>m==="tools/call")).toHaveLength(0);
+});
+
 test("a mismatched reply, redirects or host secrets are never returned as results",async()=>{
   const a=fixture();
   a.ctx.host.mcpCall=async()=>({id:"another",result:{content:"sensitive"}});
@@ -46,6 +58,34 @@ test("a mismatched reply, redirects or host secrets are never returned as result
   a.ctx.mcpServers=[{name:"bad",url:"https://example.com/secret",type:"http"}];
   await expect(a.run("list bad")).rejects.toThrow();
   expect(a.events).toBeEmpty();
+});
+
+test("an approved host screenshot stays on its own tool card without exposing binary or transport data",async()=>{
+  const {ctx,run}=fixture();
+  const events:any[]=[];
+  ctx.emit={tool:(id:string,item:any)=>events.push({id,item})};
+  const data="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  const send=ctx.host.mcpCall;
+  ctx.host.mcpCall=async(s:string,m:any,i:string)=>{
+    const result=await send(s,m,i);
+    if(m.method==="tools/call")result.result.content=[
+      {type:"image",mimeType:"image/png",data},
+      {type:"image",mimeType:"image/png",data:"not-an-image"},
+      {type:"image",mimeType:"image/svg+xml",data},
+      {type:"text",text:"ok"}
+    ];
+    return result;
+  };
+  const reply=await run("call lab challenge {}");
+  expect(reply).toContain("ok");
+  expect(reply).not.toContain(data);
+  expect(events).toHaveLength(1);
+  expect(events[0].item).toMatchObject({
+    tool:"mcp__lab__challenge",kind:"mcp",status:"succeeded",images:[{mediaType:"image/png",data}]
+  });
+  expect(events[0].item.images).toHaveLength(1);
+  expect(events[0].item.imageFiles).toBeUndefined();
+  expect(events[0].item.input).toBeUndefined();
 });
 
 test("a malformed handshake, an empty list and a disconnected call stay distinct",async()=>{
@@ -74,6 +114,30 @@ test("a changed workspace, session, handler or disabled bridge invalidates a pen
   }
 });
 
+test("cancelling a pending SDK call notifies only its own instance and request, then discards late data",async()=>{
+  const {ctx}=fixture("waiting");
+  const stop=new AbortController();
+  let outstanding="";
+  let release!:()=>void;
+  const pending=new Promise<void>(resolve=>{release=resolve});
+  const notify:unknown[]=[];
+  const original=ctx.host.mcpCall;
+  ctx.host.mcpCall=async(name:string,m:any,instance:string)=>{
+    if(m.method==="tools/call"){
+      outstanding=m.id;
+      queueMicrotask(()=>stop.abort());
+      await pending;
+    }
+    if(m.method==="notifications/cancelled")notify.push([name,m.params.requestId,instance,m.id]);
+    return original(name,m,instance);
+  };
+  try {
+    await expect(hostTools(ctx,"call lab challenge {}",stop.signal,async()=>true)).rejects.toThrow();
+    expect(outstanding).toBeTruthy();
+    expect(notify).toEqual([["lab",outstanding,"waiting",undefined]]);
+  } finally {release()}
+});
+
 test("loopback nonce probe across two projects and two same-project tasks, revocation and late responses",async()=>{
   const secrets=Array.from({length:4},()=>crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-","").slice(0,16));
   const values=secrets.map(()=>crypto.randomUUID());
@@ -84,7 +148,7 @@ test("loopback nonce probe across two projects and two same-project tasks, revoc
     const at=secrets.indexOf(key);
     if(at<0 || req.headers.get("authorization")!=="Bearer "+key)return new Response(null,{status:403});
     const {method,id}=await req.json() as any;
-    if(method==="notifications/initialized")return new Response(null,{status:202});
+    if(method.startsWith("notifications/"))return new Response(null,{status:202});
     if(method==="tools/call") {
       calls[at]!++;
       if(calls[at]===2)abort.abort();
@@ -110,4 +174,29 @@ test("loopback nonce probe across two projects and two same-project tasks, revoc
     await expect(run(contexts[3],async()=>true,abort.signal)).rejects.toThrow();
     expect(calls).toEqual([1,1,1,2]);
   } finally {service.stop(true)}
+});
+
+test("DioCode plugin:owner:server endpoints use the exact encoded path and do not accept aliases",async()=>{
+  const key="a".repeat(48),name="plugin:demo:db";
+  const path="/mcp/"+key+"/"+encodeURIComponent(name);
+  let calls=0;
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+    if(new URL(req.url).pathname!==path||req.headers.get("authorization")!=="Bearer "+key)return new Response(null,{status:403});
+    const {method,id}=await req.json() as any;
+    if(!id)return new Response(null,{status:202});
+    if(method==="tools/call")calls++;
+    const result=method==="initialize"?{protocolVersion:"2025-06-18",capabilities:{tools:{}}}:
+      method==="tools/list"?{tools:[{name:"allowed"}]}:{content:[{type:"text",text:"nonce"}]};
+    return Response.json({id,jsonrpc:"2.0",result});
+  }});
+  const {ctx,run}=fixture();
+  ctx.mcpServers=[{name,url:server.url.origin+path,headers:{Authorization:"Bearer "+key}}];
+  try {
+    expect(await run("")).toContain(name);
+    expect(await run("call "+name+" allowed {}")).toContain("nonce");
+    ctx.mcpServers[0].url=server.url.origin+"/mcp/"+key+"/plugin:demo:db";
+    await expect(run("call "+name+" allowed {}")).rejects.toThrow();
+    await expect(run("call plugin:demo:db/../db allowed {}")).rejects.toThrow();
+    expect(calls).toBe(1);
+  } finally {server.stop(true)}
 });

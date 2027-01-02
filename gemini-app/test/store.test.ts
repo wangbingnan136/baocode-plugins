@@ -268,6 +268,14 @@ test("manual-only skills stay out of automatic skills but expand only on explici
   expect(expandManualSkill("please use /manual", brief, { base: join(root, "copies") })).toBeNull();
   expect(expandManualSkill("/offcmd", brief, { switches: { "claudeCode.disabledSkills": ["offcmd"] } })).toBeNull();
   expect(expandManualSkill("/compact", brief, {})).toBeNull();
+  writeFileSync(manualPath,"---\ndisable-model-invocation: false\n---\nmanual call only");
+  const switches={skillOverrides:{manual:"user-invocable-only",auto:"off",offcmd:"off"}};
+  const options={cwd:"/work/a",base:join(root,"copies"),switches};
+  const limited=await prepareSkills({...brief,skills:[{name:"manual",path:manualPath}]},options);
+  expect(limited.skills).toEqual([]);
+  expect(limited.notes.join(" ")).toContain("/manual");
+  expect(expandManualSkill("/manual",brief,options)).toContain("manual call only");
+  expect(expandManualSkill("/offcmd",brief,options)).toBeNull();
 });
 
 test("rules keep priority and conditional scope, flag differences, and never claim RTK compression or ungranted tools", () => {

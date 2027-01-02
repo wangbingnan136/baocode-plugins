@@ -25,6 +25,12 @@ test("name-only matches, stale and empty caches never establish an App connectio
     expect(m.describe()).toContain("结果未确认");
     expect(m.describe()).not.toContain("private-value");
     expect(m.servers()[0]!.status).toBe("pending");
+    ctx.switches={"claudeCode.disabledMcpTools":{demo:["read"]}};
+    expect(m.servers()[0]?.tools).toEqual([]);
+    expect(m.describe()).not.toContain("本轮调用");
+    ctx.switches={"claudeCode.disabledMcpServers":["demo"]};
+    expect(m.servers()).toEqual([]);
+    ctx.switches={};
     writeFileSync(cfg,JSON.stringify({mcpServers:{demo:{command:"changed"}}}));
     expect(m.describe()).not.toContain("本轮调用");
     ctx.workspace={userServers:false};

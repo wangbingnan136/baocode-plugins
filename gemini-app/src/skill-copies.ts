@@ -38,7 +38,7 @@ function stripFrontmatter(raw: string): string {
   return match ? raw.slice(match[0].length).trimStart() : raw;
 }
 
-export function disabledSkillNames(switches?: Record<string, unknown>): Set<string> {
+export function disabledSkillNames(switches?: Record<string, unknown>, manual = false): Set<string> {
   const out = new Set<string>();
   if (!switches || typeof switches !== "object") return out;
   const listed = switches["claudeCode.disabledSkills"];
@@ -48,7 +48,7 @@ export function disabledSkillNames(switches?: Record<string, unknown>): Set<stri
   const overrides = switches.skillOverrides;
   if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
     for (const [name, value] of Object.entries(overrides)) {
-      if (typeof value === "string" && (value === "off" || value === "user-invocable-only" || value === "name-only")) {
+      if (value === "off" || (!manual && (value === "user-invocable-only" || value === "name-only"))) {
         out.add(name.trim().toLowerCase());
       }
     }
@@ -224,10 +224,11 @@ function briefSkills(brief: ForeignBrief | undefined, options: SkillCopyOptions)
   }
   // Manual-only skills are kept separate and only execute when the user explicitly types /name.
   if (Array.isArray(brief.commands)) {
+    const blocked = disabledSkillNames(options.switches, true);
     for (const cmd of brief.commands) {
       if (!cmd || cmd.isSkill === false || typeof cmd.name !== "string" || !NAME_RE.test(cmd.name)) continue;
       const key = cmd.name.toLowerCase();
-      if (RESERVED_COMMANDS.has(key) || off.has(key) || seen.has(key)) continue;
+      if (RESERVED_COMMANDS.has(key) || blocked.has(key) || seen.has(key)) continue;
       if (!cmd.path || typeof cmd.path !== "string" || basename(cmd.path) !== "SKILL.md") continue;
       seen.add(key);
       listed.push({ name: cmd.name, path: cmd.path, description: cmd.description, manual: true });
@@ -365,7 +366,7 @@ export function expandManualSkill(
   const name = match[1]!.toLowerCase();
   const args = (match[2] ?? "").trim();
   if (!NAME_RE.test(name) || RESERVED_COMMANDS.has(name)) return null;
-  if (disabledSkillNames(options.switches).has(name)) return null;
+  if (disabledSkillNames(options.switches, true).has(name)) return null;
   const command = Array.isArray(brief.commands)
     ? brief.commands.find(cmd => cmd && typeof cmd.name === "string" && cmd.name.toLowerCase() === name)
     : undefined;
@@ -375,7 +376,7 @@ export function expandManualSkill(
     const fileStat = lstatSync(command.path);
     if (!fileStat.isFile() || fileStat.nlink !== 1 || fileStat.size > MAX_SKILL_BYTES || sensitivePath(command.path)) return null;
     const raw = readFileSync(command.path, "utf8");
-    if (frontFlag(raw, "disable-model-invocation") === false) return null;
+    if (frontFlag(raw, "user-invocable") === false) return null;
     if (command.isSkill !== false && basename(command.path) === "SKILL.md") {
       const source = inspectSkillDir(dirname(command.path));
       const digest = treeDigest(source);

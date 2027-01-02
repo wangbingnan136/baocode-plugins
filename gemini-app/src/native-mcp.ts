@@ -5,7 +5,16 @@ import { join } from "node:path";
 import type { KernelSessionContext, McpServer } from "@baocode/kernel-sdk";
 import type { Step } from "./reply";
 
-type Scope = Pick<KernelSessionContext, "workspace" | "mcpServers">;
+type Scope = Pick<KernelSessionContext, "workspace" | "mcpServers" | "switches">;
+
+export function enabled(ctx: Pick<Scope, "switches">, name: string, tool?: string) {
+  const disabled = ctx.switches?.["claudeCode.disabledMcpServers"];
+  if (Array.isArray(disabled) && disabled.includes(name)) return false;
+  const tools = ctx.switches?.["claudeCode.disabledMcpTools"];
+  if (!tool || !tools || typeof tools !== "object") return true;
+  const denied = (tools as Record<string,unknown>)[name];
+  return !Array.isArray(denied) || !denied.includes(tool);
+}
 type Entry = { key: string; name: string; tools: string[]; stale: boolean };
 const configFile = join(homedir(), ".gemini/config/mcp_config.json");
 const cacheFile = join(homedir(), "Library/Application Support/com.google.GeminiMacOS/Data/file-backed-mcp-operations-cache.json");
@@ -43,7 +52,10 @@ export class NativeMcp {
 
   private entries() {
     const names = this.ctx.workspace?.userServers === false ? [] : this.ctx.mcpServers?.map(s=>s.name) ?? [];
-    this.snapshot = candidates(names,this.config,this.cache);
+    this.snapshot = candidates(names.filter(name=>enabled(this.ctx,name)),this.config,this.cache).map(entry=>{
+      const tools = entry.tools.filter(tool=>enabled(this.ctx,entry.name,tool));
+      return {...entry, tools, key:hash(JSON.stringify([entry.key,tools]))};
+    });
     for (const key of this.seen.keys()) if (!this.snapshot.some(e=>e.key===key)) this.seen.delete(key);
     return this.snapshot;
   }
