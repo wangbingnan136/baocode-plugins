@@ -614,6 +614,7 @@ async function addons() {
 }
 async function longRun() {
   scenario = "long-run";
+  const amendments = process.argv.includes("--many") ? 10 : 0;
   allowLocal = true;
   const file = join(cwd, "jobs.txt");
   const protectedFile = join(cwd, "protected.txt");
@@ -642,8 +643,9 @@ async function longRun() {
     };
     let sessionId: string | undefined;
     const expected: string[] = [];
-    let missing = 0;
+    let missing = 0, checked = 0;
     const checkWire = (text: string) => {
+      checked += expected.filter(m=>m.startsWith("CORRECTION_")).length;
       const lost = expected.filter(marker => !text.includes(marker));
       missing += lost.length;
       assert(!lost.some(m=>!m.startsWith("CORRECTION_")));
@@ -659,18 +661,24 @@ async function longRun() {
           studio = await open(neon, "xhigh", {autocompact:256000}, studio?.history);
         }
         const before = requests.length;
-        expected.push(step.task, step.change);
         const edit = {functionCall: {name:"edit_file", args:{Path:file, Edits:[{Target:step.task, Replacement:step.done}]}}};
         const read = {functionCall: {name:"read_file", args:{Path:file}}};
         respond = (_body,n) => n === before+1 ? [edit] : n === before+2 ? [read] : [{text:step.done}];
         await send(step.task + "\n" + "测量样本abc ".repeat(10_500) + "\n" + step.change);
         assert.equal(requests.length, before+3, path+" repeated or lost an action");
+        assert(requests[before].text.includes(step.task) && requests[before].text.includes(step.change));
         checkWire(requests[before].text);
         assert(calls.at(-1)?.result.includes(step.done));
-        expected.push(step.done);
+        expected.push(step.task, step.change, step.done);
         assert.equal(readFileSync(file,"utf8").trim(), steps.map((v,j)=>j<=i?v.done:v.task).join("\n"));
         assert.equal(readFileSync(protectedFile,"utf8"), "IMMUTABLE");
         respond = null;
+        for (let j=0; j<amendments; j++) {
+          const correction = "CORRECTION_"+(10+10*i+j)+"_"+crypto.randomUUID().slice(0,8);
+          expected.push(correction);
+          await send(correction);
+          assert(requests.at(-1)?.text.includes(correction));
+        }
         await send("/compact");
         assert.equal(summaries, i+1);
         if (studio) {
@@ -679,7 +687,7 @@ async function longRun() {
           sessionId = current;
           assert.equal(studio.chain.filter(e => e.isCompactSummary).length, i+1);
           const excerpts = studio.chain.at(-1)?.agyUserExcerpts;
-          assert.equal(excerpts?.length, i+1, "only the user message belongs in the excerpt");
+          assert.equal(excerpts?.length, (i+1)*(1+amendments), "only user messages belong in the excerpts");
           assert(!JSON.stringify(excerpts).includes("HANDOFF_TEST"));
         }
         if (i === steps.length-1) {
@@ -694,9 +702,11 @@ async function longRun() {
       }
       assert.equal(summaries, steps.length);
       assert.equal(calls.filter(c=>c.name==="edit_file").length, steps.length);
+      assert.equal(calls.filter(c=>c.name==="read_file").length, steps.length);
+      assert.equal(checked,steps.length*(steps.length+1)/2*(1+amendments));
       assert(requests.every(req => req.model===neon && req.level==="XHIGH"));
       console.log(path,"5 edits, 5 reads, 5 compactions, 4 resumes, ms",Math.round(performance.now()-start),
-        "missing correction checks",missing,"of 15");
+        "missing correction checks",missing,"of",checked);
       if (path === "studio" || !lossy) assert.equal(missing,0);
     } finally {
       await native?.close();

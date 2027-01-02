@@ -760,10 +760,12 @@ function fitSingleMessage(
   keepTail = false,
 ): Record<string, unknown> {
   let candidate = message;
-  if (encodedBytes(candidate) <= maxBytes) return candidate;
+  if ((typeof candidate.text !== "string" || candidate.text.length <= maxBytes) &&
+      encodedBytes(candidate) <= maxBytes) return candidate;
   candidate = compactTools(candidate);
-  if (encodedBytes(candidate) <= maxBytes) return candidate;
   const text = candidate.text;
+  if (candidate !== message && (typeof text !== "string" || text.length <= maxBytes) &&
+      encodedBytes(candidate) <= maxBytes) return candidate;
   if (typeof text !== "string" || text.length === 0) {
     return { role: candidate.role };
   }
@@ -847,17 +849,24 @@ function withinBudget(
   return [...kept.keys()].sort((a, b) => a - b).map(i => kept.get(i)!);
 }
 
-// Keep the initial request and the latest seven corrections under 8 KB, even across
-// repeated compactions. Never promote tool results, assistant output or app reminders.
+// Keep the first instruction and as many recent corrections as fit across compactions.
+// Reserve 500 bytes of the 8 KB allowance for framing and avoid promoting tool results.
 export function checkpointRequests(chain: ReadonlyArray<Record<string, unknown>>): string[] {
   const saved: string[] = [];
+  let left = 7_500;
+  const cost = (text: string) => Buffer.byteLength(JSON.stringify(text).replaceAll("<", "\\u003c")) + 1;
   const add = (text: unknown) => {
     if (typeof text !== "string") return;
     const clean = withoutReminders(text);
     if (!clean || /^\/[\w-]+(?:\s|$)/.test(clean) || clean === "[Request interrupted by user]") return;
-    const excerpt = fitSingleMessage({role:"user",text:clean}, 960).text;
+    let excerpt = fitSingleMessage({role:"user",text:clean}, 960).text;
+    if (typeof excerpt === "string" && cost(excerpt) > 960) {
+      // Escaping tag delimiters can expand the text up to sixfold.
+      excerpt = fitSingleMessage({role:"user",text:clean}, 160).text;
+    }
     if (typeof excerpt !== "string" || !excerpt || saved.at(-1) === excerpt) return;
-    if (saved.length === 8) saved.splice(1, 1);
+    left -= cost(excerpt);
+    while (left < 0 && saved.length > 1) left += cost(saved.splice(1, 1)[0]);
     saved.push(excerpt);
   };
   for (const e of unseenEntries(chain, null)) {

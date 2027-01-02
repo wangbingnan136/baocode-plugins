@@ -11,6 +11,10 @@ const bytes = (text: string) => Buffer.byteLength(text);
 
 describe("a message longer than agy takes", () => {
   const entry = (type: string, content: string) => ({type, message: {role: type, content}});
+  test("a hundred short amendments fit without crowding out the original or an early correction", () => {
+    const lines = Array.from({length:100},(_,i)=>"Change "+i+" to "+(i*17));
+    expect(checkpointRequests(lines.map(text=>entry("user",text)))).toEqual(lines);
+  });
   test("checkpoint excerpts are bounded to current user text, surviving repeated compaction only on this branch", () => {
     const current = [
       entry("user", "BEFORE CLEAR"),
