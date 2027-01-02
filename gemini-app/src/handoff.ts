@@ -4,7 +4,7 @@ type Pair = { question: string; answer: string; complete: boolean };
 export const sizes = ["default", "256K", "512K", "786K", "900K"];
 export const MAX_NOTE_LENGTH = 12_000;
 export const contextCommands = [
-  { name: "context", description: "查看上下文和模型，/context 1 回看上一份接力笔记" },
+  { name: "context", description: "回看接力笔记、进度或原始要求。/context 1、/context progress、/context find 关键词" },
   { name: "compact", description: "生成接力笔记，下一轮在新对话里继续" },
 ];
 export const contextChoices = sizes.map((id) => ({

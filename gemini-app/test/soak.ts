@@ -10,9 +10,25 @@ import { summaryRequest } from "../src/handoff";
 import { checkpoint } from "./checkpoint";
 import { FakeGemini } from "./fake_gemini";
 
-const threads = 6, turns = 100, interval = 10;
+const long = process.argv.includes("--long");
+const threads = long?10:6, turns = long?1000:100, interval = long?50:10;
 const root = mkdtempSync(join(tmpdir(),"neon-soak-"));
 const fixture = new FakeGemini(), store = new Store(fixture.path,fixture.key);
+const faults={busy:0,rewrites:0};
+if(long){
+  let seed=713;
+  const jitter=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)%1000);
+  const following=store.following.bind(store);
+  let retry=false;
+  store.following=row=>{
+    if(!retry && jitter()<12) {
+      faults.busy++;retry=true;
+      throw Object.assign(Error("temporary test lock"),{code:"SQLITE_BUSY"});
+    }
+    retry=false;
+    return following(row);
+  };
+}
 const owners = new Map<string,string>(), delivered = new Set<string>();
 let selected = "", summaries = 0, replays = 0, recoveries = 0, split = 0;
 const epochs = new Map<string,number>();
@@ -74,7 +90,11 @@ const app = {
       reply=reply.slice(part);
       split++;
     }
-    setTimeout(()=>fixture.add(chat,false,[[3,reply],[32,2],[47,"Neon"]]),10);
+    if(long && text!==summaryRequest && (delivered.size*73)%101<8){
+      const r=fixture.add(chat,false,[[3,"partial"],[32,1]]);
+      faults.rewrites++;
+      setTimeout(()=>fixture.change(r,[[3,reply],[32,2],[47,"Neon"]]),10);
+    }else setTimeout(()=>fixture.add(chat,false,[[3,reply],[32,2],[47,"Neon"]]),10);
     return "";
   },
 };
@@ -118,7 +138,8 @@ try {
   assert.equal(owners.size,summaries+threads);
   assert.equal(recoveries,summaries);
   assert.equal(split,threads*Math.ceil((turns-1)/interval/2));
-  console.log({threads,turns:delivered.size,summaries,split,recoveries,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
+  if(long)assert(faults.busy>0 && faults.rewrites>0);
+  console.log({threads,turns:delivered.size,summaries,split,recoveries,faults,filteredReplays:replays,elapsedMs:Math.round(performance.now()-start)});
 }finally{
   store.close();
   fixture.close();

@@ -152,7 +152,7 @@ export class Chat {
   }
 
   /** Has Gemini take in a letter with what it is at work on; false when that has to wait. */
-  async steer(letter: Letter, user = true, beforeSubmit?: () => void): Promise<boolean> {
+  async steer(letter: Letter, user = true, beforeSubmit?: () => void, submitted?:(row:Row)=>void): Promise<boolean> {
     const { signal } = this;
     this.joining++;
     try {
@@ -165,7 +165,9 @@ export class Chat {
         this.checkTaskMode(this.gemini.app);
         const body = user && !this.who ? this.expandManual(letter.text) : letter.text;
         const outgoing = body === letter.text ? letter : { ...letter, text: body };
-        return (await this.deliver(textOf(outgoing), outgoing, store, signal, this.activeModel, true, false, beforeSubmit)) !== null;
+        const sent=await this.deliver(textOf(outgoing), outgoing, store, signal, this.activeModel, true, false, beforeSubmit);
+        if(sent)submitted?.(sent);
+        return sent!==null;
       }, signal);
     } finally {
       this.joining--;
@@ -232,7 +234,7 @@ export class Chat {
    */
   async follow(
     sent: Row,
-    tell: (index: number, reply: Reply) => void,
+    tell: (index: number, reply: Reply, row?:Row) => void,
     next: (replies: Reply[]) => Promise<string> | null = () => null,
   ): Promise<Reply[] | null> {
     const { app } = this.gemini;
@@ -240,6 +242,7 @@ export class Chat {
     const replies: Reply[] = [];
     const versions: string[] = [];
     let known = "";
+    let progress = "", repeated = false;
     /** Which of Gemini's messages was the latest that another will follow. */
     let answered = -1;
     let failure: unknown;
@@ -275,8 +278,7 @@ export class Chat {
           }
         }, this.signal);
         const versionOf = (row: Row) => `${row.id}:${row.version}`;
-        if (known !== (known = rows.map(versionOf).join())) [changedAt, told] = [Date.now(), false];
-        const quiet = Date.now() - changedAt;
+        const changed=known !== (known = rows.map(versionOf).join());
 
         // Gemini also saves messages of the user's that they never wrote, for answers to requests and helpers' reports. So
         // where the task stands is for its own latest message to say. It may number them anew, or put a new row in the
@@ -286,8 +288,25 @@ export class Chat {
         for (const [index, row] of own.entries()) {
           if (versions[index] === versionOf(row)) continue;
           versions[index] = versionOf(row);
-          tell(index, (replies[index] = readReply(row.message)));
+          tell(index, (replies[index] = readReply(row.message)),row);
         }
+
+        // Storage version churn alone is not progress. Never interrupt or replay a native command here.
+        if (changed) {
+          const last=replies.at(-1);
+          const marker=JSON.stringify([rows.at(-1)?.fromUser,replies.length,last?.state,last?.text.length,
+            last?.text.slice(-120),last?.summary,last?.todos,last?.files,last?.steps.at(-1)?.id,last?.helpers]);
+          if(marker!==progress){progress=marker;changedAt=Date.now();told=false}
+          if(!repeated && last?.state==="running" && !this.request && !this.joining){
+            const tail=replies.slice(-5).flatMap(r=>r.steps.slice(-5)).slice(-5);
+            const signatures=tail.map(s=>JSON.stringify([s.source,s.tool,s.title,s.path,s.command]));
+            if(tail.length===5 && new Set(tail.map(s=>s.id)).size===5 && new Set(signatures).size===1){
+              repeated=true;
+              emit.notice(sent.id+":repeated","warning","发现连续 5 个重复步骤，可能没有取得进展。仍在等待，未自动取消或重试。");
+            }
+          }
+        }
+        const quiet = Date.now() - changedAt;
 
         const { request } = this;
         // Answered here, or in Gemini's window, where the answer is a message of its own.

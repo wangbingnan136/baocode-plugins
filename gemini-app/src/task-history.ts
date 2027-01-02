@@ -67,6 +67,12 @@ export function checkpointFiles(scope:TaskScope, chat:string, message:number, no
   } catch {return false}
 }
 
+export function turnIndexPath(ctx:TaskScope) {
+  if (ctx.persist===false || !ctx.sessionId || !ctx.host?.pluginDataDir) return;
+  const root=ctx.cwd ? realpathSync(ctx.cwd) : "";
+  return linkPath(ctx,digest(root,owner(ctx)))+".turns";
+}
+
 function linkPath(ctx: TaskScope, chat: string) {
   if (!CHAT_ID.test(chat)) throw Error("Invalid chat id");
   const dir = join(ctx.host.pluginDataDir, "task-handoffs");
@@ -204,7 +210,7 @@ export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => 
       chat = parent;
     }
   } catch (error) {
-    if ((ancestor || visit) && transientRead(error)) throw error;
+    if (transientRead(error)) throw error;
     // Only the verified part of the chain is available.
   }
   return { count };

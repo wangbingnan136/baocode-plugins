@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "bun:test";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KernelTask } from "@baocode/kernel-sdk";
@@ -347,6 +347,48 @@ test("workflow lists steps, stops on first failure, and never executes output as
   expect(failed).toContain("3");
   expect(await Bun.file(marker2).exists()).toBe(false);
   expect(approvals).toHaveLength(2);
+});
+
+test("workflow recovery verifies its plan and approvals across restart without repeating a completed side effect",async()=>{
+  const root=tempDir(),data=tempDir(), signal=new AbortController().signal;
+  const scope={cwd:root,sessionId:"a",host:{pluginDataDir:data,config:{localJobs:true}} as any};
+  const start=(allowed:boolean,ctx=scope)=>{
+    const instance=new Jobs({root,scope:ctx,publish:()=>{},approve:async()=>allowed});
+    instances.push(instance);
+    return instance;
+  };
+  const steps=[
+    [process.execPath,"-e",'require("fs").appendFileSync("counter","A")'],
+    [process.execPath,"-e",'const fs=require("fs");if(!fs.existsSync("ready"))process.exit(2);fs.appendFileSync("counter","B")'],
+    [process.execPath,"-e",'require("fs").appendFileSync("counter","C")'],
+  ];
+  const first=start(true);
+  const reply=await first.run("workflow "+json({steps}),signal);
+  const resume=idFrom(reply);
+  await first.dispose();
+  expect(readFileSync(join(root,"counter"),"utf8")).toBe("A");
+  writeFileSync(join(root,"ready"),"ok");
+  const command="workflow "+json({resume,steps});
+  await expect(start(true,{...scope,sessionId:"b"}).run(command,signal)).rejects.toThrow("断点");
+  await expect(start(true).run("workflow "+json({resume,steps:steps.slice(1)}),signal)).rejects.toThrow("断点");
+  expect(await start(false).run(command,signal)).toContain("未批准");
+  const continued=start(true);
+  expect(await continued.run("list",signal)).toContain(resume);
+  expect(await continued.run(command,signal)).toContain("续接");
+  await expect(continued.run(command,signal)).rejects.toThrow("完成");
+  expect(readFileSync(join(root,"counter"),"utf8")).toBe("ABC");
+});
+
+test("a workflow interrupted inside a step is not restarted from its last known success",async()=>{
+  const root=tempDir(),data=tempDir();
+  const scope={cwd:root,sessionId:"test",host:{pluginDataDir:data,config:{localJobs:true}} as any};
+  const worker=new Jobs({root,scope,approve:async()=>true,publish:()=>{}});
+  instances.push(worker);
+  const signal=new AbortController().signal;
+  const steps=[{argv:[process.execPath,"-e","setTimeout(()=>{},4000)"],timeoutMs:180}];
+  const resume=idFrom(await worker.run("workflow "+json({steps}),signal));
+  expect(await worker.run("status "+resume,signal)).toContain("结果未确认");
+  await expect(worker.run("workflow "+json({resume,steps}),signal)).rejects.toThrow("未确认");
 });
 
 test("workflow preapproval denial runs zero steps", async () => {

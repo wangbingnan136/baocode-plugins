@@ -142,6 +142,19 @@ test("a reply with a file action cannot masquerade as a plain handoff",async()=>
   expect((await check())?.note).toBeUndefined();
 });
 
+test("an unchanged store revision can answer context queries without scanning version rows",async()=>{
+  const {f,store,check}=fixture();
+  f.add("c_1",true,[[3,"abc"]]);
+  const versions=store.versions.bind(store);
+  let scans=0;
+  store.versions=id=>{scans++;return versions(id)};
+  await check("/context");await check("/context");
+  expect(scans).toBe(0);
+  f.add("c_1",false,[[3,"abc"],[32,2]]);
+  expect((await check("/context"))?.reply).toContain("2 tokens");
+  expect(scans).toBe(1);
+});
+
 test("manual and already prepared task summaries use only the latest pair even with auto enabled", async () => {
   const { f, store, check } = fixture();
   f.add("c_1", true, [[3, "测".repeat(256_000)]]);

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { saveWorkflow, workflows, type WorkflowMark } from "./task-record";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -706,6 +707,8 @@ export class Jobs {
       }
       case "status": {
         const id = singleToken(rest, "status <id>");
+        const mark=ID_RE.test(id)&&workflows(this.options.scope,id)[0];
+        if(mark)return this.workflowText(mark);
         const reminder = this.reminders.get(id) ?? this.firedReminders.get(id);
         if (reminder) return this.reminderText(reminder);
         if (!this.jobs.has(id) && ID_RE.test(id)) {
@@ -810,6 +813,12 @@ export class Jobs {
     }
   }
 
+  private workflowText(mark:WorkflowMark){
+    const state=mark.done===mark.total ? "已完成" : mark.state==="unknown"?"步骤结果未确认，禁止重放":
+      `可从第 ${mark.done+1} 步重新确认`;
+    return `工作流 ${mark.id} | ${mark.done}/${mark.total} 步退出码为 0 | ${state}`;
+  }
+
   private listText(): string {
     const jobs = [...this.jobs.values()].sort((a, b) => b.startedAt - a.startedAt);
     const lines = [`手动任务数: ${jobs.length}；正在占用并发名额: ${this.slotsUsed()} / ${MAX_CONCURRENT}（仅本实例手动 /jobs 创建的命令，不含 Gemini 原生任务）`];
@@ -821,7 +830,9 @@ export class Jobs {
     }
     const history=activities(this.options.scope).filter(e=>ID_RE.test(e.id)&&!this.jobs.has(e.id));
     lines.push(...history.map(activityText));
-    if (!history.length && jobs.length === 0 && this.reminders.size === 0) lines.push("（暂无任务）");
+    const plans=workflows(this.options.scope);
+    lines.push(...plans.map(mark=>this.workflowText(mark)));
+    if (!plans.length && !history.length && jobs.length === 0 && this.reminders.size === 0) lines.push("（暂无任务）");
     return lines.join("\n");
   }
 
@@ -899,11 +910,26 @@ export class Jobs {
       else throw new Error(`第 ${i + 1} 步格式无效，必须是 argv 数组或 {title, argv, cwd, timeoutMs} 对象。`);
     }
     const stepLines = specs.map((spec, i) => `步骤 ${i + 1}：${spec.label} | cwd=${spec.cwd} | timeoutMs=${spec.timeoutMs} | argv=${JSON.stringify(spec.argv)}`);
+    const scope=this.options.scope;
+    const plan=createHash("sha256").update(JSON.stringify([name,totalTimeout,specs])).digest("hex");
+    const resume=isPlainObject(raw)&&Object.hasOwn(raw,"resume");
+    const runId=resume ? raw.resume : shortId();
+    if(typeof runId!=="string" || !ID_RE.test(runId)) throw Error("工作流断点编号无效。");
+    let mark:WorkflowMark|undefined;
+    if(resume){
+      mark=workflows(scope,runId)[0];
+      if(!mark || mark.plan!==plan || mark.total!==specs.length)throw Error("工作流断点不属于当前会话或计划已变化。");
+      if(mark.state==="unknown") throw Error("上一步结果未确认，不能重放，请先检查原任务。");
+      if(mark.done===mark.total) throw Error("工作流已完成，未重复执行。");
+    }else if(scope?.sessionId && scope.persist!==false && scope.host.pluginDataDir){
+      mark={id:runId,plan,total:specs.length,done:0,state:"ready",rev:0};
+    }
     const approved = await this.askApproval(
-      `运行本机工作流（${specs.length} 步，串行执行，失败即停）`,
+      `${resume?"续接":"运行"}本机工作流（${specs.length} 步，串行执行，失败即停）`,
       [
         `工作流：${name}`,
         `工作区根目录：${this.root}`,
+        ...(resume?[`不重新运行前 ${mark!.done} 步。从第 ${mark!.done+1} 步开始。失败步骤可能已有副作用，请核实磁盘状态后再同意。`]:[]),
         `总时间预算：${totalTimeout} ms`,
         ...stepLines,
         "权限说明：各步骤以独立进程组运行，不经过 shell，最小环境变量（不含密钥），每步限时并限长保留尾部输出；某步非零退出、超时或被停止即中止后续步骤。前一步输出仅作数据展示，绝不会拼成下一步命令。",
@@ -915,12 +941,11 @@ export class Jobs {
 
     const release=await this.claim(signal);
     if(!release)return "项目正被其他任务占用，未启动工作流。";
-    try {return await this.executeWorkflow(specs,totalTimeout,stepLines,name,signal)}
+    try {return await this.executeWorkflow(specs,totalTimeout,stepLines,name,signal,runId,mark)}
     finally {release()}
   }
 
-  private async executeWorkflow(specs:JobSpec[],totalTimeout:number,stepLines:string[],name:string,signal:AbortSignal){
-    const runId = shortId();
+  private async executeWorkflow(specs:JobSpec[],totalTimeout:number,stepLines:string[],name:string,signal:AbortSignal,runId:string,mark?:WorkflowMark){
     const deadline = Date.now() + totalTimeout;
     const summary: string[] = [
       `工作流「${name}」（${runId}）步骤与权限清单：`,
@@ -928,7 +953,8 @@ export class Jobs {
       "",
       "执行记录：",
     ];
-    for (let i = 0; i < specs.length; i++) {
+    if(mark?.rev)summary.push("断点续接，跳过已确认退出码为 0 的前 "+mark.done+" 步。");
+    for (let i = mark?.done??0; i < specs.length; i++) {
       const spec = specs[i]!;
       this.assertOpen(signal);
       if (realpathSync(spec.cwd) !== spec.cwd) throw new Error(`第 ${i + 1} 步目录发生变化，工作流中止。`);
@@ -948,10 +974,19 @@ export class Jobs {
         return summary.join("\n");
       }
       const stepSpec: JobSpec = { ...spec, timeoutMs: Math.min(spec.timeoutMs, remaining) };
+      if(mark){
+        mark.state="unknown";
+        if(!saveWorkflow(this.options.scope!,mark))throw Error("工作流断点无法更新或已被其他实例接管，未启动下一步。");
+      }
       const job = this.newRecord(stepSpec, `工作流「${name}」第 ${i + 1}/${specs.length} 步：${spec.label}`);
       await this.launch(job, signal, true);
       if (!job.settled && job.spawned) await job.done;
       const ok = job.settled && job.reason === "exit" && job.code === 0 && !job.signal;
+      if(mark && job.reason==="exit" && job.code!==null && !job.signal){
+        mark.state=ok ? "ready":"failed";
+        if(ok)mark.done=i+1;
+        if(!saveWorkflow(this.options.scope!,mark))throw Error("步骤已运行，但无法记录结果，请核对原任务，不要重发。");
+      }
       summary.push([`\n[第 ${i + 1}/${specs.length} 步] ${job.id} · ${spec.label}`, this.statusText(job)].join("\n"));
       if (!ok) {
         summary.push(`\n工作流未全部完成：第 ${i + 1} 步失败（${this.reasonText(job)}），后续 ${specs.length - i - 1} 个步骤已取消且未执行。`);
