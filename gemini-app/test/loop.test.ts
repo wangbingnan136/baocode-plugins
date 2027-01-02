@@ -123,3 +123,195 @@ test("a reviewer with conflicting model labels cannot authorize a repair or vali
   expect(await reviewLoop(work)).toContain("未完成独立审查");
   expect(events).not.toContain("repair");
 });
+
+test("reviewers receive sanitized test evidence and still check concurrently", async () => {
+  let active = 0;
+  let peak = 0;
+  const seen: any[] = [];
+  const work: ReviewWork = {
+    signal: new AbortController().signal,
+    model: "Neon",
+    parallel: true,
+    question: "keep zero",
+    async snapshot() {
+      return [{ path: "src/a.ts", before: "old", after: "fixed" }];
+    },
+    current: () => true,
+    reviewer: () => ({
+      reported: "Neon",
+      async turn(prompt) {
+        const data = JSON.parse(prompt.split("\n\n").at(-1)!);
+        seen.push(data.test);
+        active++;
+        peak = Math.max(peak, active);
+        await Bun.sleep(20);
+        active--;
+        return { chat: crypto.randomUUID(), text: "OK" };
+      },
+    }),
+    async test() {
+      return {
+        exitCode: 0,
+        output: "passed\napi_key=supersecret\n/Users/alice/project/src/a.ts\n",
+        status: "passed",
+        source: "detected",
+        files: ["src/a.test.ts"],
+        timeoutMs: 120_000,
+      };
+    },
+    repair: async () => false,
+  };
+  const result = await reviewLoop(work);
+  expect(result).toContain("审查通过");
+  expect(peak).toBe(2);
+  expect(seen).toHaveLength(2);
+  for (const evidence of seen) {
+    expect(evidence).toMatchObject({ status: "passed", exitCode: 0, files: ["src/a.test.ts"], source: "detected" });
+    expect(evidence.output).not.toContain("supersecret");
+    expect(evidence.output).not.toContain("alice");
+  }
+});
+
+test("denied, timed-out, stale and incomplete reviewer runs report separately and never pass", async () => {
+  const denied = setup();
+  denied.work.test = async () => ({ status: "denied", exitCode: null, output: "测试未获授权，未运行。" });
+  denied.work.reviewer = () => ({ reported: "Neon", turn: async () => ({ chat: crypto.randomUUID(), text: "OK" }) });
+  const deniedResult = await reviewLoop(denied.work);
+  expect(deniedResult).toContain("批准");
+  expect(deniedResult).not.toContain("审查通过");
+
+  const timed = setup();
+  timed.work.test = async () => ({
+    status: "timeout",
+    exitCode: null,
+    signal: "SIGTERM",
+    timedOut: true,
+    output: "slow",
+    timeoutMs: 120_000,
+  });
+  timed.work.reviewer = () => ({ reported: "Neon", turn: async () => ({ chat: crypto.randomUUID(), text: "OK" }) });
+  const timedResult = await reviewLoop(timed.work);
+  expect(timedResult).toContain("超时");
+  expect(timedResult).toContain("未判定通过");
+
+  const stale = setup();
+  stale.work.test = async () => ({ exitCode: 0, output: "ok", dirty: true });
+  let reviewerCalls = 0;
+  stale.work.reviewer = () => ({
+    reported: "Neon",
+    turn: async () => {
+      reviewerCalls++;
+      return { chat: crypto.randomUUID(), text: "OK" };
+    },
+  });
+  const staleResult = await reviewLoop(stale.work);
+  expect(staleResult).toContain("过期");
+  expect(staleResult).not.toContain("审查通过");
+  expect(reviewerCalls).toBe(0);
+
+  const incomplete = setup();
+  incomplete.work.test = async () => ({ exitCode: 0, output: "ok" });
+  incomplete.work.reviewer = () => ({ reported: "Neon", turn: async () => null });
+  const incompleteResult = await reviewLoop(incomplete.work);
+  expect(incompleteResult).toContain("未完成独立审查");
+  expect(incompleteResult).not.toContain("审查通过");
+});
+
+test("passing tests and two OK reviewers cannot certify loosened test assertions", async () => {
+  for (const patch of [
+    { path: "test/a.test.ts", before: "expect(value()).toBe(1)\n", after: "expect(value()).toBeDefined()\n" },
+    { path: "test/a.test.ts", before: "expect(value()).toBe(1)\n", after: "expect(value()).toBe(2)\n" },
+  ]) {
+    const work: ReviewWork = {
+      signal: new AbortController().signal,
+      model: "Neon",
+      parallel: true,
+      question: "keep strict",
+      async snapshot() {
+        return [{ path: "src/a.ts", before: "return 1", after: "return 1" }, patch];
+      },
+      current: () => true,
+      reviewer: () => ({ reported: "Neon", turn: async () => ({ chat: crypto.randomUUID(), text: "OK" }) }),
+      test: async () => ({ exitCode: 0, output: "1 passing" }),
+      repair: async () => false,
+    };
+    const result = await reviewLoop(work);
+    expect(result).not.toContain("审查通过");
+    expect(result).toContain("断言");
+  }
+});
+
+test("a repair that widens the changed file set stops before re-testing or claiming success", async () => {
+  const events: string[] = [];
+  let phase = 0;
+  const work: ReviewWork = {
+    signal: new AbortController().signal,
+    model: "Neon",
+    parallel: true,
+    question: "fix",
+    async snapshot() {
+      phase++;
+      return phase === 1
+        ? [{ path: "a.ts", before: "old", after: "bug" }]
+        : [
+            { path: "a.ts", before: "old", after: "fixed" },
+            { path: "b.ts", before: "", after: "new" },
+          ];
+    },
+    current: () => true,
+    reviewer: () => ({
+      reported: "Neon",
+      async turn(prompt) {
+        const data = JSON.parse(prompt.split("\n\n").at(-1)!);
+        events.push("review");
+        return {
+          chat: crypto.randomUUID(),
+          text: data.changes.some((change: any) => change.path === "a.ts" && change.after === "fixed") ? "OK" : "FIX bug",
+        };
+      },
+    }),
+    async test() {
+      events.push("test");
+      return { exitCode: phase === 1 ? 1 : 0, output: "" };
+    },
+    async repair() {
+      events.push("repair");
+      return true;
+    },
+  };
+  const result = await reviewLoop(work);
+  expect(result).toContain("范围");
+  expect(result).not.toContain("复验通过");
+  expect(events.filter((event) => event === "test")).toHaveLength(1);
+});
+
+test("a file change after the test ran invalidates its result before reviewers see it", async () => {
+  let reviewerCalls = 0;
+  let current = true;
+  const work: ReviewWork = {
+    signal: new AbortController().signal,
+    model: "Neon",
+    parallel: true,
+    question: "keep zero",
+    async snapshot() {
+      return [{ path: "a.ts", before: "old", after: "fixed" }];
+    },
+    current: () => current,
+    reviewer: () => ({
+      reported: "Neon",
+      turn: async () => {
+        reviewerCalls++;
+        return { chat: crypto.randomUUID(), text: "OK" };
+      },
+    }),
+    async test() {
+      current = false;
+      return { exitCode: 0, output: "ok" };
+    },
+    repair: async () => false,
+  };
+  const result = await reviewLoop(work);
+  expect(result).toContain("未继续修复或判定通过");
+  expect(result).not.toContain("审查通过");
+  expect(reviewerCalls).toBe(0);
+});

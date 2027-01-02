@@ -1,0 +1,300 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { InteractionRequest } from "@baocode/kernel-sdk";
+import { TaskReview } from "../src/task-review";
+import { hostTools } from "../src/host-tools";
+import { reviewLoop } from "../src/loop";
+
+const temps: string[] = [];
+afterEach(() => {
+  while (temps.length) rmSync(temps.pop()!, { recursive: true, force: true });
+});
+
+function setup(config: Record<string, unknown> = {}, options: { tools?: string[]; timeoutMs?: number } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "task-review-")));
+  temps.push(root);
+  const changes: { onChange?: (path: string, before: string | undefined, after: string | undefined, named: boolean) => void } = {};
+  const requested: InteractionRequest[] = [];
+  const resolved: string[] = [];
+  const answered = new Set<string>();
+  const controller = new AbortController();
+  const ctx: any = {
+    cwd: root,
+    host: { config },
+    settings: {},
+    workspace: options.tools ? { tools: options.tools } : {},
+    emit: {
+      interactionRequested(request: InteractionRequest) {
+        requested.push(request);
+      },
+      interactionResolved(id: string) {
+        resolved.push(id);
+      },
+    },
+  };
+  const review = new TaskReview(ctx, controller.signal, changes as any, options.timeoutMs);
+  const change = (rel: string, before: string | undefined, after: string | undefined, named = true) => {
+    if (after !== undefined) {
+      const path = join(root, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, after);
+    }
+    changes.onChange?.(join(root, rel), before, after, named);
+  };
+  const answerNext = async (allow = true) => {
+    for (let i = 0; i < 600; i++) {
+      const request = requested.find((each) => !answered.has(each.id));
+      if (request) {
+        answered.add(request.id);
+        return review.answer(request.id, allow);
+      }
+      await Bun.sleep(5);
+    }
+    throw new Error("no approval request appeared");
+  };
+  return { root, requested, resolved, controller, ctx, review, change, answerNext };
+}
+
+test("a red project is repaired once, verified green and kept separate from an interrupted MCP operation",async()=>{
+  const f=setup({testArgv:JSON.stringify([process.execPath,"check.js"]),hostTools:true});
+  writeFileSync(join(f.root,"check.js"),'process.exit(require("./sum.js")(7,5)===12?0:1)');
+  const bad="module.exports=(a,b)=>a-b\n";
+  const good="module.exports=(a,b)=>a+b\n";
+  f.change("sum.js","module.exports=()=>0\n",bad);
+  let repairs=0, attempts=0;
+  const exits:(number|null|undefined)[]=[];
+  const approvals=setInterval(()=>{
+    const current=f.requested.find(r=>!f.resolved.includes(r.id));
+    if(current)f.review.answer(current.id,true);
+  },10);
+  try{
+    const check=f.review.testRunner()!;
+    const report=await reviewLoop({
+      question:"fix addition",signal:f.controller.signal,model:"Neon",parallel:false,
+      current:()=>f.review.current(), snapshot:()=>f.review.snapshot(),
+      reviewer:()=>({reported:"Neon",turn:async()=>({chat:crypto.randomUUID(),text:"OK"})}),
+      test:async()=>{const result=await check();exits.push(result.exitCode);return result},
+      repair:async()=>{repairs++;f.change("sum.js",bad,good);return true},
+    });
+    expect(report).toContain("复验通过");
+    expect(exits).toEqual([1,0]);
+    expect(repairs).toBe(1);
+    Object.assign(f.ctx,{sdkServers:["lab"],instanceId:crypto.randomUUID()});
+    f.ctx.host.mcpCall=async(_:string,m:any)=>{
+      if (m.method==="tools/call"){attempts++;throw Error("disconnected")}
+      return {id:m.id,result:m.method==="tools/list"?{tools:[{name:"challenge"}]}:{protocolVersion:"2025-06-18",capabilities:{tools:{}}}};
+    };
+    await expect(hostTools(f.ctx,"call lab challenge {}",f.controller.signal,async()=>true)).rejects.toThrow("结果未确认");
+    expect(attempts).toBe(1);
+    expect(readFileSync(join(f.root,"sum.js"),"utf8")).toBe(good);
+    writeFileSync(join(f.root,"sum.js"),bad);
+    expect(f.review.current()).toBe(false);
+  } finally {clearInterval(approvals)}
+});
+
+test("only named text changes can be shared after explicit approval, and external edits stop review", async () => {
+  const f = setup();
+  f.change("src/a.ts", "", "one\n");
+  expect(f.review.changed).toBe(true);
+  expect(f.review.current()).toBe(true);
+
+  const snap = f.review.snapshot();
+  await f.answerNext(true);
+  expect(await snap).toEqual([{ path: "src/a.ts", before: "", after: "one\n" }]);
+  expect(f.requested[0]).toMatchObject({
+    type: "approval",
+    toolName: "L3",
+    preview: { type: "diff", path: join(f.root, "src/a.ts") },
+  });
+  expect(f.resolved).toHaveLength(1);
+
+  writeFileSync(join(f.root, "src/a.ts"), "changed by someone else\n");
+  expect(f.review.current()).toBe(false);
+  expect(await f.review.snapshot()).toEqual([]);
+
+  const denied = setup();
+  denied.change("a.ts", "", "x\n");
+  const pending = denied.review.snapshot();
+  await denied.answerNext(false);
+  expect(await pending).toEqual([]);
+
+  const noRead = setup({}, { tools: ["Bash"] });
+  noRead.change("a.ts", "", "x\n");
+  expect(await noRead.review.snapshot()).toEqual([]);
+  expect(noRead.requested).toEqual([]);
+});
+
+test("preset tests show directory, arguments, timeout and redacted summary, and require one-time approval", async () => {
+  const f = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });
+  f.change("src/a.ts", "", "x\n");
+  writeFileSync(
+    join(f.root, "check.js"),
+    'console.log("all good"); console.log("api_key=supersecret"); console.log("/Users/alice/private");',
+  );
+  const runner = f.review.testRunner()!;
+  const first = runner();
+  await f.answerNext(true);
+  const result = await first;
+  expect(result.exitCode).toBe(0);
+  expect(result.status).toBe("passed");
+  expect(result.output).not.toContain("supersecret");
+  expect(result.output).not.toContain("alice");
+  const request = f.requested.at(-1)!;
+  expect(request.type).toBe("approval");
+  if (request.type === "approval") {
+    expect(request.preview?.type).toBe("command");
+    const text = JSON.stringify(request.preview);
+    expect(text).toContain(f.root);
+    expect(text).toContain("check.js");
+    expect(text).toContain("120");
+    expect(text).toContain("脱敏");
+  }
+
+  const second = runner();
+  expect(f.requested).toHaveLength(1);
+  await f.answerNext(true);
+  expect((await second).exitCode).toBe(0);
+  expect(f.requested).toHaveLength(2);
+
+  const third = runner();
+  await f.answerNext(false);
+  const denied = await third;
+  expect(denied.status).toBe("denied");
+  expect(denied.output).toContain("未获");
+});
+
+test("files changed during approval or written by the test make the result stale instead of passing", async () => {
+  const approval = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });
+  approval.change("src/a.ts", "", "x\n");
+  writeFileSync(join(approval.root, "check.js"), 'import { writeFileSync } from "node:fs"; writeFileSync("artifact.txt", "made");');
+  const pending = approval.review.testRunner()!();
+  await approval.answerNext(true);
+  const afterRun = await pending;
+  expect(afterRun.exitCode).toBe(0);
+  expect(afterRun.dirty).toBe(true);
+  expect(afterRun.status).toBe("stale");
+
+  const stale = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });
+  stale.change("src/a.ts", "", "x\n");
+  writeFileSync(join(stale.root, "check.js"), 'import { writeFileSync } from "node:fs"; writeFileSync("ran.txt", "yes");');
+  const waiting = stale.review.testRunner()!();
+  writeFileSync(join(stale.root, "src/a.ts"), "changed while waiting\n");
+  await stale.answerNext(true);
+  const stopped = await waiting;
+  expect(stopped.dirty).toBe(true);
+  expect(stopped.status).toBe("stale");
+  expect(existsSync(join(stale.root, "ran.txt"))).toBe(false);
+});
+
+test("without a preset only change-relevant tests are offered and unrelated projects skip tests", async () => {
+  const f = setup();
+  writeFileSync(join(f.root, "package.json"), JSON.stringify({ name: "demo", devDependencies: { vitest: "^2.0.0" } }));
+  mkdirSync(join(f.root, "node_modules/.bin"), { recursive: true });
+  writeFileSync(join(f.root, "node_modules/.bin/vitest"), "#!/bin/sh\necho vitest-ran\n", { mode: 0o755 });
+  f.change("src/math.ts", "", "export const add = (a, b) => a + b;\n");
+  writeFileSync(join(f.root, "src/math.test.ts"), 'import { test } from "vitest"; test("x", () => {});\n');
+  mkdirSync(join(f.root, "test"), { recursive: true });
+  writeFileSync(join(f.root, "test/unrelated.test.ts"), 'import { test } from "vitest"; test("y", () => {});\n');
+
+  const runner = f.review.testRunner();
+  expect(runner).toBeDefined();
+  const pending = runner!();
+  await f.answerNext(true);
+  const request = f.requested[0]!;
+  if (request.type === "approval") {
+    expect(request.preview?.type).toBe("command");
+    const text = JSON.stringify(request.preview);
+    expect(text).toContain("vitest");
+    expect(text).toContain("src/math.test.ts");
+    expect(text).not.toContain("unrelated");
+  }
+  const result = await pending;
+  expect(result.source).toBe("detected");
+  expect(result.exitCode).toBe(0);
+  expect(result.output).toContain("vitest-ran");
+
+  const unrelated = setup();
+  writeFileSync(join(unrelated.root, "bunfig.toml"), "[test]\n");
+  unrelated.change("README.md", "", "# hi\n");
+  mkdirSync(join(unrelated.root, "test"), { recursive: true });
+  writeFileSync(join(unrelated.root, "test/unrelated.test.ts"), 'import { test } from "bun:test"; test("x", () => {});\n');
+  expect(unrelated.review.testRunner()).toBeUndefined();
+
+  const noBash = setup({}, { tools: ["Read"] });
+  noBash.change("src/a.ts", "", "x\n");
+  expect(noBash.review.testRunner()).toBeUndefined();
+});
+
+test("a timed-out test kills its child processes and reports timeout", async () => {
+  const f = setup({ testArgv: JSON.stringify([process.execPath, "hang.js"]) }, { timeoutMs: 250 });
+  f.change("src/a.ts", "", "x\n");
+  writeFileSync(
+    join(f.root, "hang.js"),
+    [
+      'import { writeFileSync } from "node:fs";',
+      'const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"]);',
+      'writeFileSync("child.pid", String(child.pid));',
+      "setTimeout(() => {}, 60000);",
+    ].join("\n"),
+  );
+  const pending = f.review.testRunner()!();
+  await f.answerNext(true);
+  const result = await pending;
+  expect(result.timedOut).toBe(true);
+  expect(result.status).toBe("timeout");
+  const child = Number(readFileSync(join(f.root, "child.pid"), "utf8"));
+  let alive = true;
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(child, 0);
+      await Bun.sleep(25);
+    } catch {
+      alive = false;
+      break;
+    }
+  }
+  expect(alive).toBe(false);
+}, 10_000);
+
+test("a repair that touches another file cannot be reviewed again", async () => {
+  const f = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });
+  f.change("src/a.ts", "", "one\n");
+  writeFileSync(join(f.root, "check.js"), "process.exit(1);");
+  const approved = f.review.approveRepair(JSON.stringify({ findings: ["bad"], failedTest: "fail" }));
+  await f.answerNext(true);
+  expect(await approved).toContain("src/a.ts");
+
+  f.change("src/b.ts", "", "two\n");
+  expect(f.review.current()).toBe(false);
+  expect(await f.review.snapshot()).toEqual([]);
+});
+
+test("concurrent test requests are approved one at a time and never overlap", async () => {
+  const f = setup({ testArgv: JSON.stringify([process.execPath, "check.js"]) });
+  f.change("src/a.ts", "", "x\n");
+  writeFileSync(
+    join(f.root, "check.js"),
+    [
+      'const fs = require("node:fs");',
+      'fs.appendFileSync("runs.log", "start\\n");',
+      'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);',
+      'fs.appendFileSync("runs.log", "end\\n");',
+    ].join("\n"),
+  );
+  const runner = f.review.testRunner()!;
+  const first = runner();
+  const second = runner();
+  for (let i = 0; i < 100 && f.requested.length < 1; i++) await Bun.sleep(5);
+  expect(f.requested).toHaveLength(1);
+  await f.answerNext(true);
+  for (let i = 0; i < 200 && f.requested.length < 2; i++) await Bun.sleep(5);
+  expect(f.requested).toHaveLength(2);
+  await f.answerNext(true);
+  const [a, b] = await Promise.all([first, second]);
+  expect(a.exitCode).toBe(0);
+  expect(b.exitCode).toBe(0);
+  const lines = readFileSync(join(f.root, "runs.log"), "utf8").trim().split("\n");
+  expect(lines).toEqual(["start", "end", "start", "end"]);
+});

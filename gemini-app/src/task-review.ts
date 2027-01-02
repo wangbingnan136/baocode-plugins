@@ -1,10 +1,18 @@
 import type { ApprovalPreview, KernelSessionContext } from "@baocode/kernel-sdk";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { stretch, type Changes } from "./changes";
 import { checkedRun, type Patch, type TestResult } from "./loop";
+import {
+  approvalForTest,
+  detectTestPlan,
+  parseTestPreset,
+  runTestPlan,
+  TEST_TIMEOUT_MS,
+  withProjectTestLock,
+  type TestPlan,
+} from "./task-test";
 
 function unchanged(root: string, file: Patch) {
   const unsafe = /^[.~-]|[\x00-\x1f\\:]|[\u202a-\u202e\u2066-\u2069]|^(?:node_modules|credentials|secrets?|id_(?:rsa|ed25519))(?:[._-]|$)|\.(pem|key|p12|pfx|kdbx)$/i;
@@ -15,26 +23,22 @@ function unchanged(root: string, file: Patch) {
   return stat.isFile() && stat.nlink === 1 && stat.size <= 48_000 && readFileSync(path, "utf8") === file.after;
 }
 
-function testProject(args: string[], cwd: string, signal: AbortSignal): Promise<TestResult> {
-  return new Promise(resolve => {
-    execFile(args[0]!, args.slice(1), {
-      cwd, signal, timeout: 120_000, maxBuffer: 128_000, encoding: "utf8",
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG, TMPDIR: process.env.TMPDIR },
-    }, (error, stdout, stderr) => resolve({
-      exitCode: !error ? 0 : typeof error.code === "number" ? error.code : null,
-      signal: error?.signal, output: (stdout + stderr).slice(-2000),
-    }));
-  });
-}
-
 /** Only named text edits from this task are eligible. Never upload a workspace scan. */
 export class TaskReview {
   private readonly files = new Map<string, Patch>();
   private incomplete = false;
   private repairing = false;
   private pending?: { id: string; finish: (allow: boolean) => void };
-  constructor(private ctx: KernelSessionContext, private signal: AbortSignal, changes: Changes) {
-    changes.onChange = (file,before,after,named) => {
+  private approvals: Promise<void> = Promise.resolve();
+  constructor(
+    private ctx: KernelSessionContext,
+    private signal: AbortSignal,
+    changes: Changes,
+    private readonly timeoutMs = TEST_TIMEOUT_MS,
+  ) {
+    const previous = changes.onChange;
+    changes.onChange = (file, before, after, named) => {
+      previous?.(file, before, after, named);
       const name = relative(ctx.cwd!,file);
       const first = this.files.get(name);
       if (!named || (this.repairing && !first) || before === undefined || after === undefined || after.length > 48000 || before.length > 48000 ||
@@ -55,22 +59,32 @@ export class TaskReview {
   }
 
   private ask(title: string, preview: ApprovalPreview) {
+    const wait = this.approvals.then(() => this.askNow(title, preview));
+    this.approvals = wait.then(() => {}, () => {});
+    return wait;
+  }
+
+  private askNow(title: string, preview: ApprovalPreview) {
     const { signal, ctx: { emit } } = this;
     signal.throwIfAborted();
-    return new Promise<boolean>(resolve => {
+    return new Promise<boolean>(resolvePromise => {
       const id = randomUUID();
+      let done = false;
       const cancel = () => finish(false);
       const timer = setTimeout(cancel, 300_000);
       const finish = (allow: boolean) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
         signal.removeEventListener("abort", cancel);
-        this.pending = undefined;
+        if (this.pending?.id === id) this.pending = undefined;
         emit.interactionResolved(id);
-        resolve(allow && !signal.aborted);
+        resolvePromise(allow && !signal.aborted);
       };
       this.pending = { id, finish };
       signal.addEventListener("abort", cancel, { once:true });
       emit.interactionRequested({ id, type:"approval", toolName:"L3", title, preview });
+      if (signal.aborted) cancel();
     });
   }
 
@@ -86,6 +100,10 @@ export class TaskReview {
     } catch { return false; }
   }
 
+  private changedFiles() {
+    return [...this.files.values()].filter(file => file.before !== file.after).map(file => file.path);
+  }
+
   async snapshot(): Promise<Patch[]> {
     if (!this.permits("Read") || !this.current()) return [];
     const out: Patch[]=[];
@@ -97,24 +115,74 @@ export class TaskReview {
         type:"diff",path:resolve(this.ctx.cwd!,file.path),
         lines:[...lines(patch.before,"removed"),...lines(patch.after,"added")],
       })) return [];
+      if (!this.current()) return [];
       out.push(patch);
     }
     return out;
   }
 
   testRunner() {
-    const preset=this.ctx.host.config?.testArgv;
-    if (!this.permits("Bash") || typeof preset !== "string" || !preset.trim()) return;
-    let args: string[];
-    try {
-      args = JSON.parse(preset);
-      if (!Array.isArray(args) || !args.every(v => typeof v === "string" && !/[\x00-\x1f]/.test(v)) || !args[0]?.trim()) throw Error();
-    } catch { throw new Error("L3 测试命令需要非空字符串数组。"); }
-    return async () => {
-      if (!await this.ask("在项目中运行预设测试，失败摘要会发给主会话",{
-        type:"command",command:JSON.stringify(args),description:this.ctx.cwd,
-      }) || !this.current()) throw new Error("测试未获准或文件已变更");
-      return checkedRun(this.ctx.cwd!, () => testProject(args,this.ctx.cwd!,this.signal));
+    if (!this.permits("Bash") || this.ctx.permissionMode === "plan" || this.ctx.settings?.mode === "plan" || !this.ctx.cwd) return;
+    const preset = parseTestPreset(this.ctx.host.config?.testArgv);
+    if (!this.current()) return;
+    const initial = detectTestPlan(this.ctx.cwd, this.changedFiles(), preset, this.timeoutMs);
+    if (!initial) return;
+    const withPlan = (plan: TestPlan, result: TestResult): TestResult => ({
+      ...result,
+      source: plan.source,
+      files: plan.files,
+      argv: plan.argv,
+      cwd: plan.cwd,
+      timeoutMs: plan.timeoutMs,
+    });
+    return async (): Promise<TestResult> => {
+      this.signal.throwIfAborted();
+      if (!this.current()) {
+        return withPlan(initial, { status: "stale", exitCode: null, output: "文件在测试前发生变化。", dirty: true });
+      }
+      const plan = detectTestPlan(this.ctx.cwd!, this.changedFiles(), preset, this.timeoutMs);
+      if (!plan) {
+        return withPlan(initial, { status: "not_run", exitCode: null, output: "未检测到与本轮改动明确相关的可验证测试，未运行测试。" });
+      }
+      const view = approvalForTest(plan);
+      const approved = await this.ask(view.title, { type: "command", command: view.command, description: view.description });
+      this.signal.throwIfAborted();
+      if (!approved) {
+        return withPlan(plan, {
+          status: this.signal.aborted ? "cancelled" : "denied",
+          exitCode: null,
+          output: "测试未获批准，未运行。",
+          aborted: this.signal.aborted,
+        });
+      }
+      if (!this.current()) {
+        return withPlan(plan, { status: "stale", exitCode: null, output: "文件在测试前发生变化。", dirty: true });
+      }
+      return await withProjectTestLock(plan.cwd, this.signal, async () => {
+        this.signal.throwIfAborted();
+        if (!this.current()) {
+          return withPlan(plan, { status: "stale", exitCode: null, output: "文件在执行前发生变化。", dirty: true });
+        }
+        try {
+          const raw = await checkedRun(plan.cwd, async () => {
+            try {
+              return await runTestPlan(plan, this.signal);
+            } catch (error) {
+              return { status: "error" as const, exitCode: null, output: error instanceof Error ? error.message : String(error) };
+            }
+          });
+          const dirty = raw.dirty === true || !this.current();
+          const status = raw.aborted ? "cancelled" : raw.timedOut ? "timeout" : dirty ? "stale" : raw.status;
+          return withPlan(plan, { ...raw, dirty, status });
+        } catch (error) {
+          return withPlan(plan, {
+            status: "error",
+            exitCode: null,
+            output: error instanceof Error ? error.message : String(error),
+            dirty: true,
+          });
+        }
+      });
     };
   }
 
