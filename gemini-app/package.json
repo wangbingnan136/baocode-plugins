@@ -80,8 +80,8 @@
         "type": "boolean", "default": false,
         "title": { "zh": "L3 双人代码审查（实验）", "en": "L3 parallel code review (experimental)" },
         "description": {
-          "zh": "两个独立任务分别检查需求与回归，依次发题、同时等待。每轮多用一次额度，可能因窗口忙而未完成。",
-          "en": "Queue two independent tasks for correctness and regression checks. Costs an extra call per round and requires a free window."
+          "zh": "两个独立任务分别检查需求与回归。短材料同时等待，长材料逐人分段复核，每段单独使用 App 额度。窗口忙时可能无法完成。",
+          "en": "Two independent tasks check requirements and regressions. For large reviews each reviewer receives consecutive parts, each using App quota. A free window is required."
         }
       },
       "compactReview": {
