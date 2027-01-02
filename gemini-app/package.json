@@ -13,7 +13,8 @@
     "helper",
     "icon.svg",
     "LICENSE-icon",
-    "README.md"
+    "README.md",
+    "TASK-VERIFICATION.md"
   ],
   "peerDependencies": {
     "@baocode/kernel-sdk": "^0.1.0"
