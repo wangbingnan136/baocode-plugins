@@ -103,7 +103,7 @@ export async function projectMcpHome(
     await mkdir(path.join(dir, "config"));
     for (const [sub, skip] of [["", "config"], ["config", "mcp_config.json"]]) {
       for (const item of await readdir(path.join(addons, sub), { withFileTypes: true })) {
-        if (item.name === skip) continue;
+        if (item.name === skip || (dataDir && !sub && item.name === "antigravity-cli")) continue;
         const src = path.join(addons, sub, item.name);
         const dst = path.join(dir, sub, item.name);
         if (process.platform === "win32" && !item.isDirectory()) await link(src, dst);
@@ -145,7 +145,7 @@ export async function switchAgyMcpServer({ file, key, projectDisabled }: AgyMcpS
  * Calls the service the agy process `pid` keeps on this machine for its own
  * web page, whose way in it leaves in `daemon/`, for the user alone to read.
  */
-export async function askAgy(dataDir: string, pid: number, method: string, body: object = {}): Promise<Record<string, any>> {
+export async function askAgy(dataDir: string, pid: number, method: string, body: object = {}, timeoutMs = 20_000): Promise<Record<string, any>> {
   const dir = path.join(dataDir, "daemon");
   const entry = namesIn(dir)
     .map((name) => {
@@ -161,7 +161,7 @@ export async function askAgy(dataDir: string, pid: number, method: string, body:
     method: "POST",
     headers: { "content-type": "application/json", "connect-protocol-version": "1", "x-codeium-csrf-token": entry.csrfToken },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const answer = (await response.json()) as Record<string, any>;
   if (!response.ok) throw new Error(String(answer.message ?? response.status).replace(/ \(error ID: \w+\)$/, ""));

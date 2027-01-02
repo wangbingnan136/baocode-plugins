@@ -17,6 +17,19 @@ const settings = () => JSON.parse(readFileSync(at("config", "mcp_config.json"), 
 beforeEach(() => (dir = mkdtempSync(path.join(tmpdir(), "agy-mcp-"))));
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+test("an existing agy home with its own CLI data still gets an isolated Linux MCP directory", async () => {
+  const home = at("studio");
+  const data = path.join(home, "antigravity-cli");
+  write(path.join(home, "config", "mcp_config.json"), "{}");
+  write(path.join(data, "settings.json"), "{}");
+  write(path.join(data, "mcp", "private", "tool.json"), "{}");
+  write(at("project", ".agents", "mcp_config.json"), JSON.stringify({mcpServers: {fixture: {command: "fixture"}}}));
+  const view = await projectMcpHome(home, at("project"), ["fixture"], data);
+  expect(view).toBeTruthy();
+  expect(readFileSync(path.join(view!, "antigravity-cli", "settings.json"), "utf8")).toBe("{}");
+  expect(() => readFileSync(path.join(view!, "antigravity-cli", "mcp", "private", "tool.json"))).toThrow();
+});
+
 test("lists those of its settings, its plugins and the project, with the tools agy wrote down", async () => {
   expect(servers()).toEqual([]);
   write(at("config", "mcp_config.json"), JSON.stringify({ theirs: 1, mcpServers: { web: { serverUrl: "https://example.com/mcp" }, here: { disabled: true } } }));

@@ -3,6 +3,11 @@
   "private": true,
   "license": "GPL-3.0-only",
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "pack:agy": "bun run test-support/pack-agy.ts",
+    "check:studio": "bun test ai-studio/test catalog.test.ts && bun test smoke.test.ts -t 'ai-studio|antigravity'",
+    "check:agy": "bun test antigravity/test/transport.test.ts antigravity/test/runtime.test.ts antigravity/test/mcp_servers.test.ts antigravity/test/addons.test.ts antigravity/test/context.test.ts antigravity/test/media.test.ts antigravity/test/swarm_and_translator.test.ts antigravity/test/tasks.test.ts antigravity/test/stall_resilience.test.ts",
+    "test:studio": "bun run ai-studio/test/real-agy.ts",
+    "compare:neon": "bun run ai-studio/test/neon-live.ts"
   }
 }

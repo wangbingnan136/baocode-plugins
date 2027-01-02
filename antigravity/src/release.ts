@@ -1523,6 +1523,7 @@ async function runVersionCommand(
 
 export interface ManagedAgyOptions {
   platform?: string;
+  home?: string;
   /** Override candidate paths for system-installed `antigravity`/`agy` (tests). */
   systemCandidates?: (environment: Record<string, string>) => string[];
 }
@@ -1543,6 +1544,7 @@ function isSafeVersionSegment(version: string): boolean {
  */
 export class ManagedAgy {
   readonly root: string;
+  readonly home: string;
   readonly platform: string;
   private readonly systemCandidatesOverride?: (
     environment: Record<string, string>,
@@ -1552,12 +1554,9 @@ export class ManagedAgy {
 
   constructor(root: string, options?: ManagedAgyOptions) {
     this.root = root;
+    this.home = options?.home ?? path.join(root, "home");
     this.platform = options?.platform ?? process.platform;
     this.systemCandidatesOverride = options?.systemCandidates;
-  }
-
-  get home(): string {
-    return path.join(this.root, "home");
   }
 
   get binDir(): string {

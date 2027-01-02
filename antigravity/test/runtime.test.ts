@@ -287,7 +287,7 @@ describe("package.json manifest", () => {
       readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"),
     ) as Record<string, unknown>;
     expect(pkg.name).toBe("@baocode/kernel-antigravity");
-    expect(pkg.version).toBe("0.1.17");
+    expect(pkg.version).toBe("0.1.18");
     expect(pkg.type).toBe("module");
     expect(pkg.license).toBe("GPL-3.0-only");
     expect(pkg.main).toBe("./src/index.ts");
@@ -2239,6 +2239,37 @@ describe("AgyRuntimeManager", () => {
       await runtime.stopAll();
     } finally {
       server.close();
+    }
+  });
+
+  test("shutting down during pre-launch setup cannot leave a process waiting for initialize", async () => {
+    const dir = makeTempDir();
+    const homeDir = path.join(dir,"home"), dataDir = path.join(dir,"data");
+    mkdirSync(homeDir); mkdirSync(dataDir);
+    const fake = path.join(dir,"slow-acp");
+    writeExecutable(fake, `#!${process.execPath}\nfor await (const line of console) await Bun.sleep(2_000);\n`);
+    const runtime = new AgyRuntimeManager(createMockHost({homeDir,dataDir}).ctx, {
+      binaryPath:fake, autoWarm:false, adoptLegacy:false, waitMs:2000, probeCredential:async()=>null,
+    });
+    const preparing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const launch = runtime["launch"].bind(runtime);
+    runtime["launch"] = async (...args) => {
+      preparing.resolve();
+      await release.promise;
+      return launch(...args);
+    };
+    const warming = runtime.warmAndWait();
+    try {
+      await preparing.promise;
+      await runtime.stopAll();
+      release.resolve();
+      const stopped = await Promise.race([warming.then(()=>true), Bun.sleep(700).then(()=>false)]);
+      expect(stopped).toBe(true);
+      expect(runtime.liveCount).toBe(0);
+    } finally {
+      release.resolve();
+      await runtime.stopAll();
+      await warming;
     }
   });
 

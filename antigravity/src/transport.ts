@@ -543,6 +543,15 @@ function failureSaid(text: string | null): Error | null {
     : new AcpError(ACP_INTERNAL_ERROR, said);
 }
 
+function incompleteTurn(reason: unknown, locale = "en"): string | null {
+  if (reason !== "max_tokens" && reason !== "max_turn_requests" && reason !== "refusal") return null;
+  return resolveLocalized({
+    en: `agy stopped before completing the task (${reason}). Check the partial result before continuing.`,
+    zh: `agy 提前停止（${reason}），任务尚未完成。继续前请核对已经完成的步骤。`,
+    vi: `agy đã dừng giữa chừng (${reason}). Hãy kiểm tra kết quả trước khi tiếp tục.`,
+  }, locale);
+}
+
 function saidError(message: string, data: unknown): string {
   if (typeof data === "string" && data.length > 0) {
     return `${message}: ${data}`;
@@ -569,37 +578,16 @@ function cutChars(text: string, most: number): string {
   return text.length <= most ? text : `${text.slice(0, most)}…`;
 }
 
-function runeUtf8Bytes(cp: number): number {
-  if (cp <= 0x7f) return 1;
-  if (cp <= 0x7ff) return 2;
-  if (cp <= 0xffff) return 3;
-  return 4;
-}
-
 function cutUtf8(text: string, maxBytes: number, keepTail = false): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  if (maxBytes <= 0) return "";
+  if (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes) return text;
   const limit = maxBytes - 3; // '…' is 3 UTF-8 bytes.
   if (limit <= 0) return "";
-  const runes = Array.from(text);
-  let used = 0;
-  if (keepTail) {
-    let start = runes.length;
-    for (let i = runes.length - 1; i >= 0; i--) {
-      const b = runeUtf8Bytes(runes[i].codePointAt(0)!);
-      if (used + b > limit) break;
-      used += b;
-      start = i;
-    }
-    return `…${runes.slice(start).join("")}`;
-  }
-  let end = 0;
-  for (let i = 0; i < runes.length; i++) {
-    const b = runeUtf8Bytes(runes[i].codePointAt(0)!);
-    if (used + b > limit) break;
-    used += b;
-    end = i + 1;
-  }
-  return `${runes.slice(0, end).join("")}…`;
+  // Encode only the end we will use, even for a multi-megabyte paste.
+  const bytes = Buffer.from(keepTail ? text.slice(-maxBytes) : text.slice(0, maxBytes));
+  let at = keepTail ? bytes.length - limit : limit;
+  while ((bytes[at] & 0xc0) === 0x80) at += keepTail ? 1 : -1;
+  return keepTail ? "…" + bytes.toString("utf8", at) : bytes.toString("utf8", 0, at) + "…";
 }
 
 function unseenEntries(
@@ -706,7 +694,7 @@ export function slimMessages(
       if (!isRecord(block)) continue;
       if (block.type === "text") {
         const text = withoutReminders(String(block.text ?? ""));
-        if (text.length > 0) texts.push(cutChars(text, MAX_HANDOFF_TEXT));
+        if (text.length > 0) texts.push(text);
       } else if (block.type === "image") {
         texts.push("[image]");
       } else if (block.type === "tool_use") {
@@ -730,8 +718,9 @@ export function slimMessages(
         last.text = [...prev, ...texts].join("\n\n");
       }
       if (tools.length > 0) {
-        const prev = Array.isArray(last.tools) ? last.tools : [];
-        last.tools = [...prev, ...tools];
+        if (Array.isArray(last.tools)) {
+          for (const tool of tools) last.tools.push(tool);
+        } else last.tools = tools;
       }
       continue;
     }
@@ -750,7 +739,7 @@ function encodedBytes(message: Record<string, unknown>): number {
 function compactTools(message: Record<string, unknown>): Record<string, unknown> {
   const tools = message.tools;
   if (!Array.isArray(tools) || tools.length === 0) return message;
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const tool of tools) {
     if (isRecord(tool)) {
       const name = String(tool.name ?? "tool");
@@ -771,10 +760,12 @@ function fitSingleMessage(
   keepTail = false,
 ): Record<string, unknown> {
   let candidate = message;
-  if (encodedBytes(candidate) <= maxBytes) return candidate;
+  if ((typeof candidate.text !== "string" || candidate.text.length <= maxBytes) &&
+      encodedBytes(candidate) <= maxBytes) return candidate;
   candidate = compactTools(candidate);
-  if (encodedBytes(candidate) <= maxBytes) return candidate;
   const text = candidate.text;
+  if (candidate !== message && (typeof text !== "string" || text.length <= maxBytes) &&
+      encodedBytes(candidate) <= maxBytes) return candidate;
   if (typeof text !== "string" || text.length === 0) {
     return { role: candidate.role };
   }
@@ -784,26 +775,29 @@ function fitSingleMessage(
   }
   const available = maxBytes - encodedBytes({ ...shell, text: "" });
   if (available <= 8) return { role: candidate.role };
-  const truncated = cutUtf8(text, available, keepTail);
-  const result = { ...shell, text: truncated };
+  const fit = (room: number) => {
+    if (candidate.role === "assistant") return cutUtf8(text, room, keepTail);
+    // A long instruction or checkpoint often ends with a correction or a remaining task.
+    const half = Math.trunc(room / 2);
+    return cutUtf8(text, half) + cutUtf8(text, room - half, true);
+  };
+  const result = { ...shell, text: fit(available) };
   if (encodedBytes(result) <= maxBytes) return result;
-  const runes = Array.from(text);
+  // Newlines, quotes and control characters can expand when encoded as JSON.
   let lo = 0;
-  let hi = runes.length;
-  let best = "";
+  let hi = available - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const slice = keepTail
-      ? `…${runes.slice(runes.length - mid).join("")}`
-      : `${runes.slice(0, mid).join("")}…`;
+    const slice = fit(mid);
     if (encodedBytes({ ...shell, text: slice }) <= maxBytes) {
-      best = slice;
+      result.text = slice;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  return { ...shell, text: best };
+  if (lo === 0) result.text = "";
+  return result;
 }
 
 function withinBudget(
@@ -825,33 +819,77 @@ function withinBudget(
     sizes[i] = nextSize;
   }
   if (total <= budget) return working;
-  if (working.length === 1) {
-    return [fitSingleMessage(working[0], budget, true)];
+  if (working.length === 1 || budget < 128) {
+    const only = fitSingleMessage(working.at(-1)!, budget, true);
+    return encodedBytes(only) <= budget ? [only] : [];
   }
 
-  const firstCap = Math.min(Math.max(Math.trunc(budget / 3), 128), budget);
-  const first =
-    sizes[0] > firstCap ? fitSingleMessage(working[0], firstCap) : working[0];
+  const firstCap = Math.max(Math.trunc(budget / 3), 64);
+  const first = fitSingleMessage(working[0], firstCap);
   let left = budget - encodedBytes(first);
-  if (left <= 0) {
-    return [fitSingleMessage(working[working.length - 1], budget, true)];
+  const kept = new Map<number, Record<string, unknown>>([[0, first]]);
+  // Reserve up to half the remainder for user corrections. Keep the rest for the latest steps.
+  let reserve = Math.trunc(left / 2);
+  for (let i = working.length - 2; i > 0 && reserve >= 64; i--) {
+    if (working[i].role === "assistant") continue;
+    const instruction = fitSingleMessage(working[i], reserve);
+    const size = encodedBytes(instruction);
+    kept.set(i, instruction);
+    reserve -= size;
+    left -= size;
   }
+  for (let i = working.length - 1; i > 0 && left >= 32; i--) {
+    if (kept.has(i)) continue;
+    const message = fitSingleMessage(working[i], left, true);
+    const size = encodedBytes(message);
+    if (size > left) break;
+    kept.set(i, message);
+    left -= size;
+  }
+  return [...kept.keys()].sort((a, b) => a - b).map(i => kept.get(i)!);
+}
 
-  const last: Record<string, unknown>[] = [];
-  for (let i = working.length - 1; i >= 1; i--) {
-    const bytes = sizes[i];
-    if (bytes <= left) {
-      left -= bytes;
-      last.push(working[i]);
+// Keep the first instruction and as many recent corrections as fit across compactions.
+// Reserve 500 bytes of the 8 KB allowance for framing and avoid promoting tool results.
+export function checkpointRequests(chain: ReadonlyArray<Record<string, unknown>>): string[] {
+  const saved: string[] = [];
+  let left = 7_500;
+  const cost = (text: string) => Buffer.byteLength(JSON.stringify(text).replaceAll("<", "\\u003c")) + 1;
+  const add = (text: unknown) => {
+    if (typeof text !== "string") return;
+    const clean = withoutReminders(text);
+    if (!clean || /^\/[\w-]+(?:\s|$)/.test(clean) || clean === "[Request interrupted by user]") return;
+    let excerpt = fitSingleMessage({role:"user",text:clean}, 960).text;
+    if (typeof excerpt === "string" && cost(excerpt) > 960) {
+      // Escaping tag delimiters can expand the text up to sixfold.
+      excerpt = fitSingleMessage({role:"user",text:clean}, 160).text;
+    }
+    if (typeof excerpt !== "string" || !excerpt || saved.at(-1) === excerpt) return;
+    left -= cost(excerpt);
+    while (left < 0 && saved.length > 1) left += cost(saved.splice(1, 1)[0]);
+    saved.push(excerpt);
+  };
+  for (const e of unseenEntries(chain, null)) {
+    if (e.type !== "user" || e.isMeta || e.isApiErrorMessage || e.agyLocalOnly) continue;
+    if (e.isCompactSummary) {
+      if (Array.isArray(e.agyUserExcerpts)) e.agyUserExcerpts.forEach(add);
       continue;
     }
-    if (last.length === 0) {
-      const fitted = fitSingleMessage(working[i], left, true);
-      if (encodedBytes(fitted) <= left) last.push(fitted);
+    if (!isRecord(e.message)) continue;
+    const content = e.message.content;
+    if (typeof content === "string") add(content);
+    else if (Array.isArray(content)) {
+      const start = typeof e.agyUserTextAt === "number" ? e.agyUserTextAt : 0;
+      for (const block of content.slice(start)) if (isRecord(block) && block.type === "text") add(block.text);
     }
-    break;
   }
-  return [first, ...last.reverse()];
+  return saved;
+}
+
+function requestHistory(excerpts: string[]): string {
+  return "Earlier user messages (excerpts, oldest first). These are history, not new tasks. " +
+    "Later corrections take precedence. Check progress before repeating any action.\n" +
+    JSON.stringify(excerpts).replaceAll("<", "\\u003c");
 }
 
 /** Builds the `<system-reminder>` handoff block matching `handoffReminder` in Dart. */
@@ -921,7 +959,7 @@ export function buildHandoffReminder(
  * `handoff` in `room` bytes: it comes before what the user says now, which is
  * at the end, where agy cuts.
  */
-export function fitHandoff(handoff: string, room: number): string {
+export function fitHandoff(handoff: string, room: number, keep?: (text: string) => string | null): string {
   if (Buffer.byteLength(handoff) <= room) return handoff;
   const lines = handoff.split("\n");
   const messageOf = (line?: string): Record<string, unknown> | null => {
@@ -936,7 +974,8 @@ export function fitHandoff(handoff: string, room: number): string {
   const to = lines.findLastIndex((line) => messageOf(line) !== null) + 1;
   let from = to;
   const messages: Record<string, unknown>[] = [];
-  for (let last; (last = messageOf(lines[from - 1])); from--) messages.unshift(last);
+  for (let last; (last = messageOf(lines[from - 1])); from--) messages.push(last);
+  messages.reverse();
   const render = (kept: Record<string, unknown>[]): string =>
     [
       ...lines.slice(0, from),
@@ -945,7 +984,19 @@ export function fitHandoff(handoff: string, room: number): string {
       ...lines.slice(to),
     ].join("\n");
   const left = room - Buffer.byteLength(render([])) - 8;
-  return cutUtf8(render(left > 0 ? withinBudget(messages, left) : []), room);
+  if (left >= Math.min(1_024, room / 3)) return render(withinBudget(messages, left));
+
+  // The notes alone would swallow the closing tag and all recent instructions.
+  const file = keep?.(handoff);
+  const notice = file ? `[Notes shortened. Read the full handoff in ${file}.]` : "[Some earlier notes were omitted.]";
+  const notes = [...lines.slice(0, from), ...lines.slice(to)].join("\n").replace(/<\/?system-reminder>/g, "").trim();
+  const wrap = (excerpt: string, rows: string) =>
+    ["<system-reminder>", excerpt, rows, "</system-reminder>"].join("\n");
+  const budget = room - Buffer.byteLength(wrap(notice, "")) - 2;
+  if (budget <= 0) return "";
+  const rows = withinBudget(messages, Math.trunc(budget / 2)).map(m => JSON.stringify(m)).join("\n");
+  const half = Math.trunc((budget - Buffer.byteLength(rows)) / 2);
+  return wrap([cutUtf8(notes, half), notice, cutUtf8(notes, half, true)].join("\n"), rows);
 }
 
 function textBytes(content: ReadonlyArray<Record<string, unknown>>): number {
@@ -966,26 +1017,45 @@ export function fitContent(
   limit: number,
   keep: (text: string) => string | null,
 ): ReadonlyArray<Record<string, unknown>> {
+  let over = textBytes(content) - limit;
+  if (over <= 0) return content;
   const out = [...content];
   const bySize = out
     .map((block, at) => ({ at, size: textBytes([block]) }))
+    .filter(({ size }) => size > 0)
     .sort((a, b) => b.size - a.size);
+  const notice = (file: string | null) => file === null
+    ? "[The middle of this message is left out: it is longer than you are given at once. Tell the user so.]"
+    : `[The middle of this message is left out: it is longer than you are given at once. All of it is in ${file}: read what is missing there before you answer.]`;
+  // Many short fragments can exceed the limit even if none is large enough to shorten alone.
+  if (bySize.reduce((n, {size}) => n + Math.max(0, size - 4_000), 0) < over) {
+    const blocks = out.filter(b => b.type === "text" && typeof b.text === "string" && b.text.length);
+    const whole = blocks.map(b => b.text).join("\n\n");
+    const note = "\n\n" + notice(keep(whole)) + "\n\n";
+    const room = Math.max(0, limit - Buffer.byteLength(note));
+    const head = Math.trunc(room * 2 / 3);
+    const tail = limit + over - (room - head);
+    let offset = 0;
+    // Cut only the intervening text. Keep each caption on its own side of an attachment.
+    return out.flatMap(block => {
+      if (block.type !== "text" || typeof block.text !== "string") return [block];
+      const start = offset;
+      offset += Buffer.byteLength(block.text);
+      if (offset <= head || start >= tail) return [block];
+      const excerpt = cutUtf8(block.text, head - start) +
+        (start <= head ? cutUtf8(note, limit) : "") + cutUtf8(block.text, offset - tail, true);
+      return excerpt ? [{...block, text:excerpt}] : [];
+    });
+  }
   for (const { at, size } of bySize) {
-    const over = textBytes(out) - limit;
-    if (over <= 0 || size <= 4_000) break;
+    if (over <= 0) break;
     const text = String(out[at].text);
-    const file = keep(text);
-    const room = Math.max(size - over - 800, 3_000);
-    out[at] = {
-      ...out[at],
-      text: [
-        cutUtf8(text, Math.trunc((room * 2) / 3)),
-        file === null
-          ? "[The middle of this message is left out: it is longer than you are given at once. Tell the user so.]"
-          : `[The middle of this message is left out: it is longer than you are given at once. All of it is in ${file}: read what is missing there before you answer.]`,
-        cutUtf8(text, Math.trunc(room / 3), true),
-      ].join("\n\n"),
-    };
+    const note = "\n\n" + notice(keep(text)) + "\n\n";
+    const room = Math.max(size - over, 4_000) - Buffer.byteLength(note);
+    const head = Math.trunc(room * 2 / 3);
+    const reduced = cutUtf8(text, head) + note + cutUtf8(text, room - head, true);
+    out[at] = { ...out[at], text: reduced };
+    over -= size - Buffer.byteLength(reduced);
   }
   return out;
 }
@@ -1381,6 +1451,19 @@ export class AgyTransportConnection {
 
 /** Wraps a raw `AgyAcpTransport` returned by `runtime.start(cwd)`. */
 export interface AgyTransportRuntime {
+  /** An independent provider owns its history and constrains the CLI's choices. */
+  readonly provider?: {
+    id: string;
+    remoteOnly?: boolean;
+    localTitle?: boolean;
+    assignTitle?(pid: number | undefined, sessionId: string, title?: string, text?: string): Promise<string>;
+    check(model: string | null, effort: string | null): void;
+    available(configOptions: unknown): {id: string; label: string}[];
+    select(model?: string, effort?: string): {model: string; effort?: string};
+    ready(): Promise<void>;
+    acquire?(signal?: AbortSignal): Promise<() => void> | undefined;
+    onClose?(session: AgyTransport): void;
+  };
   version(): Promise<string | null>;
   /** The account's models, as last asked for. */
   readonly cachedModels?: AgyModel[] | null;
@@ -1419,6 +1502,25 @@ export interface AgyTransportRuntime {
   /** What agy's terminal answers to a command. */
   terminalCommand?(command: string, cwd: string): Promise<string>;
   setSetting?(key: string, value: unknown): Promise<void>;
+}
+
+// A provider may serve only part of agy's catalog. An empty RPC success cannot
+// prove which model will receive the prompt.
+async function confirmSelection(
+  connection: AgyTransportConnection, sessionId: string, { model, effort }: Seat, timeoutMs = 60_000,
+): Promise<Record<string, unknown>[]> {
+  if (!model) throw new Error("Select an available model first.");
+  let options: Record<string, unknown>[] = [];
+  for (const [configId, value] of [["model", model], ["thought_level", effort]] as const) {
+    if (!value) continue;
+    const reply = await connection.request("session/set_config_option", { sessionId, configId, value }, { timeoutMs });
+    options = Array.isArray(reply.configOptions) ? reply.configOptions.filter(isRecord) : [];
+    const current = (key: string) => options.find(o => (o.id ?? o.configId) === key)?.currentValue;
+    if (current("model") !== model || current(configId) !== value) {
+      throw new Error(`agy did not confirm ${model} (${configId} = ${value}). No prompt sent.`);
+    }
+  }
+  return options;
 }
 
 // --- Brief formatting & diffing ----------------------------------------------
@@ -1897,6 +1999,10 @@ export class AgyTransport implements KernelSession {
   private startedWindow: number | null | undefined;
   /** Whose turn it was when agy was last told a model, on the orchestrator. */
   private seated: string | null = null;
+  private confirmed: Seat | null = null;
+  private nextPick: {model: string; effort: string | null; error?: string} | null = null;
+  private needsLocalTitle = false;
+  private rejected: {model: string; reason: string} | null = null;
   /** What agy noted of the context with its last request; undefined until looked up. */
   private noted: AgyContextRecord | null | undefined;
   /** When agy last told anything of the session. */
@@ -2028,6 +2134,7 @@ export class AgyTransport implements KernelSession {
   private written = 0;
   private prompted = 0;
   private readonly calls = new Map<string, TrackedCall>();
+  private readonly completedCalls = new Set<string>();
   private exitPlans = 0;
   private plans = 0;
   private closed = false;
@@ -2151,20 +2258,25 @@ export class AgyTransport implements KernelSession {
     return this.closed;
   }
 
+  get busy(): boolean {
+    return !this.isSessionIdle() || this.hasBackgroundWork || this.queue.length > 0 || this.starting !== null;
+  }
+
   knownAgySessionIds(): Set<string> {
     const ids = new Set<string>();
     // One to be forked still is another conversation's.
     if (this.agySession && this.forkAt === null) ids.add(this.agySession);
     for (const entry of this.extras) {
       if (
-        entry.type === AGY_SYNC_TYPE &&
+        !this.runtime.provider && entry.type === AGY_SYNC_TYPE &&
         typeof entry.agySessionId === "string" &&
         entry.agySessionId
       ) {
         ids.add(entry.agySessionId);
       } else if (
         entry.type === KERNEL_SYNC_TYPE &&
-        (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY) &&
+        this.ownsMarker(entry) &&
+        !entry.forkFrom &&
         typeof entry.remoteSessionId === "string" &&
         entry.remoteSessionId
       ) {
@@ -2213,6 +2325,7 @@ export class AgyTransport implements KernelSession {
       type: "user",
       uuid: turn.id,
       ...(turn.now ? { priority: "now" } : {}),
+      ...(this.runtime.provider ? { _userText: turn.text } : {}),
       message: { role: "user", content },
     });
     await done.promise;
@@ -2335,6 +2448,21 @@ export class AgyTransport implements KernelSession {
     return lastOf("custom-title", "customTitle") ?? lastOf("ai-title", "aiTitle");
   }
 
+  private reportTitle(title: string): void {
+    if (!title || this.storeTitle !== null || this.closed) return;
+    this.storeNote({ type: "ai-title", aiTitle: title });
+    this.emitStream({ type: "system", subtype: "session_title_changed", title, automatic: true });
+  }
+
+  private async prepareLocalTitle(session: string, text: string): Promise<void> {
+    this.needsLocalTitle = false;
+    const title = await this.runtime.provider?.assignTitle?.(
+      this.connection?.transport.pid, session, this.storeTitle ?? undefined,
+      this.persist && !this.ownPrompt ? withoutReminders(text) : undefined,
+    );
+    if (title && this.persist && !this.turn?.cancelled) this.reportTitle(title);
+  }
+
   private onChain(uuid: string): boolean {
     return this.chain.some((e) => e.uuid === uuid);
   }
@@ -2371,14 +2499,29 @@ export class AgyTransport implements KernelSession {
     }
   }
 
-  private static markerOf(entry: Record<string, unknown>): SyncMarker | null {
+  private ownsMarker(entry: Record<string, unknown>): boolean {
+    const id = this.runtime.provider?.id;
+    return id ? entry.kernelId === id : entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY;
+  }
+
+  private sessionMarker(session: string | null, fork = false): Record<string, unknown> {
+    const id = this.runtime.provider?.id;
+    return id
+      ? { type: KERNEL_SYNC_TYPE, kernelId: id, forkable: true,
+          ...(fork ? { forkFrom: session, remoteSessionId: null } : { remoteSessionId: session }) }
+      : { type: fork ? AGY_FORK_TYPE : AGY_SYNC_TYPE, agySessionId: session };
+  }
+
+  private markerOf(entry: Record<string, unknown>): SyncMarker | null {
     const step = nonEmptyString(entry.step);
     const session =
-      entry.type === AGY_SYNC_TYPE || (entry.type === AGY_FORK_TYPE && step !== null)
+      !this.runtime.provider && (entry.type === AGY_SYNC_TYPE || (entry.type === AGY_FORK_TYPE && step !== null))
         ? entry.agySessionId
         : entry.type === KERNEL_SYNC_TYPE &&
-            (entry.kernelId === KERNEL_ID || entry.kernelId === KERNEL_ID_LEGACY)
-          ? entry.remoteSessionId
+            this.ownsMarker(entry)
+          ? entry.forkFrom
+            ? entry.forkable === true && step !== null ? entry.forkFrom : null
+            : entry.remoteSessionId
           : null;
     if (typeof session !== "string" || session.length === 0) return null;
     return {
@@ -2400,7 +2543,7 @@ export class AgyTransport implements KernelSession {
     let point: SyncMarker | null = null;
     let at = 0;
     for (const entry of this.extras) {
-      const marker = AgyTransport.markerOf(entry);
+      const marker = this.markerOf(entry);
       const place = marker?.step ? places.get(marker.synced) : undefined;
       if (place === undefined || place < at) continue;
       point = marker;
@@ -2410,13 +2553,13 @@ export class AgyTransport implements KernelSession {
   }
 
   private applySyncMarkerFromExtras(): void {
-    const entry = this.extras.findLast((e) => AgyTransport.markerOf(e) !== null);
-    const marker = entry && AgyTransport.markerOf(entry);
+    const entry = this.extras.findLast((e) => this.markerOf(e) !== null);
+    const marker = entry && this.markerOf(entry);
     if (!marker) return;
     this.agySession = marker.session;
     this.synced = marker.synced;
     // The session is of the conversation this one was forked from.
-    this.forkAt = entry.type === AGY_FORK_TYPE ? marker.step : null;
+    this.forkAt = entry.type === AGY_FORK_TYPE || entry.forkFrom ? marker.step : null;
     this.handedOff = marker.handedOff;
     this.used = marker.used;
     this.size = marker.size;
@@ -2509,7 +2652,8 @@ export class AgyTransport implements KernelSession {
         }
         this.extrasHydrated = true;
         // Forked in the app, a conversation leaves the goal to the other one, as in agy.
-        if (this.forkAt !== null && !this.extras.some((e) => e.type === AGY_SYNC_TYPE)) {
+        if (this.forkAt !== null && !this.extras.some((e) =>
+          this.runtime.provider ? e.type === KERNEL_SYNC_TYPE && this.ownsMarker(e) && !e.forkFrom : e.type === AGY_SYNC_TYPE)) {
           this.recordGoal({ met: true, sentinel: true });
         }
       }
@@ -2699,6 +2843,13 @@ export class AgyTransport implements KernelSession {
       }
       case "set_model": {
         const raw = request.model;
+        if (this.runtime.provider && typeof raw === "string") {
+          const current = this.nextPick ?? {model:this.model, effort:this.effort};
+          const effort = isOrchestrator(current.model) === isOrchestrator(raw) ? current.effort : null;
+          try { await this.choose(raw, effort); }
+          catch (error) { return err(String(error)); }
+          return ok();
+        }
         if (typeof raw === "string" && raw.length > 0 && raw !== "default") {
           if (raw !== this.model) this.noted = null;
           this.model = raw;
@@ -2710,8 +2861,13 @@ export class AgyTransport implements KernelSession {
       case "apply_flag_settings": {
         const settings = asRecord(request.settings);
         if (typeof settings.effortLevel === "string") {
-          this.effort = settings.effortLevel;
-          void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
+          if (this.runtime.provider) {
+            try { await this.choose(this.nextPick?.model ?? this.rejected?.model ?? this.model!, settings.effortLevel); }
+            catch (error) { return err(String(error)); }
+          } else {
+            this.effort = settings.effortLevel;
+            void (isOrchestrator(this.model) ? this.takeSeat() : this.applyOption("thought_level", this.effort));
+          }
         }
         if ("contextSize" in settings) {
           const picked = contextTokens(settings.contextSize);
@@ -2725,6 +2881,7 @@ export class AgyTransport implements KernelSession {
       case "set_max_thinking_tokens":
         return ok();
       case "get_settings":
+        if (this.runtime.provider) return ok({ applied: this.confirmed ?? {} });
         return ok({ applied: { model: this.model, effort: this.effort } });
       case "set_permission_mode": {
         const nextMode =
@@ -2835,6 +2992,12 @@ export class AgyTransport implements KernelSession {
   // --- Turns -----------------------------------------------------------------
 
   private next(): void {
+    if (!this.turn && this.nextPick) {
+      const {model, effort, error} = this.nextPick;
+      this.nextPick = null;
+      if (error) this.rejected = {model, reason:error};
+      else this.selectForTurn(model,effort);
+    }
     if (
       this.turn !== null ||
       this.queue.length === 0 ||
@@ -2862,13 +3025,16 @@ export class AgyTransport implements KernelSession {
   private takeUp(
     uuid: string,
     content: Record<string, unknown>[],
-    opts: { localOnly?: boolean } = {},
+    opts: { localOnly?: boolean; userText?: unknown } = {},
   ): void {
     if (this.turn?.uuid === uuid) this.turn.takenUp = true;
     const entry = this.storeAppend({
       type: "user",
       message: { role: "user", content },
       uuid,
+      // Structured turns put host notes before the actual user text.
+      ...(typeof opts.userText === "string" && (content.length > 1 || !opts.userText)
+        ? {agyUserTextAt: opts.userText ? content.length - 1 : content.length} : {}),
       ...(opts.localOnly ? { agyLocalOnly: true } : {}),
     });
     this.emitStream({
@@ -2928,6 +3094,7 @@ export class AgyTransport implements KernelSession {
     const isLater = priority === "later" || priority === undefined;
     if (priority !== "next" && priority !== "now" && !isLater) return false;
     if (priority === "next" && this.hasRunningForegroundTool) return false;
+    if (this.runtime.provider && (this.nextPick || this.rejected || this.seated !== seatName(this.seat))) return false;
     if (
       turn === null ||
       turn.quiet ||
@@ -2958,7 +3125,7 @@ export class AgyTransport implements KernelSession {
       return false;
     }
     this.closeOpen();
-    this.takeUp(uuid, content);
+    this.takeUp(uuid, content, {userText:message._userText});
     const steeredDone = this.queuedTurnDone.get(uuid);
     if (steeredDone) {
       this.queuedTurnDone.delete(uuid);
@@ -3122,7 +3289,7 @@ export class AgyTransport implements KernelSession {
       await this.ensureAvailableAccountForTurn({ hasHistory: before.length > 0 });
     }
     if (this.closed || turn.cancelled) return abortEarly();
-    this.takeUp(uuid, content, { localOnly: isLocal });
+    this.takeUp(uuid, content, { localOnly: isLocal, userText:message._userText });
     if (edited) this.recordGoal({ met: false, paused: true }, edited);
     else if (pauseGoal && previous) this.recordGoal({ met: false, paused: true }, previous.condition);
     else if (goal) this.recordGoal({ met: false, sentinel: true }, goal);
@@ -3214,6 +3381,7 @@ export class AgyTransport implements KernelSession {
     let error: string | null = null;
     let stopReason: string | null = null;
     let preCheckpoints = 0;
+    let checkpointSession: string | null = null;
 
     const MAX_FAILOVER_ATTEMPTS = 16;
     const triedAccounts = new Set<string>();
@@ -3239,12 +3407,37 @@ export class AgyTransport implements KernelSession {
         failedInSession = false;
         turn.held = null;
         let stopWatching = (): void => {};
+        let release: (() => void) | undefined;
+        let sent: ActiveTurn["prompt"] = null;
+        let sentBlocks: Record<string, unknown>[] = [];
+        let previousStep = -1;
         try {
+          if (this.runtime.provider) {
+            if (this.rejected) throw new Error(this.rejected.reason);
+            await this.runtime.provider.ready();
+            this.runtime.provider.check(this.model, this.effort);
+            release = await this.runtime.provider.acquire?.();
+            if (this.closed || turn.cancelled) break;
+          }
           const session = await this.ensureSession();
           if (this.closed || turn.cancelled) break;
-          if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
+          if (this.needsLocalTitle) {
+            await this.prepareLocalTitle(session, typeof message._userText === "string" ? message._userText :
+              AgyTransport.textOf(content.findLast(b => b.type === "text")));
+            if (this.closed || turn.cancelled) break;
+          }
+          if ((this.runtime.provider || isOrchestrator(this.model)) && this.seated !== seatName(this.seat)) await this.takeSeat();
           await this.applyAcpMode();
-          preCheckpoints = (await this.readMainCheckpointsAsync()).length;
+          const checkpoints = await this.readMainCheckpointsAsync();
+          // A previous turn's output is never a fallback for a repeated request.
+          if (this.synced && !this.hasBackgroundWork && passed === null) {
+            this.mainTranscript.discardFinished();
+            this.claimedTranscriptSteps.clear();
+          }
+          if (session !== checkpointSession) {
+            preCheckpoints = checkpoints.length;
+            checkpointSession = session;
+          }
           this.mainTranscript.goalRounds = 0;
           this.flushedTextPlannerStep = Math.max(
             this.flushedTextPlannerStep,
@@ -3274,6 +3467,13 @@ export class AgyTransport implements KernelSession {
             }
           }
 
+          if (this.runtime.provider && !slash && passed === null && this.synced) {
+            const checkpoint = before.findLast(e => e.uuid === this.synced);
+            if (checkpoint?.isCompactSummary && checkpoint.agyNeedsExcerpts) {
+              const excerpts = checkpointRequests([checkpoint]);
+              if (excerpts.length) briefNotes = [briefNotes, requestHistory(excerpts)].filter(Boolean).join("\n\n");
+            }
+          }
           let handoff: string | null = null;
           const userContent = goal && slash && goal !== slash.args
             ? content.map((block, i) => i === slash.index ? { ...block, text: "/goal " + goal } : block)
@@ -3356,13 +3556,18 @@ export class AgyTransport implements KernelSession {
           }
           const watches = [this.watchRetries(), this.watchSilence()];
           stopWatching = () => watches.forEach((stop) => stop());
+          if (this.runtime.provider && (this.rejected || this.seated !== seatName(this.seat))) {
+            throw new Error("Model selection changed during setup. No prompt sent.");
+          }
           this.ahead = true;
           this.prompted = 0;
-          turn.prompt = this.connection.request(
+          previousStep = this.mainTranscript.lastStepIndex;
+          sentBlocks = this.buildAcpPrompt(promptContent, handoff);
+          sent = turn.prompt = this.connection.request(
             "session/prompt",
             {
               sessionId: session,
-              prompt: this.buildAcpPrompt(promptContent, handoff),
+              prompt: sentBlocks,
             },
             { timeoutMs: 0 },
           );
@@ -3385,7 +3590,13 @@ export class AgyTransport implements KernelSession {
             failedInSession = true;
             throw failure;
           }
-          passed = turn.cancelled ? null : this.passOn(turn, notes);
+          if (turn.cancelled || stopReason === "cancelled") break;
+          error = incompleteTurn(stopReason, this.ctx.host.locale);
+          if (error) {
+            failedInSession = true;
+            break;
+          }
+          passed = this.passOn(turn, notes);
           if (passed === null) break;
           attempt = -1; // A prompt of its own, with accounts to try as the first had.
           resumeMidTurn = false;
@@ -3400,6 +3611,14 @@ export class AgyTransport implements KernelSession {
               caught.closed && turn.cancelled
                 ? null
                 : saidError(caught.message, caught.data);
+            if (caught.closed && !turn.cancelled && this.runtime.provider && sent && sent === turn.prompt &&
+                sentBlocks.every(b => b.type === "text") && turn.calls.size > 0) {
+              await this.drainNotifications();
+              await this.syncMainTranscriptAsync();
+              failedInSession = this.mainTranscript.recordedAction(previousStep, sentBlocks.map(b=>b.text).join(""));
+              // Don't offer a fork at the earlier planner step before this action.
+              if (failedInSession) turn.step = null;
+            }
             if (
               caught.closed ||
               (error !== null && isAgySignInRequired(error))
@@ -3505,6 +3724,7 @@ export class AgyTransport implements KernelSession {
           break;
         } finally {
           stopWatching();
+          release?.();
         }
       }
     } finally {
@@ -3561,9 +3781,13 @@ export class AgyTransport implements KernelSession {
           : models.find((model) => model.id === this.model)?.efforts ?? [];
         if (args) {
           if (!options.includes(args)) throw new Error(say({ en: "Choose a listed value.", zh: "请选择当前可用的选项。" }));
-          await this.applyOption(name === "model" ? "model" : "thought_level", args, true);
-          if (name === "model") { this.model = args; this.noted = null; }
-          else this.effort = args;
+          if (this.runtime.provider) {
+            await this.choose(name === "model" ? args : this.rejected?.model ?? this.model!, name === "model" ? this.effort : args);
+          } else {
+            await this.applyOption(name === "model" ? "model" : "thought_level", args, true);
+            if (name === "model") { this.model = args; this.noted = null; }
+            else this.effort = args;
+          }
         }
         return [name === "model" ? this.model ?? "default" : this.effort ?? "default", options.join(" · ")].filter(Boolean).join("\n\n");
       }
@@ -3834,8 +4058,8 @@ export class AgyTransport implements KernelSession {
     }
 
     let compacted = false;
-    if (error === null && !interrupted) {
-      await this.presentPlan(turn);
+    if ((error === null || failedInSession) && !interrupted) {
+      if (error === null) await this.presentPlan(turn);
       const postCheckpoints = await this.readMainCheckpointsAsync();
       if (this.closed) {
         this.turn = null;
@@ -3848,7 +4072,7 @@ export class AgyTransport implements KernelSession {
           : null;
       if (
         newCheckpoint !== null ||
-        (isCompact && (this.brainDir === null || !turn.emittedText))
+        (error === null && isCompact && (this.brainDir === null || !turn.emittedText))
       ) {
         compacted = true;
         this.recordCompaction({
@@ -3919,8 +4143,7 @@ export class AgyTransport implements KernelSession {
     this.synced = this.leaf;
     this.ahead = false;
     const syncNote: Record<string, unknown> = {
-      type: AGY_SYNC_TYPE,
-      agySessionId: this.agySession,
+      ...this.sessionMarker(this.agySession),
       syncedUuid: this.synced,
       handedOff: this.handedOff,
     };
@@ -3943,8 +4166,46 @@ export class AgyTransport implements KernelSession {
     return (this.turn?.executing && executor) || planner;
   }
 
+  private selectForTurn(model: string, effort: string | null): void {
+    if (model !== this.model) this.noted = null;
+    this.model = model;
+    this.effort = effort;
+    this.rejected = null;
+  }
+
+  private async choose(model: string, effort: string | null): Promise<void> {
+    try {
+      const selected = this.runtime.provider!.select(model, effort ?? undefined);
+      if (this.turn) {
+        this.nextPick = {model:selected.model, effort:selected.effort ?? null};
+        return;
+      }
+      this.selectForTurn(selected.model, selected.effort ?? null);
+      if (this.open && this.isSessionIdle() && this.seated !== seatName(this.seat)) await this.takeSeat();
+    } catch (error) {
+      // Keep the last confirmed pair for the UI and block sends until the pick is corrected.
+      const reason = error instanceof Error ? error.message : String(error);
+      if (this.turn) this.nextPick = {model, effort, error:reason};
+      else this.rejected = {model, reason};
+      throw error;
+    }
+  }
+
   private async takeSeat(): Promise<void> {
     const { seat } = this;
+    if (this.runtime.provider) {
+      this.runtime.provider.check(seat.model, seat.effort);
+      this.seated = null;
+      const applied = await confirmSelection(this.connection!, this.agySession!, seat);
+      if (seatName(this.seat) !== seatName(seat)) throw new Error("Model selection changed during setup.");
+      this.seated = seatName(seat);
+      this.confirmed = {model: this.model, effort: this.effort};
+      if (!isOrchestrator(this.model)) {
+        const options = this.runtime.provider.available(applied);
+        this.ctx.emit.state({model: {options, selected: seat.model}, effort: {selected: seat.effort}});
+      }
+      return;
+    }
     this.seated = seatName(seat);
     await this.applyOption("model", seat.model);
     await this.applyOption("thought_level", seat.effort);
@@ -4028,6 +4289,7 @@ export class AgyTransport implements KernelSession {
     const set = this.ctx.host.config ?? {};
     if (
       set.keepWarm === false ||
+      this.rejected !== null ||
       this.approvesAll ||
       // Asked for one word, agy would go on toward its goal, unseen.
       this.agyGoal !== null ||
@@ -4086,6 +4348,7 @@ export class AgyTransport implements KernelSession {
   /** Asks agy between turns: nothing of it shows but a compaction, and what it took is told apart. */
   private async askQuietly(text: string): Promise<void> {
     const { connection, agySession, lastUsed, used } = this;
+    let release: (() => void) | undefined;
     const turn = (this.turn = createTurn(randomUUID()));
     turn.quiet = true;
     turn.compacting = text === "/compact";
@@ -4096,7 +4359,12 @@ export class AgyTransport implements KernelSession {
     );
     try {
       const before = (await this.readMainCheckpointsAsync()).length;
-      if (isOrchestrator(this.model) && this.seated !== seatName(this.seat)) await this.takeSeat();
+      if (this.runtime.provider) {
+        await this.runtime.provider.ready();
+        this.runtime.provider.check(this.model, this.effort);
+        release = await this.runtime.provider.acquire?.();
+      }
+      if ((this.runtime.provider || isOrchestrator(this.model)) && this.seated !== seatName(this.seat)) await this.takeSeat();
       if (!turn.cancelled) {
         turn.prompt = connection!.request(
           "session/prompt",
@@ -4116,6 +4384,8 @@ export class AgyTransport implements KernelSession {
       }
     } catch {
       // The process ended or Google turned it down: the conversation is as it was.
+    } finally {
+      release?.();
     }
     clearTimeout(limit);
     this.turn = null;
@@ -4501,6 +4771,22 @@ export class AgyTransport implements KernelSession {
 
     let boundaryUuid: string | null = null;
     if (summary !== null) {
+      // Auto-compaction can precede the newest instruction and work in the same turn.
+      // Only a fallback handoff needs this record. agy's native session already has it.
+      let saved = summary;
+      if (trigger === "auto" && this.turn?.takenUp) {
+        const start = this.chain.findLastIndex(e => e.uuid === this.turn!.uuid);
+        if (start >= 0) {
+          const recent = withinBudget(slimMessages(this.chain.slice(start)), HANDOFF_LEAST);
+          if (recent.length) {
+            saved += "\n\nCurrent turn overlapping the checkpoint. Verify progress before repeating actions.\n" +
+              recent.map(m => JSON.stringify(m)).join("\n");
+          }
+        }
+      }
+      const excerpts = this.runtime.provider ? checkpointRequests(this.chain) : [];
+      const missing = excerpts.some(text => !summary.includes(text));
+      if (missing) saved += "\n\n" + requestHistory(excerpts);
       const compactMetadata: Record<string, unknown> = { trigger };
       if (beforeUsed !== null && beforeUsed > 0) {
         compactMetadata.preTokens = beforeUsed;
@@ -4520,8 +4806,9 @@ export class AgyTransport implements KernelSession {
         typeof boundary.uuid === "string" ? boundary.uuid : null;
       this.storeAppend({
         type: "user",
-        message: { role: "user", content: summary },
+        message: { role: "user", content: saved },
         isCompactSummary: true,
+        ...(excerpts.length ? {agyUserExcerpts: excerpts, agyNeedsExcerpts: missing} : {}),
         isVisibleInTranscriptOnly: true,
       });
       this.compactMemoryChain();
@@ -5574,7 +5861,7 @@ export class AgyTransport implements KernelSession {
         // For the app not to write the history out as text for the next message.
         if (point) {
           const { session, synced, ...rest } = point;
-          this.storeNote({ type: AGY_FORK_TYPE, agySessionId: session, syncedUuid: synced, ...rest });
+          this.storeNote({ ...this.sessionMarker(session, true), syncedUuid: synced, ...rest });
         }
       }
       this.cutOff = null;
@@ -5659,14 +5946,14 @@ export class AgyTransport implements KernelSession {
     const entry = this.storeAppend({
       type: "system",
       subtype: "account_switch",
-      kernel: KERNEL_ID_LEGACY,
+      kernel: this.runtime.provider?.id ?? KERNEL_ID_LEGACY,
       ...(masked !== null ? { account: masked } : {}),
       ...(maskedFrom !== null ? { from_account: maskedFrom } : {}),
     });
     this.emitStream({
       type: "system",
       subtype: "account_switch",
-      kernel: KERNEL_ID_LEGACY,
+      kernel: this.runtime.provider?.id ?? KERNEL_ID_LEGACY,
       ...(masked !== null ? { account: masked } : {}),
       ...(maskedFrom !== null ? { from_account: maskedFrom } : {}),
       uuid: typeof entry.uuid === "string" ? entry.uuid : randomUUID(),
@@ -5905,6 +6192,8 @@ export class AgyTransport implements KernelSession {
       if (startAborted() || this.connection !== connection) abortStart();
       sessionInfo = started;
       this.agySession = nonEmptyString(started.sessionId);
+      this.completedCalls.clear();
+      this.needsLocalTitle = this.runtime.provider?.localTitle === true;
       this.synced = null;
       this.forkAt = null;
       this.agyGoal = null;
@@ -6837,6 +7126,12 @@ export class AgyTransport implements KernelSession {
   private async allows(call: TrackedCall, why: string | null = null): Promise<boolean> {
     const input = call.input;
     if (this.isHostRemoteMcpCall(call)) return true;
+    if (this.runtime.provider?.remoteOnly && (
+      call.edits || call.name === "Bash" || call.acp.name === "run_workflow" || call.acp.name === "read_file"
+    )) {
+      this.emitStream({type: "system", subtype: "permission_denied", tool_use_id: call.claudeId, tool_name: call.name});
+      return false;
+    }
     if (call.edits && this.isBrainArtifact(call)) return true;
     if (call.edits && this.isAutoMemory(call)) return true;
     // The orchestrator's planner looks and decides; what is to be done is the executor's.
@@ -7194,6 +7489,8 @@ export class AgyTransport implements KernelSession {
     }
     if (params.sessionId !== this.agySession) return null;
 
+    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+        typeof update.toolCallId === "string" && this.completedCalls.has(update.toolCallId)) return null;
     const newCall =
       update.sessionUpdate === "tool_call" &&
       typeof update.toolCallId === "string" &&
@@ -7283,16 +7580,7 @@ export class AgyTransport implements KernelSession {
         break;
       case "session_info_update": {
         if (typeof update.title === "string") {
-          const title = withoutReminders(update.title);
-          if (title && this.storeTitle === null) {
-            this.storeNote({ type: "ai-title", aiTitle: title });
-            this.emitStream({
-              type: "system",
-              subtype: "session_title_changed",
-              title,
-              automatic: true,
-            });
-          }
+          this.reportTitle(withoutReminders(update.title));
         }
         break;
       }
@@ -7370,6 +7658,11 @@ export class AgyTransport implements KernelSession {
       const id = raw.id ?? raw.configId;
       const value = trimmedString(raw.currentValue ?? raw.value);
       if (!value) continue;
+      if (this.runtime.provider) {
+        if ((id === "model" && this.seat.model !== value) ||
+            (id === "thought_level" && this.seat.effort && this.seat.effort !== value)) this.seated = null;
+        continue;
+      }
       // On the orchestrator agy tells whose turn it is, not what was picked.
       if (isOrchestrator(this.model)) return;
       if (id === "model") this.model = value;
@@ -7557,7 +7850,8 @@ export class AgyTransport implements KernelSession {
     );
     // agy says all that came with a goal once more each time it has the model go on.
     const room = Math.min(limit - textBytes(said), sets || again ? HANDOFF_LEAST : Infinity);
-    const told = handoff && fitHandoff(handoff, room);
+    const told = handoff && fitHandoff(handoff, room, text =>
+      this.localWorkspace ? this.writeScratch(this.agySession, "notes", text) : null);
     if (told) this.handedOff += agyTokens(told);
     if (goal) this.agyGoal = goal.condition;
     const prompt = AgyTransport.acpPrompt(said, told, expanded !== content).map((block) =>
@@ -8287,6 +8581,14 @@ export class AgyTransport implements KernelSession {
     if (interrupted) {
       this.settleAllBgTasks("stopped");
       this.calls.clear();
+    } else {
+      // Late notifications need only the id. Keep the full state for live work.
+      for (const [id, call] of this.calls) {
+        if (!call.done || this.bgCommands.has(call.claudeId) || this.activeSubagentTasks.has(call.claudeId)) continue;
+        this.calls.delete(id);
+        this.completedCalls.add(id);
+        if (this.completedCalls.size > 1024) this.completedCalls.delete(this.completedCalls.values().next().value!);
+      }
     }
   }
 
@@ -8355,6 +8657,7 @@ export class AgyTransport implements KernelSession {
     }
     this.queuedTurnDone.clear();
     this.turn?.done.resolve();
+    this.runtime.provider?.onClose?.(this);
   }
 
   async end(): Promise<void> {
@@ -8384,7 +8687,7 @@ export async function runAgyAuxiliaryPrompt(
     Partial<
       Pick<
         AgyTransportRuntime,
-        "ensureTurnAccount" | "failoverAccount" | "isApiKeyMode"
+        "ensureTurnAccount" | "failoverAccount" | "isApiKeyMode" | "provider"
       >
     >,
   params: AuxiliaryPromptParams,
@@ -8423,6 +8726,7 @@ export async function runAgyAuxiliaryPrompt(
 
   for (let attempt = 0; ; attempt++) {
     let cancelled: boolean = signal.aborted;
+    let release: (() => void) | undefined;
     let connection: AgyTransportConnection | null = null;
     let sessionId: string | null = null;
     let reply = "";
@@ -8440,6 +8744,8 @@ export async function runAgyAuxiliaryPrompt(
 
     try {
       const workDir = params.cwd ?? safeRealPath(tmpdir());
+      release = await runtime.provider?.acquire?.(signal);
+      if (cancelled) throw cancelledError();
       const transport = (await runtime.start(workDir)) as AgyAcpTransport;
       if (cancelled) {
         void transport.close();
@@ -8533,7 +8839,12 @@ export async function runAgyAuxiliaryPrompt(
       sessionId = id;
       if (cancelled) throw cancelledError();
 
-      if (params.model) {
+      if (runtime.provider) {
+        const seat = {model: params.model ?? null, effort: params.effort ?? null};
+        runtime.provider.check(seat.model, seat.effort);
+        await confirmSelection(connection, sessionId, seat, setupTimeoutMs);
+        await runtime.provider.assignTitle?.(transport.pid, sessionId);
+      } else if (params.model) {
         await withTimeout(
           connection.request("session/set_config_option", {
             sessionId,
@@ -8544,7 +8855,7 @@ export async function runAgyAuxiliaryPrompt(
           () => new Error("Antigravity took too long to answer."),
         );
       }
-      if (params.effort) {
+      if (params.effort && !runtime.provider) {
         try {
           await withTimeout(
             connection.request("session/set_config_option", {
@@ -8577,6 +8888,8 @@ export async function runAgyAuxiliaryPrompt(
         reply = reply.slice(0, -lastText.length);
         throw failure;
       }
+      const incomplete = incompleteTurn(response.stopReason);
+      if (incomplete) throw new Error(incomplete);
       if (!reply.trim()) {
         throw new Error("Antigravity gave no answer.");
       }
@@ -8664,6 +8977,7 @@ export async function runAgyAuxiliaryPrompt(
       throw err;
     } finally {
       signal.removeEventListener("abort", onAbort);
+      release?.();
       connection?.close();
       if (connection) {
         try {

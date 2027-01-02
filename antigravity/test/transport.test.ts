@@ -2351,6 +2351,28 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     expect(mt.effectiveCheckpoints()).toEqual(["x"]);
   });
 
+  test("a stale, mismatched or unfinished action never suppresses recovery history", () => {
+    const state = new MainTranscriptState();
+    const log = join(root,"recovery.jsonl");
+    const append = (step_index:number, type:string, data:Record<string,unknown>) => {
+      appendFileSync(log, JSON.stringify({step_index,type,status:"DONE",...data})+"\n");
+      state.syncFromFile(log);
+    };
+    append(5,"USER_INPUT",{content:"<USER_REQUEST>\nedit once\n</USER_REQUEST>"});
+    append(6,"PLANNER_RESPONSE",{tool_calls:[{name:"edit_file",args:{Path:"a"}}]});
+    expect(state.recordedAction(4,"edit once")).toBe(false);
+    append(7,"GENERIC",{content:"edited"});
+    expect(state.recordedAction(4,"edit once")).toBe(true);
+    expect(state.recordedAction(5,"edit once")).toBe(false);
+    expect(state.recordedAction(4,"edit")).toBe(false);
+    append(8,"USER_INPUT",{content:"<USER_REQUEST>\nedit once\n</USER_REQUEST>"});
+    expect(state.recordedAction(7,"edit once")).toBe(false);
+    append(9,"GENERIC",{status:"RUNNING",content:"pending"});
+    expect(state.recordedAction(7,"edit once")).toBe(false);
+    state.reset();
+    expect(state.recordedAction(4,"edit once")).toBe(false);
+  });
+
   test("Swarm stop requests target only a working member and wait for its transcript", async () => {
     const swarmId = "agy-swarm-1";
     const workerConv = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
@@ -2541,6 +2563,88 @@ exec "${process.execPath}" run "${fakeScript}" "$@"
     const tf = new AgyTransport(cf.ctx, { runtime: freshRt, timings: FAST_TIMINGS });
     await new KernelHarness(tf, cf.stream, cf.onStream).send("first");
     expect(cf.stream.some((m) => m.subtype === "account_switch")).toBe(false);
+  });
+
+  for (const stopReason of ["max_tokens", "max_turn_requests", "refusal"]) {
+    test(`a partial answer ending in ${stopReason} does not report completion or replay the task`, async () => {
+      const prompts: string[] = [];
+      const answer = agentSaying([["step one"], ["step two"]], prompts);
+      const { h, transport } = harnessOf(new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+        const res = answer(agent, method, params);
+        return method === "session/prompt" && prompts.length === 1 ? { stopReason } : res;
+      })));
+      const first = await h.send("do both steps");
+      expect(first).toMatchObject({ subtype: "error_during_execution", is_error: true });
+      expect(first.result).toContain(stopReason);
+      expect((await h.send("continue")).subtype).toBe("success");
+      expect(prompts).toEqual(["do both steps", "continue"]);
+      await transport.end();
+    });
+  }
+
+  test("a checkpoint partway through a task keeps the newer work in the next handoff", async () => {
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), {recursive:true});
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      writeFileSync(log, JSON.stringify({type:"CHECKPOINT", step_index:5, content:"Previous task: use ascending keys."}) + "\n");
+      agent.say("agy-1", {sessionUpdate:"agent_message_chunk", messageId:"step-6", content:{type:"text",text:"Migration 17 applied exactly once."}});
+      return {stopReason:"end_turn"};
+    }));
+    const { h, transport, storeNotes } = harnessOf(runtime);
+    await h.send("Correction: descending keys. Apply migration 17.");
+    const entries = storeNotes.filter(n => n.op === "append").map(n => n.entry);
+    const after = buildHandoffReminder(entries);
+    expect(after).toContain("Previous task");
+    expect(after).toContain("descending keys");
+    expect(after).toContain("Migration 17 applied exactly once.");
+    await transport.end();
+  });
+
+  test("repeated lookups never fill a missing result from an earlier turn", async () => {
+    const log = join(brainDir, "agy-1", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(log), {recursive:true});
+    let round = 0;
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      const name = "search_web", args = {query:"current state"};
+      const prefix = round++ * 3;
+      appendFileSync(log, [
+        {type:"USER_INPUT",step_index:prefix,status:"DONE",content:"check state"},
+        {type:"PLANNER_RESPONSE",step_index:prefix+1,tool_calls:[{name,args}]},
+        {type:"GENERIC",step_index:prefix+2,status:"DONE",content:"Result from round "+round},
+      ].map(e=>JSON.stringify(e)).join("\n")+"\n");
+      agent.say("agy-1",{sessionUpdate:"tool_call", toolCallId:"search-"+round, name, rawInput:args,
+        status:"completed", kind:"search", ...(round === 1 ? {content:[{type:"content",content:{type:"text",text:"Direct result"}}]} : {})});
+      return {stopReason:"end_turn"};
+    }));
+    const {h,storeNotes} = harnessOf(runtime);
+    await h.send("first check");
+    await h.send("second check");
+    const results = storeNotes.filter(n=>n.op==="append").flatMap(n=>(n.entry.message as any)?.content ?? [])
+      .filter(b=>b.type==="tool_result");
+    expect(results).toHaveLength(2);
+    expect(JSON.stringify(results[0])).toContain("Direct result");
+    expect(JSON.stringify(results[1])).toContain("Result from round 2");
+  });
+
+  test("completed tool payloads are released, late notifications do not repeat work", async () => {
+    const runtime = new FakeRuntime(() => new FakeAcpTransport((agent, method, params) => {
+      if (method !== "session/prompt") return defaultAgent()(agent, method, params);
+      for (let i=0;i<600;i++) agent.say("agy-1", {
+        sessionUpdate:"tool_call", toolCallId:"tool-"+i, kind:"read", name:"read_file",
+        status:"completed", rawInput:{Path:"/tmp/demo"}, rawOutput:{output:"sample".repeat(600)},
+      });
+      return {stopReason:"end_turn"};
+    }));
+    const {h,transport,storeNotes} = harnessOf(runtime);
+    await h.send("inspect");
+    const count = () => storeNotes.filter(n=>n.op==="append" && n.entry.type==="assistant").length;
+    expect(count()).toBe(600);
+    runtime.started[0].say("agy-1",{sessionUpdate:"tool_call_update",toolCallId:"tool-599",status:"completed"});
+    await Bun.sleep(15);
+    expect(count()).toBe(600);
+    expect((transport as any).calls.size).toBeLessThan(10);
   });
 
   test("checkpoint compaction (/compact) and get_context_usage", async () => {

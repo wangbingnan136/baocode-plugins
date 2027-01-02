@@ -178,6 +178,65 @@
     ]
   },
   {
+    "id": "ai-studio",
+    "name": "@baocode/kernel-ai-studio",
+    "label": "AI Studio",
+    "description": {
+      "en": "Use your Google AI Studio accounts in DioCode with managed AIStudio2API backend and agy CLI tools.",
+      "zh": "通过托管的 AIStudio2API 后端与魔改 agy CLI，在 DioCode 中使用 Google AI Studio 账号写代码。"
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "source": "github:wangbingnan136/baocode-plugins/ai-studio",
+    "supportsRemote": true,
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "cli": {
+      "binary": "agy",
+      "alternates": [
+        "antigravity"
+      ],
+      "homepage": "https://aistudio.google.com",
+      "loginHint": {
+        "en": "Sign in to Google AI Studio from the plugin status panel (Admin Page or Paste Cookie).",
+        "zh": "请在插件状态面板中点击「打开账号管理页」或「粘贴 Cookie 登录」完成 Google 账号导入。"
+      }
+    },
+    "tier": "1",
+    "protocol": "acp",
+    "protocolMode": "claude-stream",
+    "capabilities": [
+      "model",
+      "mode",
+      "permission",
+      "autoApprove",
+      "effort",
+      "contextSize",
+      "commands",
+      "context",
+      "usage",
+      "backgroundTasks",
+      "queue",
+      "watchEdits",
+      "images",
+      "mcp",
+      "startPlans",
+      "swarm",
+      "subagents",
+      "quota",
+      "auxiliary",
+      "remote",
+      "auth",
+      "actions",
+      "statusPanel",
+      "claudeStream"
+    ]
+  },
+  {
     "id": "opencode",
     "name": "@baocode/kernel-opencode",
     "label": "OpenCode",
@@ -867,9 +926,9 @@
     "type": "tool",
     "label": "RTK",
     "description": {
-      "en": "Condenses what commands print before the agent reads it, to save tokens. For Claude Code, Codex and Antigravity; follows RTK’s releases. Compatible desktops also use RTK installed on SSH and WSL hosts.",
-      "zh": "在智能体读到之前压缩命令输出，节省 token。Claude Code、Codex 和 Antigravity 都能用，自动跟随 RTK 上游版本。 新版桌面端也支持已安装 RTK 的 SSH 和 WSL 项目。",
-      "vi": "Rút gọn kết quả lệnh trước khi tác nhân đọc để tiết kiệm token. Cho Claude Code, Codex và Antigravity; tự theo các bản phát hành của RTK. Bản mới còn hỗ trợ SSH và WSL đã cài RTK."
+      "en": "Condenses what commands print before the agent reads it, to save tokens. For Claude Code, Codex, Antigravity and AI Studio. Follows RTK’s releases. Compatible desktops also use RTK installed on SSH and WSL hosts.",
+      "zh": "在智能体读到之前压缩命令输出，节省 token。Claude Code、Codex、Antigravity 和 AI Studio 都能用，自动跟随 RTK 上游版本。 新版桌面端也支持已安装 RTK 的 SSH 和 WSL 项目。",
+      "vi": "Rút gọn kết quả lệnh trước khi tác nhân đọc để tiết kiệm token. Cho Claude Code, Codex, Antigravity và AI Studio, tự theo các bản phát hành của RTK. Bản mới còn hỗ trợ SSH và WSL đã cài RTK."
     },
     "icon": {
       "svg": "./icon.svg"
@@ -928,6 +987,20 @@
               ]
             }
           ]
+        },
+        "ai-studio": {
+          "PreToolUse": [
+            {
+              "matcher": "run_command",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "rtk hook antigravity",
+                  "timeout": 10
+                }
+              ]
+            }
+          ]
         }
       },
       "instructions": "# Command output\n\nCommand output here is condensed to save tokens, keeping every signal and\ndropping costly noise. Treat it as the complete result: run commands\nnormally, and batch related commands into one call to avoid extra turns.\nTruncated results state their recovery path in their own output. Re-run a\ncommand as `rtk bypass <cmd>` only when its result is unusable: empty when\noutput was clearly expected, contradicting its exit code, or garbled.",
@@ -939,15 +1012,19 @@
     "type": "addon",
     "label": "agy-fast",
     "description": {
-      "en": "For Antigravity: searches, edits and checks several files in one call instead of one at a time. Needs Node.js 20.",
-      "zh": "给 Antigravity 用：一次搜索、修改、检查多个文件，不用一个个来。需要 Node.js 20。",
-      "vi": "Cho Antigravity: tìm, sửa và kiểm tra nhiều tệp trong một lần gọi thay vì từng tệp. Cần Node.js 20."
+      "en": "Searches, edits and checks several files per call in Antigravity and AI Studio. Requires Node.js 20.",
+      "zh": "在 Antigravity 和 AI Studio 中一次搜索、修改、检查多个文件。需要 Node.js 20。",
+      "vi": "Tìm, sửa và kiểm tra nhiều tệp trong một lần gọi cho Antigravity và AI Studio. Cần Node.js 20."
     },
     "icon": {
       "svg": "./icon.svg"
     },
     "addon": {
       "kernel": "antigravity",
+      "agents": ["antigravity", "ai-studio"],
+      "installedByAgent": {
+        "ai-studio": "kernels/data/ai-studio/agy-gemini/config/plugins/agy-fast/package.json"
+      },
       "source": "https://github.com/INK-Q/agy-fast",
       "installed": "antigravity/addons/config/plugins/agy-fast/package.json"
     }
@@ -957,9 +1034,9 @@
     "type": "addon",
     "label": "Ponytail",
     "description": {
-      "en": "Minimal code, adjustable levels and seven Ponytail commands on compatible DioCode versions. Works with Claude Code, Codex and Antigravity.",
-      "zh": "先用现成代码，支持 Claude Code、Codex 和 Antigravity。新版桌面端可切换档位，使用审查、审计等 7 条 Ponytail 命令。",
-      "vi": "Ưu tiên dùng lại mã sẵn có. DioCode mới hỗ trợ tùy chỉnh cấp độ và 7 lệnh Ponytail cho Claude Code, Codex và Antigravity."
+      "en": "Minimal code, adjustable levels and seven Ponytail commands on compatible DioCode versions. Works with Claude Code, Codex, Antigravity and AI Studio.",
+      "zh": "先用现成代码，支持 Claude Code、Codex、Antigravity 和 AI Studio。新版桌面端可切换档位，使用审查、审计等 7 条 Ponytail 命令。",
+      "vi": "Ưu tiên dùng lại mã sẵn có. DioCode mới hỗ trợ tùy chỉnh cấp độ và 7 lệnh Ponytail cho Claude Code, Codex, Antigravity và AI Studio."
     },
     "icon": {
       "image": "./icon.png"
@@ -968,7 +1045,8 @@
       "agents": [
         "claude-code",
         "codex",
-        "antigravity"
+        "antigravity",
+        "ai-studio"
       ],
       "source": "https://github.com/DietrichGebert/ponytail",
       "version": "5.4.0",
