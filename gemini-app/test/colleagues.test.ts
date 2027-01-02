@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { KernelTask } from "@baocode/kernel-sdk";
 
 import { GeminiError } from "../src/app";
-import { Colleagues } from "../src/colleagues";
+import { Colleagues, reserveProject } from "../src/colleagues";
 import { Feed } from "../src/feed";
 import { Store } from "../src/store";
 import { FakeGemini, type Fields } from "./fake_gemini";
@@ -974,3 +975,166 @@ test("waitForIdle drains queued cancellation in a real directory and releases fo
     rmSync(folder, { recursive: true, force: true });
   }
 }, 8000);
+
+test("serializes real parent and child directories while distinct sibling leaves run in parallel", async () => {
+  const root = mkdtempSync(join(tmpdir(), "colleagues-tree-"));
+  const parent = join(root, "parent");
+  const left = join(parent, "left");
+  const right = join(parent, "right");
+  const deep = join(left, "deep");
+  const alias = join(root, "left-alias");
+  mkdirSync(deep, { recursive: true });
+  mkdirSync(right);
+  symlinkSync(left, alias, "dir");
+  try {
+    const signal = new AbortController().signal;
+    const releaseLeft = await reserveProject(left, signal);
+    expect(releaseLeft).toBeDefined();
+    try {
+      const releaseRight = await reserveProject(right, signal);
+      expect(releaseRight).toBeDefined();
+      releaseRight?.();
+
+      expect(await reserveProject(parent, AbortSignal.timeout(180))).toBeUndefined();
+      expect(await reserveProject(deep, AbortSignal.timeout(180))).toBeUndefined();
+      expect(await reserveProject(alias, AbortSignal.timeout(180))).toBeUndefined();
+    } finally {
+      releaseLeft?.();
+    }
+
+    const releaseAlias = await reserveProject(alias, signal);
+    expect(releaseAlias).toBeDefined();
+    expect(await reserveProject(left, AbortSignal.timeout(180))).toBeUndefined();
+    releaseAlias?.();
+
+    const releaseParent = await reserveProject(parent, signal);
+    expect(releaseParent).toBeDefined();
+    expect(await reserveProject(right, AbortSignal.timeout(180))).toBeUndefined();
+    releaseParent?.();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 5000);
+
+test("cancelling a blocked parent reservation releases partial locks without disturbing the child", async () => {
+  const root = mkdtempSync(join(tmpdir(), "colleagues-cancel-tree-"));
+  const parent = join(root, "parent");
+  const child = join(parent, "child");
+  mkdirSync(child, { recursive: true });
+  try {
+    const releaseChild = await reserveProject(child, new AbortController().signal);
+    expect(releaseChild).toBeDefined();
+    const controller = new AbortController();
+    let settled = false;
+    const waiting = reserveProject(parent, controller.signal).then((release) => {
+      settled = true;
+      return release;
+    });
+    await Bun.sleep(80);
+    expect(settled).toBe(false);
+    controller.abort();
+    expect(await waiting).toBeUndefined();
+    expect(await reserveProject(parent, AbortSignal.timeout(180))).toBeUndefined();
+    releaseChild?.();
+    const releaseParent = await reserveProject(parent, AbortSignal.timeout(1000));
+    expect(releaseParent).toBeDefined();
+    releaseParent?.();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 5000);
+
+test("many overlapping parent-child reservations complete without deadlock or overlap", async () => {
+  const root = mkdtempSync(join(tmpdir(), "colleagues-deadlock-"));
+  const parent = join(root, "parent");
+  const child = join(parent, "child");
+  mkdirSync(child, { recursive: true });
+  let parentHeld = 0;
+  let childHeld = 0;
+  let overlap = false;
+  try {
+    await Promise.all(Array.from({ length: 8 }, (_, index) => (async () => {
+      for (let round = 0; round < 4; round++) {
+        const parentLock = index % 2 === 0;
+        const release = await reserveProject(parentLock ? parent : child, AbortSignal.timeout(5000));
+        expect(release).toBeDefined();
+        if (parentLock) {
+          if (childHeld) overlap = true;
+          parentHeld++;
+        } else {
+          if (parentHeld) overlap = true;
+          childHeld++;
+        }
+        await Bun.sleep(5);
+        if (parentLock) parentHeld--;
+        else childHeld--;
+        release?.();
+      }
+    })()));
+    expect(overlap).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 12000);
+
+test("rejects symlinked and permissive colleague lock files without touching their target", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "colleagues-lock-safe-"));
+  const real = realpathSync(folder);
+  const id = createHash("sha256").update(real).digest("hex");
+  const lock = join(tmpdir(), `geminidock-${process.getuid?.() ?? 0}-colleagues-${id}.lock`);
+  const target = join(folder, "sentinel");
+  writeFileSync(target, "unchanged");
+  try {
+    rmSync(lock, { force: true });
+    symlinkSync(target, lock);
+    await expect(reserveProject(folder, AbortSignal.timeout(500))).rejects.toThrow("folder lock");
+    expect(readFileSync(target, "utf8")).toBe("unchanged");
+    rmSync(lock, { force: true });
+    writeFileSync(lock, "", { mode: 0o600 });
+    chmodSync(lock, 0o666);
+    await expect(reserveProject(folder, AbortSignal.timeout(500))).rejects.toThrow("folder lock");
+  } finally {
+    rmSync(lock, { force: true });
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5000);
+
+test("serializes a parent project against a child-directory process across processes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "colleagues-cross-tree-"));
+  const child = join(root, "child");
+  const scratch = mkdtempSync(join(tmpdir(), "colleagues-cross-tree-script-"));
+  const log = join(scratch, "events.log");
+  mkdirSync(child);
+  let proc: ReturnType<typeof spawnChild> | undefined;
+  let release: (() => void) | undefined;
+  try {
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const f = setup(async (gemini, _, text, chat) => {
+      if (text.startsWith("父任务")) {
+        appendFileSync(log, `start parent ${Date.now()}\n`);
+        await gate;
+        appendFileSync(log, `end parent ${Date.now()}\n`);
+        say(gemini, chat, "父完成");
+      }
+    }, root);
+    const sending = f.colleagues.send([{ name: "父", task: "父任务" }], f.feed, "Neon", new AbortController().signal);
+    await waitForLog(log, /^start parent /m);
+    proc = spawnChild(child, "child", log, scratch, 30);
+    await waitForLog(log, /^ready child /m);
+    await Bun.sleep(220);
+    expect(readFileSync(log, "utf8")).not.toMatch(/^start child /m);
+    release?.();
+    expect(await sending).toBe("父的报告：\n\n父完成");
+    const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
+    const text = readFileSync(log, "utf8");
+    const stamp = (kind: string, label: string) => Number(new RegExp(`^${kind} ${label} (\\d+)$`, "m").exec(text)?.[1]);
+    expect(stamp("start", "child")).toBeGreaterThanOrEqual(stamp("end", "parent"));
+  } finally {
+    release?.();
+    try { proc?.kill(); } catch {}
+    rmSync(root, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 12000);

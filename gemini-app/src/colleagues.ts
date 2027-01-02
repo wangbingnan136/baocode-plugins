@@ -2,7 +2,7 @@ import { dlopen } from "bun:ffi";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { KernelSessionContext, KernelTask } from "@baocode/kernel-sdk";
 
 import { GeminiError } from "./app";
@@ -51,15 +51,6 @@ const flock = (process.platform === "darwin" || process.platform === "linux")
   ? dlopen(libc, { flock: { args: ["int", "int"], returns: "int" } }).symbols.flock
   : () => { throw new Error("Gemini App requires macOS"); };
 
-// A native task can write without a tool callback. Lock the real directory before sending it.
-const writers = new Map<string, SerialQueue>();
-
-function writerFor(folder: string): SerialQueue {
-  let queue = writers.get(folder);
-  if (!queue) writers.set(folder, queue = new SerialQueue());
-  return queue;
-}
-
 function realFolder(folder?: string): string | null {
   if (!folder) return null;
   try {
@@ -72,16 +63,7 @@ function realFolder(folder?: string): string | null {
 export async function reserveProject(cwd: string | undefined, signal: AbortSignal) {
   const folder = realFolder(cwd);
   if (!folder) return;
-  const queue = writerFor(folder);
-  if (!await queue.acquire(signal)) return;
-  try {
-    const unlock = await acquireFolderLock(folder, signal);
-    if (unlock) return () => { unlock(); queue.release(); };
-  } catch (error) {
-    queue.release();
-    throw error;
-  }
-  queue.release();
+  return (await acquireFolderLock(folder, signal)) ?? undefined;
 }
 
 function folderLockPath(folder: string): string {
@@ -105,32 +87,75 @@ function openFolderLock(path: string): number | null {
   }
 }
 
-/** Cross-process writer lock for one real folder; null when cancelled before acquiring it. */
-async function acquireFolderLock(folder: string, signal: AbortSignal): Promise<(() => void) | null> {
-  const fd = openFolderLock(folderLockPath(folder));
-  if (fd === null) throw new Error("Could not open the colleague folder lock.");
-  if (signal.aborted) {
-    closeSync(fd);
-    return null;
-  }
-  while (flock(fd, 2 | 4) !== 0) {
-    if (signal.aborted) {
-      closeSync(fd);
-      return null;
-    }
-    await Bun.sleep(LOCK_POLL_MS);
-  }
-  if (signal.aborted) {
-    closeSync(fd);
-    return null;
-  }
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
+function releaseLocks(fds: number[]): void {
+  for (let index = fds.length - 1; index >= 0; index--) {
+    const fd = fds[index]!;
     try { flock(fd, 8); } catch {}
     try { closeSync(fd); } catch {}
-  };
+  }
+}
+
+function lockChain(folder: string): string[] {
+  const chain: string[] = [];
+  let current = folder;
+  for (;;) {
+    chain.push(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return chain.reverse();
+}
+
+/**
+ * Cross-process writer lock for one real folder; null when cancelled before acquiring it.
+ * Ancestors are shared and the leaf is exclusive. Every retry starts from no held locks, so a
+ * blocked child can never keep a partial chain while another writer waits for an ancestor.
+ */
+async function acquireFolderLock(folder: string, signal: AbortSignal): Promise<(() => void) | null> {
+  const chain = lockChain(folder);
+  for (;;) {
+    if (signal.aborted) {
+      return null;
+    }
+    const acquired: number[] = [];
+    let contended = false;
+    try {
+      for (let index = 0; index < chain.length; index++) {
+        if (signal.aborted) {
+          releaseLocks(acquired);
+          return null;
+        }
+        const fd = openFolderLock(folderLockPath(chain[index]!));
+        if (fd === null) throw new Error("Could not open the colleague folder lock.");
+        const operation = index === chain.length - 1 ? 2 : 1;
+        if (flock(fd, operation | 4) !== 0) {
+          try { closeSync(fd); } catch {}
+          contended = true;
+          break;
+        }
+        acquired.push(fd);
+      }
+    } catch (error) {
+      releaseLocks(acquired);
+      throw error;
+    }
+    if (contended) {
+      releaseLocks(acquired);
+      await Bun.sleep(LOCK_POLL_MS);
+      continue;
+    }
+    if (signal.aborted) {
+      releaseLocks(acquired);
+      return null;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      releaseLocks(acquired);
+    };
+  }
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
