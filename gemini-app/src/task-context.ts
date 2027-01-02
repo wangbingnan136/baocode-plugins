@@ -53,7 +53,7 @@ function handoffEvidence(store: Store, chat: string, scope: TaskScope, text: str
   return snapshot;
 }
 
-function note(rows: Row[]) {
+export function verifiedNote(rows: Row[]) {
   const [question, answer] = rows.slice(-2);
   if (!question?.fromUser || !answer || answer.fromUser) return;
   const request = question.message.text(3);
@@ -75,7 +75,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   const store = chat.id ? await gemini.store() : null;
   const depth = command ? contextDepth(command) : undefined;
   const history = (n?: number) => store && chat.id
-    ? taskHistory(scope, chat.id, id => note(store.lastPair(id))?.text, n) : { count: 0 };
+    ? taskHistory(scope, chat.id, id => verifiedNote(store.lastPair(id))?.text, n) : { count: 0 };
   if (depth) return { reply: depth > 0 ? history(depth).note ?? noHistory : noHistory };
   if (command === "/context") {
     const rows = store && chat.id ? await readWhenReady(()=>store.lastPair(chat.id!),signal) : [];
@@ -86,7 +86,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   }
   const manual = command === "/compact";
   const rows = store && chat.id ? await readWhenReady(()=>store.lastPair(chat.id!),signal) : [];
-  let summary = note(rows);
+  let summary = verifiedNote(rows);
   let generated = false;
   if (summary && mismatch(model, summary.reported)) {
     if (!manual) return { warning: `当前选择了 ${model}。${reportText(summary.reported, "上次接力笔记")}已跳过笔记，在原任务继续。` };
@@ -113,7 +113,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
     if (wrong) throw new GeminiError(`本轮选择了 ${model}。${reportText(wrong.reported, "接力回复")}已保留原任务，未接力。`);
     generated = true;
     const latest = await readWhenReady(()=>store.lastPair(original),signal);
-    if (latest[0]?.id === sent.id) summary = note(latest);
+    if (latest[0]?.id === sent.id) summary = verifiedNote(latest);
     if (!summary || mismatch(model, summary.reported)) throw new GeminiError("接力笔记不完整或无法核验，原任务保留。");
   }
 
@@ -122,7 +122,7 @@ export async function taskContext(chat: Chat, gemini: Gemini, model: string, siz
   const text = summary.text;
   const snapshot = await readWhenReady(()=>handoffEvidence(store, original, scope, text, signal), signal);
   const latest = await readWhenReady(()=>store.lastPair(original),signal);
-  if (note(latest)?.text !== text) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
+  if (verifiedNote(latest)?.text !== text) throw new GeminiError("接力期间原任务已变化，已保留原任务。");
   const marker = latest.at(-1)?.id;
   const verifiedVersions = marker && checkpointFiles(scope,original,marker,text,snapshot.changedFiles,manual || generated);
   if (manual) return { reply: handoffNotice };

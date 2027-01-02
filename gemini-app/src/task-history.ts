@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KernelSessionContext } from "@baocode/kernel-sdk";
 import type { HandoffSnapshot } from "./handoff-state";
+import { transientRead } from "./store";
 
 export type TaskScope = Pick<KernelSessionContext, "host" | "cwd" | "persist"> &
   Partial<Pick<KernelSessionContext, "brief" | "switches" | "workspace" | "permissionMode" | "settings" | "instanceId">>;
@@ -71,7 +72,7 @@ export function recordTaskHandoff(ctx: TaskScope, child: string, parent: string,
   }
 }
 
-export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => string | undefined, depth = Infinity) {
+export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => string | undefined, depth = Infinity, ancestor?: string) {
   let count = 0;
   if (ctx.persist === false || !ctx.host?.pluginDataDir || !CHAT_ID.test(chat)) return { count };
   if (!(depth > 0)) return { count };
@@ -86,10 +87,15 @@ export function taskHistory(ctx: TaskScope, chat: string, read: (id: string) => 
       if (typeof parent !== "string" || !CHAT_ID.test(parent) || seen.has(parent) || typeof hash !== "string") break;
       const note = read(parent);
       if (!note || digest(ctx.cwd ?? "", chat, parent, note) !== hash) break;
-      if (++count === maxDepth) return { count, note };
+      count++;
+      if (parent === ancestor) return { count, ancestor: parent };
+      if (count === maxDepth) return { count, note };
       seen.add(parent);
       chat = parent;
     }
-  } catch { /* Only the verified part of the chain is available. */ }
+  } catch (error) {
+    if (ancestor && transientRead(error)) throw error;
+    // Only the verified part of the chain is available.
+  }
   return { count };
 }

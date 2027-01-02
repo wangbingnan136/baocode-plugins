@@ -101,6 +101,31 @@ function converse(replies: Replies, resume?: string, folder = "/project", plugin
 const say = (gemini: FakeGemini, chat: string, text: string, ...more: Fields) =>
   void gemini.add(chat, false, [[3, `${text}\n`], ...more, goal(1), finished]);
 
+test("the next writer waits for native stop acknowledgement even when polling has already ended",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"writer-stop-"));
+  const a=converse(async(g,_,text,chat)=>{g.add(chat,false,[[3,"still working"],goal(4),[32,1]])},undefined,root);
+  const b=converse(async(g,_,text,chat)=>say(g,chat,"next result"),undefined,root);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  let entered=false;
+  a.app.stop=async()=>{entered=true;await gate;return true};
+  const first=a.send("work");
+  while(!a.calls.some(([name])=>name==="textDelta"))await Bun.sleep(10);
+  const stopped=a.conversation.cancel();
+  const next=b.send("second");
+  try{
+    await Bun.sleep(220);
+    expect(entered).toBe(true);
+    expect(b.received(CHAT)).toHaveLength(0);
+    expect(ended(a.calls)).toHaveLength(0);
+  }finally{
+    release();
+    await Promise.all([first,stopped,next]);
+    rmSync(root,{recursive:true,force:true});
+  }
+  expect(b.received(CHAT)).toHaveLength(1);
+});
+
 test("writable native tasks queue in the same project but different projects really overlap", async () => {
   const dir=mkdtempSync(join(tmpdir(),"writers-")), other=mkdtempSync(join(tmpdir(),"writers-"));
   const started:string[]=[];
@@ -124,6 +149,98 @@ test("writable native tasks queue in the same project but different projects rea
     rmSync(dir,{recursive:true,force:true});rmSync(other,{recursive:true,force:true});
   }
   expect(started).toEqual(["first","other","same"]);
+});
+
+test("a stale host resume pointer follows only verified handoffs for this session across restarts",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"stale-resume-"));
+  let db!:FakeGemini;
+  try {
+    const f=converse(async(g,_,text,chat)=>{
+      db=g;
+      say(g,chat,text===summaryRequest?checkpoint("summary "+chat):"received "+chat);
+    },undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"shared"});
+    const start=new Conversation(f.context as any,f.shared as any);
+    for(const text of ["start","/compact","step-two","/compact","step-three"]){
+      await start.send({id:crypto.randomUUID(),text},f.emit as any);
+    }
+    expect(f.received("c_3")).toHaveLength(1);
+    const store=await f.shared.store();
+    const read=store.lastPair.bind(store);
+    let busy=2;
+    store.lastPair=id=>{
+      if(id==="c_2"&&busy-->0)throw Object.assign(Error("locked"),{code:"SQLITE_BUSY"});
+      return read(id);
+    };
+    await f.restart(CHAT).send({id:"follow",text:"after reload"},f.emit as any);
+    store.lastPair=read;
+    expect(f.received("c_3")[1]).toBe("after reload");
+    expect(f.received("c_4")).toHaveLength(0);
+    db.name("unrelated","other");
+    const before=f.used.length;
+    await f.restart("unrelated").send({id:"another",text:"never send"},f.emit as any);
+    expect(f.used).toHaveLength(before);
+    expect(ended(f.calls).at(-1)).toBe(true);
+    db.change(store.lastPair(CHAT)[1]!.id,[[3,checkpoint("tampered")],goal(1),finished]);
+    await f.restart(CHAT).send({id:"after-tamper",text:"never send"},f.emit as any);
+    expect(f.used).toHaveLength(before);
+    expect(ended(f.calls).at(-1)).toBe(true);
+  } finally {rmSync(dir,{recursive:true,force:true})}
+});
+
+test("a redelivered completed turn after restart cannot run twice, and identical text with a fresh id still works",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"replayed-"));
+  try {
+    const f=converse(async(g,_,text,chat)=>say(g,chat,"ok"),undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"one"});
+    const first=new Conversation(f.context as any,f.shared as any);
+    const duplicate={id:crypto.randomUUID(),text:"append one"};
+    await first.send(duplicate,f.emit as any);
+    await f.restart(CHAT).send(duplicate,f.emit as any);
+    expect(f.received(CHAT)).toHaveLength(1);
+    await f.restart(CHAT).send({...duplicate,id:crypto.randomUUID()},f.emit as any);
+    expect(f.received(CHAT)).toHaveLength(2);
+    await f.restart(CHAT).send(duplicate,f.emit as any);
+    expect(f.received(CHAT)).toHaveLength(2);
+  } finally {rmSync(dir,{recursive:true,force:true})}
+});
+
+test("lost acknowledgement after a native click keeps the same turn from being sent again", async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"uncertain-"));
+  try {
+    const f=converse(async(g,_,text,chat)=>say(g,chat,"done"),undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"primary"});
+    const session=()=>new Conversation(f.context as any,f.shared as any);
+    const operation={id:crypto.randomUUID(),text:"write once"};
+    const submit=f.app.submit;
+    f.app.submit=async(...args)=>{
+      await submit(...args);
+      throw Error("no acknowledgement");
+    };
+    await session().send(operation,f.emit as any);
+    f.app.submit=submit;
+    await session().send(operation,f.emit as any);
+    expect(f.used.filter(u=>u.startsWith("task "))).toHaveLength(1);
+    expect(f.received(CHAT)).toHaveLength(1);
+    expect(f.received("c_2")).toHaveLength(0);
+    expect(f.calls.some(([k,,,v])=>k==="notice"&&v?.includes("未重复"))).toBe(true);
+  } finally {rmSync(dir,{recursive:true,force:true})}
+});
+
+test("two live instances of the same host session never submit the same turn in parallel",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"dual-instance-"));
+  try {
+    const f=converse(async(g,_,text,chat)=>{await Bun.sleep(100);say(g,chat,"ok")},undefined,"/project",dir);
+    Object.assign(f.context,{sessionId:"one"});
+    const a=new Conversation(f.context as any,f.shared as any);
+    const b=new Conversation(f.context as any,f.shared as any);
+    const prompt={id:crypto.randomUUID(),text:"apply"};
+    await Promise.all([a.send(prompt,f.emit as any),b.send(prompt,f.emit as any)]);
+    expect(f.used.filter(u=>u.startsWith("task "))).toHaveLength(1);
+    await b.send(prompt,f.emit as any);
+    expect(f.received(CHAT)).toHaveLength(1);
+    expect(f.received("c_2")).toHaveLength(0);
+  } finally {rmSync(dir,{recursive:true,force:true})}
 });
 
 test("a restart without a resume id only restores a completed task in the same host session",async()=>{
@@ -1252,6 +1369,29 @@ test("has Gemini take in a message while it works, and goes on until that has it
   expect(ended(calls)).toEqual([false]);
   expect(await conversation.steer({ id: "late", text: "太晚" } as any)).toBe(false);
 }, 3000);
+
+test("a delivered interjection cannot be sent again during the turn or after a restart", async()=>{
+  const root=mkdtempSync(join(tmpdir(),"steer-replay-"));
+  let complete=()=>{};
+  const f=converse(async(db,_,text,chat)=>{
+    if(text.startsWith("start"))db.add(chat,false,[[3,"working"],goal(4),[32,1]]);
+    else complete=()=>say(db,chat,"all done");
+  },undefined,"/project",root);
+  Object.assign(f.context,{sessionId:"shared"});
+  const session=new Conversation(f.context as any,f.shared as any);
+  const sending=session.send({id:"one",text:"start"},f.emit as any);
+  const extra={id:"two",text:"edit once"};
+  try{
+    while(!f.calls.some(([k])=>k==="textDelta"))await Bun.sleep(10);
+    expect(await session.steer(extra)).toBe(true);
+    expect(await session.steer(extra)).toBe(true);
+    complete();
+    await sending;
+    expect(f.received(CHAT).slice(1)).toEqual([extra.text]);
+    await f.restart(CHAT).send(extra,f.emit as any);
+    expect(f.received(CHAT).slice(1)).toEqual([extra.text]);
+  } finally {await session.dispose();rmSync(root,{recursive:true,force:true})}
+});
 
 test("a draft restoration failure does not lose an already sent turn or expose the draft", async () => {
   const { app, calls, send, received } = converse(async (gemini) => say(gemini, CHAT, "收到"), CHAT);

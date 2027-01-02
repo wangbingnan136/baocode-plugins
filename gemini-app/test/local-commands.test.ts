@@ -46,6 +46,23 @@ test("an approved local background job can be queried, but its result never beco
   }finally{await f.clean()}
 });
 
+test("redelivery of a local tool turn cannot prompt for or execute a second action",async()=>{
+  const f=make({localJobs:true});
+  const turn={id:randomUUID(),text:'/jobs start ["/usr/bin/printf","once"]'};
+  try{
+    for(const allow of [true,false]){
+      const sent=f.chat.send(turn,f.ctx.emit);
+      await Bun.sleep(40);
+      const req=f.seen.filter(r=>r[0]==="interactionRequested").at(-1)?.[1];
+      if(req)f.chat.answer(req.id,{type:"question",picks:[[allow?"仅本次允许":"取消"]]});
+      await sent;
+      if (allow) await f.send("/jobs list");
+    }
+    expect(f.seen.filter(r=>r[0]==="interactionRequested")).toHaveLength(1);
+    expect(f.seen.some(r=>r[0]==="notice"&&r[3].includes("未重复"))).toBe(true);
+  } finally {await f.clean()}
+});
+
 test("revoking jobs while its question is open invalidates approval and a replay",async()=>{
   const f=make({localJobs:true});
   try {

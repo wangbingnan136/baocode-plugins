@@ -86,7 +86,7 @@ export class Chat {
   ) {}
 
   /** Sends a letter, in a new chat if there is none yet, and gives it back as Gemini saved it; null when stopped before. */
-  async send(letter: Letter, model: string, signal: AbortSignal, background = false): Promise<Row | null> {
+  async send(letter: Letter, model: string, signal: AbortSignal, background = false, beforeSubmit?: () => void): Promise<Row | null> {
     const { app } = this.gemini;
     if (this.activeModel) throw new GeminiError("上一条任务还未确认停止，请先检查 Gemini。");
     this.signal = signal;
@@ -113,7 +113,7 @@ export class Chat {
       if (signal.aborted) return null;
       await app.pickModel(model, signal);
       if (review) app.checkEmptyTask();
-      const sent = await this.deliver(text, letter, store, signal, model, false, background);
+      const sent = await this.deliver(text, letter, store, signal, model, false, background, beforeSubmit);
       if (!sent) return null;
       if (previous && (previous.has(sent.chat) || store.saved(0, sent.chat)[0]?.id !== sent.id)) {
         throw new GeminiError("无法确认复核任务的归属，未采纳。");
@@ -152,7 +152,7 @@ export class Chat {
   }
 
   /** Has Gemini take in a letter with what it is at work on; false when that has to wait. */
-  async steer(letter: Letter, user = true): Promise<boolean> {
+  async steer(letter: Letter, user = true, beforeSubmit?: () => void): Promise<boolean> {
     const { signal } = this;
     this.joining++;
     try {
@@ -165,7 +165,7 @@ export class Chat {
         this.checkTaskMode(this.gemini.app);
         const body = user && !this.who ? this.expandManual(letter.text) : letter.text;
         const outgoing = body === letter.text ? letter : { ...letter, text: body };
-        return (await this.deliver(textOf(outgoing), outgoing, store, signal, this.activeModel, true)) !== null;
+        return (await this.deliver(textOf(outgoing), outgoing, store, signal, this.activeModel, true, false, beforeSubmit)) !== null;
       }, signal);
     } finally {
       this.joining--;
@@ -175,11 +175,20 @@ export class Chat {
   /** Has Gemini stop what it is at work on. */
   async stop(background = false): Promise<void> {
     const { app } = this.gemini;
+    // A pending question has no Stop button. It can be left on the Mac without claiming the window.
+    if (!background && this.activeModel && this.id && this.request && !this.request.answer) {
+      const store = await this.gemini.store();
+      if (await readWhenReady(() => waitingForInput(store, this.id!))) {
+        this.settle();
+        this.activeModel = undefined;
+        return;
+      }
+    }
     await app.exclusive(async () => {
       if (!this.activeModel) return;
       const store = await this.gemini.store();
       // The polling loop may already have withdrawn the local card while we waited for the window.
-      if (!background && this.id && waitingForInput(store, this.id)) {
+      if (!background && this.id && await readWhenReady(() => waitingForInput(store, this.id!))) {
         this.settle();
         this.activeModel = undefined;
         return;
@@ -374,13 +383,14 @@ export class Chat {
   }
 
   /** Puts a text into the chat on show, and gives it back as Gemini saved it. */
-  private async deliver(text: string, { images = [] }: Letter, store: Store, signal: AbortSignal, model: string, atOnce = false, background = false): Promise<Row | null> {
+  private async deliver(text: string, { images = [] }: Letter, store: Store, signal: AbortSignal, model: string, atOnce = false, background = false, beforeSubmit?: () => void): Promise<Row | null> {
     if (signal.aborted) return null;
     const { app } = this.gemini;
     const attached = saveImages(images);
     try {
       // Opening a chat may have brought in older messages, so look only from here on.
       const before = await readWhenReady(() => store.latest(), signal);
+      beforeSubmit?.();
       const draft = await app.submit(text, attached.files, atOnce, signal, undefined, { model, background, chat: this.id });
       if (draft === null) return null;
       // Until Gemini has saved the message its window has to stay on it.

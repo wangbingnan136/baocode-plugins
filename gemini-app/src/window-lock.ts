@@ -31,6 +31,17 @@ function markerFd(path: string, create: boolean) {
   } catch { /* No verified owner. Keep the window in place. */ }
 }
 
+// Keep a stable inode across handovers. A crashed plugin releases flock automatically.
+export function lockSession(path: string) {
+  const fd = markerFd(path, true);
+  if (fd === undefined) throw Error("无法锁定任务回执，未提交操作。");
+  if (flock(fd, 2 | 4) !== 0) {
+    closeSync(fd);
+    throw Error("同一会话仍有实例在处理上一轮，未重复提交。");
+  }
+  return fd;
+}
+
 export function trackReply(chat: string, text: string) {
   const path = marker(chat, text);
   const fd = markerFd(path, true);
