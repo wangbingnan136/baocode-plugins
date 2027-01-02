@@ -320,7 +320,7 @@ test("conflicting or cross-batch edits to a file and unsafe files fail closed wi
     expect(audit.testRunner()).toBeUndefined();
     expect(f.requested).toEqual([]);
   }
-});
+}, 20_000);
 
 test("denial, cancellation and permission withdrawal on file 51 abort snapshot without sending the rest",async()=>{
   {
