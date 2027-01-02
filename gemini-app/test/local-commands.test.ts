@@ -27,6 +27,18 @@ test("local commands don't send tools, jobs or arguments to the model, even when
   }finally{await f.clean()}
 });
 
+test("duel and replay are local, opt-in, and cannot be sent as native prompts or as steering",async()=>{
+  const f=make();
+  try {
+    await f.send("/duel run hidden test");
+    await f.send("/duel replay trial-invalid");
+    expect(await f.chat.steer({id:"s",text:"/duel run do not send"} as any)).toBe(false);
+    expect(f.seen.filter(r=>r[0]==="assistantDone" && r[2].includes("未启用"))).toHaveLength(2);
+    expect(JSON.stringify(f.seen)).not.toContain("unexpected model");
+    expect(f.seen.filter(r=>r[0]==="interactionRequested")).toBeEmpty();
+  }finally{await f.clean()}
+});
+
 test("worktrees are opt-in local turns, never native submissions or inherited permissions",async()=>{
   const f=make();
   try {

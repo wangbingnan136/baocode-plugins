@@ -482,7 +482,7 @@ export function sanitizeTestOutput(
   text = text.replace(/\b(Authorization\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?[^\s"'`]+/gi, "$1[REDACTED]");
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{8,}=*/gi, "$1 [REDACTED]");
   text = text.replace(
-    /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|secret|token|credential|key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'`&;,]+)/gi,
+    /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|secret|token|credential|key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'`&;,]+)/gi,
     "$1[REDACTED]",
   );
   text = text.replace(

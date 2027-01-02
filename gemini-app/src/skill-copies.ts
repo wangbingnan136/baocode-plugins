@@ -23,7 +23,7 @@ export interface SkillPreparation {
 
 const DEFAULT_BASE = join(tmpdir(), "baocode-gemini-app", "skills-v3");
 const NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}._:-]{0,127}$/u;
-const RESERVED_COMMANDS = new Set(["context", "compact", "l2", "l3", "mcp", "native-mcp", "fast", "recover", "colleagues", "jobs", "host-tools","worktrees"]);
+const RESERVED_COMMANDS = new Set(["context", "compact", "l2", "l3", "mcp", "native-mcp", "fast", "recover", "colleagues", "jobs", "host-tools","worktrees","duel"]);
 const MAX_SKILL_BYTES = 32 * 1024 * 1024;
 const MAX_SKILL_FILES = 2000;
 const MAX_SKILL_DEPTH = 8;

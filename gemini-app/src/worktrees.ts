@@ -124,7 +124,7 @@ function checkTrusted(ctx: KernelSessionContext): void {
   }
 }
 
-function captureScope(ctx: KernelSessionContext): Scope {
+export function captureScope(ctx: KernelSessionContext): Scope {
   checkTrusted(ctx);
   const realCwd = realDirectory(ctx.cwd);
   if (!realCwd) throw new Error("当前 cwd 不存在或不是可核实的本地目录。");
@@ -143,7 +143,7 @@ function captureScope(ctx: KernelSessionContext): Scope {
   };
 }
 
-function assertScope(ctx: KernelSessionContext, scope: Scope): void {
+export function assertScope(ctx: KernelSessionContext, scope: Scope): void {
   checkTrusted(ctx);
   if (
     ctx.cwd !== scope.rawCwd ||
@@ -234,16 +234,16 @@ function runGit(
     let overflow = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const append = (which: "stdout" | "stderr", chunk: Buffer) => {
-      if (which === "stdout") stdout += chunk.toString("utf8");
-      else stderr += chunk.toString("utf8");
+    const append = (which: "stdout" | "stderr", chunk: string) => {
+      if (which === "stdout") stdout += chunk;
+      else stderr += chunk;
       if (stdout.length + stderr.length > MAX_GIT_OUTPUT) {
         overflow = true;
         child.kill("SIGKILL");
       }
     };
-    child.stdout.on("data", (chunk: Buffer) => append("stdout", chunk));
-    child.stderr.on("data", (chunk: Buffer) => append("stderr", chunk));
+    child.stdout.setEncoding("utf8").on("data", chunk => append("stdout", chunk));
+    child.stderr.setEncoding("utf8").on("data", chunk => append("stderr", chunk));
 
     const finish = (error?: Error, result?: GitResult) => {
       if (settled) return;
@@ -328,6 +328,45 @@ async function headCommit(cwd: string, signal: AbortSignal): Promise<string> {
     throw new Error("仓库没有可用的已提交 HEAD，未创建工作树。");
   }
   return commit;
+}
+
+// Review only named, committed blobs. Do not stage anything, run filters or copy a dirty worktree.
+export async function trialBase(root:string, paths:string[], signal:AbortSignal) {
+  const repo=await inspectRepo(root,signal);
+  const head=await headCommit(root,signal);
+  const listing=await runGit(["--literal-pathspecs","ls-tree","-z",head,"--",...paths],root,signal);
+  const blobs=new Map<string,string>();
+  for(const item of listing.stdout.split("\0").filter(Boolean)){
+    const row=/^100(?:644|755) blob ([0-9a-f]+)\t(.+)$/.exec(item);
+    if(!row)throw Error("只支持明确指定的普通 Git 文件。");
+    blobs.set(row[2]!,row[1]!);
+  }
+  if(listing.code!==0 || paths.some(p=>!blobs.has(p)))throw Error("盲测文件未全部纳入 HEAD。");
+  const read=()=>{
+    let bytes=0;
+    return paths.map(path=>{
+      const full=join(root,path);
+      const st=lstatSync(full);
+      if(!st.isFile()||st.nlink!==1||realpathSync(full)!==full||(bytes+=st.size)>46000)throw Error("文件过大、包含链接或范围不明确。");
+      const content=readFileSync(full);
+      const oid=createHash(repo.objectFormat).update("blob "+content.length+"\0").update(content).digest("hex");
+      if(oid!==blobs.get(path))throw Error("指定文件与已提交版本不一致，未覆盖任何改动。");
+      const text=content.toString("utf8");
+      if(text.includes("\0")||!Buffer.from(text).equals(content))throw Error("只接受 UTF-8 文本。");
+      return {path,text};
+    });
+  };
+  return {head,files:read(),read,async verify(){
+    if(await headCommit(root,signal)!==head)throw Error("盲测基线已经变化。");
+    read();
+  }};
+}
+
+export async function trialPatch(dir:string,side:"A"|"B",signal:AbortSignal){
+  const diff=await runGit(["diff","--no-index","--no-prefix","--no-ext-diff","--no-textconv",
+    "--no-color","--no-renames","--","base",side],dir,signal);
+  if(diff.code!==1 || !diff.stdout.startsWith("diff --git "))throw Error("无法生成可核验的候选补丁。");
+  return diff.stdout;
 }
 
 function worktreeBase(root: string): string {

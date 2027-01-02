@@ -128,6 +128,7 @@ export class Conversation {
       }
       if (!listMcp) releaseSession = this.delivery.claim();
       const needsProject=(!local && !listMcp && !/^\/context(?:\s|$)/.test(turn.text.trim())) ||
+        (local?.command==="duel" && !!this.ctx.host.config?.blindSuite) ||
         (local?.command==="worktrees" && /^new\s/.test(local.input) && this.ctx.host.config?.localWorktrees===true) ||
         (local?.command==="fast" && /^(apply_edits|run_checks)\s/.test(local.input));
       const job=this.tools.runningJob;

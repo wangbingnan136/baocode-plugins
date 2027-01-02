@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-gemini-app",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Native Gemini tasks on macOS",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -10,6 +10,7 @@
   },
   "files": [
     "src",
+    "examples/duel",
     "helper",
     "icon.svg",
     "LICENSE-icon",
@@ -51,6 +52,14 @@
       "macos"
     ],
     "configSchema": {
+      "blindSuite": {
+        "type": "string",
+        "title": { "zh": "双方案盲测清单（可选）", "en": "Blind comparison suite (optional)" },
+        "description": {
+          "zh": "留空关闭。填仓库外 JSON 清单的绝对路径。/duel run 经确认使用两个 Neon 任务和本机隔离测试，保留候选改动供复验，不自动合并。",
+          "en": "Leave empty to disable. Set a JSON suite path outside the repository. /duel run requests two Neon tasks and sandboxed tests after approval. Candidate edits are retained for replay. No automatic merge."
+        }
+      },
       "localWorktrees": {
         "type": "boolean", "default": false,
         "title": { "zh": "独立 Git 工作树", "en": "Isolated Git worktrees" },

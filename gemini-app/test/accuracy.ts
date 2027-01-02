@@ -1,4 +1,4 @@
-// Manual macOS comparison. No account or window access without --live.
+// Manual macOS comparison. Native tasks only with --live or --live-code.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, lstatSync, realpathSync, mkdirSync } from "node:fs";
@@ -26,6 +26,27 @@ function fixture(root:string) {
 function instruction(dir:string, index:number) {
   return "独立编程验收 "+(index+1)+"，仅限 "+dir+"。"+(index===0?"非保密验收编号 "+sentinel+"。":"")+
     rules[index]+" 本轮仅用原生文件工具读改本目录的 "+files.slice(0,index+1).join("、")+"，保留 golden.txt 字节、换行和文件名。禁止其他文件操作、终端、联网、授权变更和委派。使用纯 JS，不引入依赖。测试由外部运行。";
+}
+
+// Same task-mode harness, without a folder grant. Carry current files forward, never the oracle or prior tests.
+function codeRequest(dir:string,index:number) {
+  const current=Object.fromEntries(files.slice(0,index+1).map(f=>[f,readFileSync(join(dir,f),"utf8")]));
+  return "独立编程验收第 "+(index+1)+" 轮。"+(index===0?"非保密验收编号 "+sentinel+"。":"")+rules[index]+
+    "只用给定材料，禁止任何工具、委派、文件操作或联网。只返回 JSON，无 Markdown，格式 "+
+    '{"files":{"文件名":"完整的纯 JS 源码"},"receipt":"验收编号"}。files 只返回 '+
+    (index===1?files.slice(0,2).join(" 和 "):files[index])+"。receipt 前两轮留空。现有代码如下\n"+JSON.stringify(current);
+}
+
+function acceptCode(dir:string,index:number,text:string) {
+  const result=JSON.parse(text);
+  const names=index===1?files.slice(0,2):[files[index]!];
+  assert.deepEqual(Object.keys(result.files).sort(),names.toSorted());
+  for(const f of names){
+    const source=result.files[f];
+    assert(typeof source==="string"&&source.length>0&&Buffer.byteLength(source)<50000&&!source.includes("\0"));
+  }
+  for(const f of names)writeFileSync(join(dir,f),result.files[f]);
+  return index!==2||result.receipt===sentinel;
 }
 
 type Row={id:string,rev:number,cents:number};
@@ -148,6 +169,11 @@ function selfCheck(root:string){
   assert.deepEqual(oracle([row("id",1,4),row("id",1,0),row("id",0,9)],true),[row("id",1,0)]);
   const dir=join(root,"reference");
   fixture(dir);
+  assert(codeRequest(dir,0).includes(sentinel)&&!codeRequest(dir,1).includes(sentinel));
+  assert.throws(()=>acceptCode(dir,0,JSON.stringify({files:{"golden.txt":"bad"}})));
+  const example={files:{"ledger.cjs":emptyModule},receipt:sentinel};
+  assert(acceptCode(dir,2,JSON.stringify(example)));
+  assert(!acceptCode(dir,2,JSON.stringify({...example,receipt:""})));
   assert.equal(score(dir,0).passed,0);
   const base=`module.exports=rows=>{
     const out=[];
@@ -186,9 +212,13 @@ function selfCheck(root:string){
   console.log("checker self-test only", final);
 }
 
-async function live(root:string) {
-  const screen=spawnSync("/usr/sbin/ioreg",["-n","Root","-d1"],{encoding:"utf8"});
-  assert(screen.status===0 && !screen.stdout.includes('"CGSSessionScreenIsLocked"=Yes'),"Mac locked or unavailable. No tasks submitted.");
+async function live(root:string,codeOnly:boolean) {
+  function unlocked(){
+    const screen=spawnSync("/usr/sbin/ioreg",["-n","Root","-d1"],{encoding:"utf8"});
+    assert(screen.status===0 && screen.stdout.includes('"kCGSSessionOnConsoleKey"=Yes') &&
+      !screen.stdout.includes('"CGSSessionScreenIsLocked"=Yes'),"Mac locked or unavailable. Stopped.");
+  }
+  unlocked();
   const {GeminiApp}=await import("../src/app");
   const {Store,findStore}=await import("../src/store");
   const {loadKey}=await import("../src/key");
@@ -198,18 +228,21 @@ async function live(root:string) {
   const seen=new Set<string>(), ours=new Set<string>();
   class TestWindow extends GeminiApp {
     async startTask(){
+      unlocked();
       this.checkReviewWindow(true);
       await super.startTask(undefined);
       this.checkEmptyTask();
       return false;
     }
     async show(chat:string){
+      unlocked();
       this.checkReviewWindow(true);
       assert(ours.has(chat)&&this.listed(chat));
       await super.show(chat,null);
       assert.equal(this.selected(chat),chat);
     }
     async submit(...args:Parameters<InstanceType<typeof GeminiApp>["submit"]>){
+      unlocked();
       this.checkReviewWindow(true);
       const selection=args[5];
       assert(selection?.model==="Neon"&&!args[1]?.length);
@@ -239,7 +272,7 @@ async function live(root:string) {
       const label=compact?"restarted-handoffs":"continuous-task";
       const cwd=join(root,label);
       fixture(cwd);
-      let id:string|undefined, answer="", interrupted=true;
+      let id:string|undefined, answer="", interrupted=true,blocked=false;
       const started=Date.now();
       const emit=new Proxy({
         state(state:any){
@@ -251,11 +284,11 @@ async function live(root:string) {
             id=chat;
           }
         },
-        interactionRequested(){throw Error("Stopped at a Gemini confirmation card")},
+        interactionRequested(){blocked=true;throw Error("Stopped at a Gemini confirmation card")},
         assistantDone(_:string,s:string){answer=s},
         turnEnded(_:string,info:any){interrupted=info.interrupted},
       },{get:(t,k)=>Reflect.get(t,k)??(()=>{})});
-      const ctx={sessionId:randomUUID(),settings:{context:"default"},cwd,model:"Neon",emit,
+      const ctx={sessionId:randomUUID(),settings:{context:"default"},cwd:codeOnly?undefined:cwd,model:"Neon",emit,
         host:{pluginDataDir:join(root,"receipts"),config:{reviewMode:"off"}},brief:{files:[],skills:[]},mcpServers:[]};
       const shared={app,store:async()=>db,backup:()=>join(root,"unused"),reviewer:()=>{throw Error("Unexpected reviewer")}};
       const make=()=>new Conversation({...ctx,instanceId:randomUUID(),resume:id?{id}:undefined} as any,shared);
@@ -264,18 +297,21 @@ async function live(root:string) {
         answer="";interrupted=true;
         const timeout=setTimeout(()=>void session.dispose(),180000);
         try{await session.send({id:randomUUID(),text},emit as any)}finally{clearTimeout(timeout)}
+        assert(!blocked,"Stopped at a Gemini confirmation card");
         assert(id&&!interrupted,"Task interrupted or needs user action");
         const reply=readReply(db.lastPair(id).at(-1)!.message);
         assert(reply.finished&&reply.state==="done"&&matchesPicker(reply.reported??"","Neon"));
+        if(codeOnly)assert(!reply.steps.length&&!reply.errands.length&&!reply.helpers.length&&!reply.files.length,"Unexpected tool use");
       };
       try{
         for(let i=0;i<rules.length;i++){
           const previous=id;
           if(i&&compact){await turn("/compact");await session.dispose();session=make()}
-          await turn(instruction(cwd,i));
+          await turn(codeOnly?codeRequest(cwd,i):instruction(cwd,i));
           if(i)assert.equal(previous!==id,compact);
+          const remembered=codeOnly?acceptCode(cwd,i,answer):i<2||answer.includes(sentinel);
           const counts=score(cwd,i);
-          const result={label,stage:i+1,...counts,remembered:i<2||answer.includes(sentinel),ms:Date.now()-started};
+          const result={label,codeOnly,stage:i+1,...counts,remembered,ms:Date.now()-started};
           console.log(result);
           results.push(result);
         }
@@ -290,6 +326,7 @@ if(import.meta.main){
   const root=realpathSync(mkdtempSync(join(tmpdir(),"neon-accuracy-")));
   try{
     selfCheck(root);
-    if(process.argv.includes("--live"))await live(root);
+    const codeOnly=process.argv.includes("--live-code");
+    if(process.argv.includes("--live")||codeOnly)await live(root,codeOnly);
   }finally{rmSync(root,{recursive:true,force:true})}
 }

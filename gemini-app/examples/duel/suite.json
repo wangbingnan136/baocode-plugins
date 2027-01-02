@@ -1,0 +1,10 @@
+{
+  "files": ["lib.cjs"],
+  "support": ["cli.cjs"],
+  "entry": "cli.cjs",
+  "cases": [
+    {"stdin":"-98761\n","stdout":"98761\n"},
+    {"stdin":"713\n","stdout":"713\n"},
+    {"stdin":"0\n","stdout":"0\n"}
+  ]
+}

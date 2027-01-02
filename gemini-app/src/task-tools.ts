@@ -7,8 +7,10 @@ import { hostTools } from "./host-tools";
 import { fastEnabled, fastServer } from "./fast-install";
 import { runFast } from "./fast";
 import { worktrees } from "./worktrees";
+import { duel } from "./duel";
 
 export const localCommands: KernelCommand[] = [
+  { name:"duel",description:"两个独立 Neon 方案与隐藏用例回放",subcommands:["run","replay"] },
   { name:"worktrees",description:"独立 Git 工作树与合并预检",subcommands:["list","new","check"] },
   { name:"jobs", description:"本机后台命令与工作流",subcommands:["list","start","status","input","stop","wait","workflow","remind"] },
   { name:"colleagues", description:"管理任务模式的同事", subcommands:["list","new","send","stop"] },
@@ -17,7 +19,7 @@ export const localCommands: KernelCommand[] = [
 ];
 
 export function localRequest(text: string) {
-  const match = /^\/(jobs|colleagues|host-tools|fast|worktrees)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const match = /^\/(jobs|colleagues|host-tools|fast|worktrees|duel)(?:\s+([\s\S]*))?$/.exec(text.trim());
   return match ? { command:match[1]!,input:match[2]?.trim() || "" } : undefined;
 }
 
@@ -29,7 +31,7 @@ export class TaskTools {
   private workers:KernelTask[]=[];
   private processes:KernelTask[]=[];
 
-  constructor(private ctx: KernelSessionContext, gemini: Gemini) {
+  constructor(private ctx: KernelSessionContext, private gemini: Gemini) {
     this.colleagues=new Colleagues(ctx,gemini,tasks=>{this.workers=tasks;this.publish()});
   }
 
@@ -43,7 +45,7 @@ export class TaskTools {
     const ctx=this.ctx;
     if(signal.aborted || this.pending || ctx.approvesAll || ctx.workspace?.approvesAll) return false;
     const {cwd, instanceId, sessionId, accountId} = ctx;
-    const {hostTools,localJobs,localWorktrees} = ctx.host.config ?? {};
+    const {hostTools,localJobs,localWorktrees,blindSuite} = ctx.host.config ?? {};
     const enabled = fastEnabled(ctx.host);
     const id=crypto.randomUUID();
     return new Promise<boolean>(resolve=>{
@@ -60,7 +62,7 @@ export class TaskTools {
           !ctx.approvesAll && !ctx.workspace?.approvesAll && !Array.isArray(ctx.workspace?.tools) &&
           ctx.permissionMode!=="plan" && ctx.settings.mode!=="plan" && fastEnabled(ctx.host)===enabled &&
           ctx.host.config?.hostTools===hostTools && ctx.host.config?.localJobs===localJobs &&
-          ctx.host.config?.localWorktrees===localWorktrees);
+          ctx.host.config?.localWorktrees===localWorktrees && ctx.host.config?.blindSuite===blindSuite);
       };
       this.pending={id,finish};
       signal.addEventListener("abort",cancel,{once:true});
@@ -84,6 +86,7 @@ export class TaskTools {
     const {cwd,host,hostInfo,workspace}=this.ctx;
     if(hostInfo?.isRemote || Array.isArray(workspace?.tools) || this.ctx.permissionMode==="plan" || this.ctx.settings.mode==="plan")
       throw Error("当前工作区不允许手动工具。");
+    if(command==="duel")return duel(this.ctx,this.gemini,input,model,signal,this.approve);
     if(command==="worktrees"){
       if(host.config?.localWorktrees!==true)return "独立工作树未启用。";
       return worktrees(this.ctx,input,signal,this.approve);
