@@ -80,7 +80,7 @@ export class Conversation {
       sessionId: this.chat.id, model: { options: MODELS, selected: this.model }, commands: [...contextCommands, ...reviewCommands, ...localCommands,
         { name: "recover", description: "只接收上次中断的任务结果，不重复发送" },
         { name: "native-mcp", description: "查看 App 工具缓存与本轮调用记录" }],
-      mcpServers: this.nativeMcp.servers(),
+      mcpServers: this.nativeMcp.forHost(ctx.host.appVersion),
       contextSize: { options: picker.defaultContexts, selected: this.contextSize },
     });
     ctx.emit.health({ status: "ready" });
@@ -390,7 +390,7 @@ export class Conversation {
 
   mcp({ action }: { action: string }) {
     if (action !== "refresh") return { ok: false };
-    const servers = this.nativeMcp.servers();
+    const servers = this.nativeMcp.forHost(this.ctx.host.appVersion);
     this.ctx.emit.state({ mcpServers: servers });
     return { servers };
   }

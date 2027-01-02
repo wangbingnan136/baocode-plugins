@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -109,8 +109,9 @@ test("does not take a file for a new one when it cannot tell what it held", asyn
   const { folder, copy, backUp, file } = project();
   // An earlier turn's copy.
   backUp();
+  // Use a boundary between the two filesystem timestamps, independent of the runner clock.
+  const changes = new Changes(folder, [copy], statSync(copy).birthtimeMs + 1);
   await Bun.sleep(20);
-  const changes = new Changes(folder, [copy], Date.now());
   // Put in place anew, so that the file itself is younger than the turn.
   writeFileSync(file("next"), "变\n");
   renameSync(file("next"), file("old.txt"));

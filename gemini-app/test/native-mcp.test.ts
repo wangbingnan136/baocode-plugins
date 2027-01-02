@@ -16,6 +16,9 @@ test("name-only matches, stale and empty caches never establish an App connectio
     const set=(t:number, ops:unknown[])=>writeFileSync(cache,JSON.stringify({servers:{[id]:{cachedAtUnixSeconds:t,runtimeFingerprint:"x",operations:ops}}}));
     writeFileSync(cfg,JSON.stringify({mcpServers:{demo:{command:"absent"}}}));
     set(1,[]);
+    expect(m.forHost("0.13.0+61")).toEqual([]);
+    expect(m.forHost("unknown")).toEqual([]);
+    expect(m.forHost("0.14.0+62")).toEqual(m.servers());
     expect(m.servers()).toEqual([{name,scope:"native",status:"pending",tools:[]}]);
     expect(m.describe()).toContain("未确认");
     expect(m.describe()).not.toContain("private-value");

@@ -60,6 +60,12 @@ export class NativeMcp {
     return this.snapshot;
   }
 
+  // Older hosts merge native and host servers with the same name.
+  forHost(version: string): McpServer[] {
+    const match = /^(\d+)\.(\d+)\./.exec(version);
+    return match && (+match[1]! > 0 || +match[2]! >= 14) ? this.servers() : [];
+  }
+
   servers(): McpServer[] {
     return this.entries().map(({name,tools})=>({name,scope:"native",status:"pending",tools}));
   }
