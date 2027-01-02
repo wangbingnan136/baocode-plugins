@@ -64,6 +64,40 @@ test("a level change by Gemini does not block the selected task model", async ()
   expect(clicks).toBe(1);
 });
 
+test("switching a resumed task to Ask while composing never clicks send", async () => {
+  const app = new GeminiApp(false);
+  let draft = "", clicks = 0;
+  const box = { text: () => draft, setText: (_: string, text: string) => { draft = text; return true; }, is: (e: unknown) => e === box };
+  Object.assign(app, {
+    selected: () => "c_test",
+    composer: () => box,
+    control: (id: string) => {
+      if (id === "tab_stop_model_selector") return { label: "Neon" };
+      if (id === "chat-input-mode-ask") return {flag: (): boolean =>  !!draft};
+      return id === "send_button" && draft ? { flag: (): boolean =>  true, perform() { clicks++; return true; } } : null;
+    },
+  });
+  await expect(app.submit("do work", [], false, undefined, undefined, {model:"Neon",chat:"c_test"})).rejects.toThrow();
+  expect([draft,clicks]).toEqual(["",0]);
+});
+
+test("a newly selected sidebar conversation invalidates the empty composer at click time",async()=>{
+  const app=new GeminiApp(false);
+  let draft="",scans=0;
+  const box={text:()=>draft,setText:(_:string,text:string)=>{draft=text;return true;},is:(e:unknown)=>e===box};
+  Object.assign(app,{
+    composer:()=>box,
+    selected:()=>{scans++;return draft?"unrelated":null},
+    control:(id:string)=>{
+      if(id==="chat-input-mode-assign")return {flag: (): boolean => true};
+      if(id==="tab_stop_model_selector")return {label:"Neon"};
+      return id==="send_button"&&draft?{flag: (): boolean => true,perform:()=>{throw Error("clicked")}}:null;
+    },
+  });
+  await expect(app.submit("task",[],false,undefined,undefined,{model:"Neon",chat:null})).rejects.toThrow("changed");
+  expect([draft,scans]).toEqual(["",1]);
+});
+
 test("a picker change during composition stops the send and restores the draft", async () => {
   const app = new GeminiApp(false);
   let draft = "unsent", clicks = 0;

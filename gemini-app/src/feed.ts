@@ -52,20 +52,16 @@ const isWhole = (text: string) =>
 const changesFiles = ({ source, tool }: Step) =>
   source === "client" && (KINDS[tool] === "edit" || tool === "run_command" || tool === "run_python");
 
-/** `told`: whether changes are listed as they are found, so that a step need not name a file itself. */
-function drawStep(step: Step, status: "running" | "succeeded", startedAt: number, told: boolean): ChatItem {
-  if (step.command) return { t: "terminal", command: step.command, description: step.title, output: "", status, startedAt };
-  const kind = KINDS[step.tool] ?? "other";
-  return {
-    t: "tool",
-    // BaoCode lists what was edited, and would take these words for the name of a file that is not known yet.
-    kind: kind === "edit" && (told || !step.path) ? "other" : kind,
-    tool: step.tool === "search" ? "WebSearch" : step.tool,
-    target: step.title,
-    status,
-    ...(kind === "web" ? { input: { query: step.title } } : {}),
-    ...(step.path ? { path: step.path } : {}),
-  };
+function scoped(steps: Step[], owner: string, message: number): Step[] {
+  return steps.map((s, i) => ({ ...s, id: JSON.stringify([owner, s.source, s.tool, s.id || [message, i]]) }));
+}
+
+// Older hosts close a running tool as successful. Native events do not carry an exit status.
+function drawStep(step: Step, running: boolean, reason: string): ChatItem {
+  const label = [step.tool, step.title !== step.tool ? step.title : "", step.path].filter(Boolean).join(" · ");
+  if (step.denied) return { t: "tool", tool: step.tool, kind: "other", target: step.title, status: "denied" };
+  if (running) return { t: "live", label };
+  return { t: "notice", kind: "info", text: label + " · " + reason };
 }
 
 function drawEdit({ path, edit }: Change): ChatItem {
@@ -88,16 +84,9 @@ function drawTodos(todos: Todo[]): ChatItem {
   };
 }
 
-function drawHelper(helper: Helper, id: string, startedAt: number): ChatItem {
-  return {
-    t: "agent",
-    id,
-    description: helper.name,
-    status: helper.done ? "succeeded" : "running",
-    startedAt,
-    toolUses: helper.steps,
-    ...(helper.done ? { result: helper.doing } : { activity: helper.doing }),
-  };
+function drawHelper(helper: Helper): ChatItem {
+  const label = [helper.name, helper.doing].filter(Boolean).join(" · ");
+  return helper.done ? { t: "notice", kind: "info", text: label + " · 已结束，结果未确认" } : { t: "live", label };
 }
 
 /**
@@ -118,6 +107,7 @@ export class Feed {
   private readonly steps = new Map<string, Step>();
   /** The steps under way. Gemini does not say when one ends; it has once something comes after it. */
   private readonly running = new Set<string>();
+  private reason = "已结束，结果未确认";
   /** How many changes have been told. */
   private told = 0;
   /** How many colleagues have been sent for. */
@@ -140,7 +130,7 @@ export class Feed {
     this.drawn.set(message, reply.media);
     this.changes?.name(reply.files);
     // Helpers have cards of their own.
-    const steps = reply.steps.filter((step) => step.tool !== "invoke_subagent");
+    const steps = scoped(reply.steps.filter((step) => step.tool !== "invoke_subagent"), "main", message);
     const more = steps.filter((step) => !this.steps.has(step.id));
 
     this.think(reply);
@@ -170,7 +160,7 @@ export class Feed {
       if ((showList && !hasList) || helpers) this.interrupt(false);
     }
     if (showList) this.card("todos", () => drawTodos(reply.todos));
-    for (const helper of reply.helpers) this.card(helper.id, (startedAt) => drawHelper(helper, helper.id, startedAt));
+    for (const helper of reply.helpers) this.card(helper.id, () => drawHelper(helper));
     this.think(reply);
     this.drawCards();
   }
@@ -190,7 +180,8 @@ export class Feed {
     let ended = {};
     let running: string[] = [];
     let said = "";
-    this.card(`errand ${++this.errands}`, (startedAt) => ({
+    const owner = `errand ${++this.errands}`;
+    this.card(owner, (startedAt) => ({
       ...{ t: "agent", description: name, prompt: task, status: "running", startedAt },
       ...ended,
     }));
@@ -212,7 +203,7 @@ export class Feed {
     const hear = ({ steps, files, text }: Reply) => {
       if (!this.away.has(end)) return;
       this.changes?.name(files);
-      const more = steps.filter((step) => !this.steps.has(step.id));
+      const more = scoped(steps, owner, 0).filter((step) => !this.steps.has(step.id));
       if (more.length || text !== said) endSteps();
       said = text;
       for (const step of more) {
@@ -231,7 +222,8 @@ export class Feed {
   }
 
   /** Nothing more comes; `final` when the last text is the answer rather than cut short. `files` has the media, if saved. */
-  close(final: boolean, files: (string | null)[] = []): void {
+  close(final: boolean, files: (string | null)[] = [], reason?: string): void {
+    if (!final) this.reason = reason ?? "任务中断，结果未确认";
     this.endSteps();
     const shown = show(this.media, files, this.picture);
     if (shown) {
@@ -285,10 +277,7 @@ export class Feed {
   }
 
   private showStep({ id }: Step): void {
-    this.card(id, (startedAt) => {
-      const status = this.running.has(id) ? "running" : "succeeded";
-      return drawStep(this.steps.get(id)!, status, startedAt, this.changes?.able ?? false);
-    });
+    this.card(id, () => drawStep(this.steps.get(id)!, this.running.has(id), this.reason));
   }
 
   /** Ends what is being written, and brings the cards up to date. */

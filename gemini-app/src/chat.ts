@@ -3,13 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InteractionAnswer, KernelSessionContext, KernelTurn, Question } from "@baocode/kernel-sdk";
 
-import { MEDIA, sessionRules, sessionServers, shareSkills } from "./abilities";
+import { MEDIA, memoryScopeNote, sessionRules, sessionServers } from "./abilities";
 import { type GeminiApp, GeminiError, PATIENCE_MS, until } from "./app";
 import { opening } from "./opening";
+import { expandManualSkill, hookAndToolNotes, prepareSkills } from "./skill-copies";
 import type { Reviewer } from "./reviewer";
 import { collect, match } from "./media";
 import { type Card, type Reply, readReply } from "./reply";
 import type { Row, Store } from "./store";
+import { readWhenReady, transientRead } from "./store";
 import { trackReply } from "./window-lock";
 
 /** What every conversation shares: one Gemini window and one file of chats. */
@@ -90,7 +92,7 @@ export class Chat {
     const store = await this.gemini.store();
     return app.exclusive(async () => {
       if (signal.aborted) return null;
-      if (this.id && waitingForInput(store, this.id)) {
+      if (this.id && await readWhenReady(() => waitingForInput(store, this.id!), signal)) {
         throw new GeminiError("Gemini 正等你在 Mac 上回答。请先处理原任务中的卡片，不要重发操作。");
       }
       const review = background && !this.id;
@@ -100,8 +102,13 @@ export class Chat {
         app.selected(undefined, previous);
         await app.startTask(undefined);
       } else if (background) app.checkReviewWindow(true);
-      if (this.id) await this.show(store);
-      const text = this.id || review ? textOf(letter) : await this.begin(letter);
+      if (this.id) {
+        await this.show(store);
+        this.checkTaskMode(app);
+      }
+      const body = background || this.who ? letter.text : this.expandManual(letter.text);
+      const outgoing: Letter = body === letter.text ? letter : { ...letter, text: body };
+      const text = this.id || review ? textOf(outgoing) : await this.begin(outgoing);
       if (signal.aborted) return null;
       await app.pickModel(model, signal);
       if (review) app.checkEmptyTask();
@@ -116,8 +123,30 @@ export class Chat {
     }, signal);
   }
 
+  /** Reattach to a verified native turn without replaying its instructions. */
+  async recover(row: Row, model: string, signal: AbortSignal, tell: (index: number, reply: Reply) => void) {
+    if (this.activeModel || row.chat !== this.id) throw new GeminiError("任务归属发生变化，未重新发送。");
+    const store = await this.gemini.store();
+    const history = await readWhenReady(() => store.following(row), signal);
+    const boundary = history.findIndex((r, i) => {
+      const previous = history[i-1];
+      if (!r.fromUser || !previous || previous.fromUser) return false;
+      const reply = readReply(previous.message);
+      return reply.finished && reply.state === "done";
+    });
+    if (boundary >= 0) {
+      const completed = history.slice(0,boundary).filter(r=>!r.fromUser).map(r=>readReply(r.message));
+      completed.forEach((reply,i)=>tell(i,reply));
+      this.ctx.emit.notice(row.id+":later","warning","原任务已有后续消息。仅恢复先前已完成的回复，未处理后续操作。");
+      return completed;
+    }
+    this.signal = signal;
+    this.activeModel = model;
+    return this.follow(row, tell);
+  }
+
   /** Has Gemini take in a letter with what it is at work on; false when that has to wait. */
-  async steer(letter: Letter): Promise<boolean> {
+  async steer(letter: Letter, user = true): Promise<boolean> {
     const { signal } = this;
     this.joining++;
     try {
@@ -127,7 +156,10 @@ export class Chat {
         if (!this.activeModel || signal !== this.signal || signal.aborted || this.request) return false;
         await this.show(store);
         if (this.request) return false;
-        return (await this.deliver(textOf(letter), letter, store, signal, this.activeModel, true)) !== null;
+        this.checkTaskMode(this.gemini.app);
+        const body = user && !this.who ? this.expandManual(letter.text) : letter.text;
+        const outgoing = body === letter.text ? letter : { ...letter, text: body };
+        return (await this.deliver(textOf(outgoing), outgoing, store, signal, this.activeModel, true)) !== null;
       }, signal);
     } finally {
       this.joining--;
@@ -190,18 +222,19 @@ export class Chat {
   ): Promise<Reply[] | null> {
     const { app } = this.gemini;
     const { emit } = this.ctx;
-    const store = await this.gemini.store();
     const replies: Reply[] = [];
     const versions: string[] = [];
     let known = "";
     /** Which of Gemini's messages was the latest that another will follow. */
     let answered = -1;
     let failure: unknown;
-    const release = trackReply(sent.chat, sent.message.text(3));
+    let release: (() => void) | undefined;
     try {
+      release = trackReply(sent.chat, sent.message.text(3));
+      const store = await this.gemini.store();
       for (let changedAt = Date.now(), told = false; !this.signal.aborted; await Bun.sleep(POLL_MS)) {
         if (failure) throw failure;
-        const rows = store.following(sent);
+        const rows = await readWhenReady(() => store.following(sent), this.signal);
         const versionOf = (row: Row) => `${row.id}:${row.version}`;
         if (known !== (known = rows.map(versionOf).join())) [changedAt, told] = [Date.now(), false];
         const quiet = Date.now() - changedAt;
@@ -249,6 +282,14 @@ export class Chat {
           }, this.signal);
           this.settle();
           if (!applied) continue;
+          if (answer.type === "approval" && answer.decision === "deny") {
+            const denied = replies[request.message]!;
+            const call = denied.steps.at(-1);
+            if (call) {
+              call.denied = true;
+              tell(request.message, denied);
+            }
+          }
           answered = request.message;
           changedAt = Date.now();
         }
@@ -258,7 +299,8 @@ export class Chat {
         // Gemini may call the task done well before its words are there, so only a finished message counts. One whose
         // request has its answer, or that another letter comes after, is followed by another.
         if (reply?.finished && own[latest] === rows.at(-1) && !this.request && !this.joining && latest > answered) {
-          const helpers = replies.flatMap((each) => each.helpers);
+          // A completion can arrive in a new message without rewriting the earlier running event.
+          const helpers = new Map(replies.flatMap(each => each.helpers.map(helper => [helper.id, helper] as const)));
           if (reply.state === "waiting") {
             const card = reply.questions ?? reply.card;
             if (!card) {
@@ -266,7 +308,7 @@ export class Chat {
               return replies;
             }
             this.ask(latest, requestKey(own[latest]!, reply), card, reply.steps.at(-1)?.command);
-          } else if (reply.state === "done" && helpers.every((helper) => helper.done) && quiet >= (helpers.length ? REPORT_MS : 0)) {
+          } else if (reply.state === "done" && [...helpers.values()].every(helper => helper.done) && quiet >= (helpers.size ? REPORT_MS : 0)) {
             const letter = next(replies.slice(answered + 1));
             if (!letter) return replies;
             answered = latest;
@@ -278,15 +320,15 @@ export class Chat {
           emit.notice(
             `${sent.id}:quiet:${changedAt}`,
             "info",
-            this.who + app.say("Nothing new from Gemini for 3 minutes. Still waiting; you can also stop and send again.", "Gemini 已经 3 分钟没有新动静了，还在等。你也可以停止后重新发送。"),
+            this.who + app.say("No update for 3 minutes. Still waiting. Check the native task before retrying.", "Gemini 已经 3 分钟没有新动静了，仍在等待。请先查看原任务，避免重复操作。"),
           );
         }
       }
       return null;
     } finally {
       release?.();
-      this.settle();
       if (!this.signal.aborted) this.activeModel = undefined;
+      this.settle();
     }
   }
 
@@ -295,7 +337,7 @@ export class Chat {
     this.joining++;
     try {
       const text = await letter;
-      while (this.activeModel && !this.signal.aborted && !(await this.steer({ text }))) await Bun.sleep(POLL_MS);
+      while (this.activeModel && !this.signal.aborted && !(await this.steer({ text }, false))) await Bun.sleep(POLL_MS);
     } finally {
       this.joining--;
     }
@@ -308,15 +350,21 @@ export class Chat {
     const attached = saveImages(images);
     try {
       // Opening a chat may have brought in older messages, so look only from here on.
-      const before = store.latest();
-      const draft = await app.submit(text, attached.files, atOnce, signal, undefined, { model, background });
+      const before = await readWhenReady(() => store.latest(), signal);
+      const draft = await app.submit(text, attached.files, atOnce, signal, undefined, { model, background, chat: this.id });
       if (draft === null) return null;
       // Until Gemini has saved the message its window has to stay on it.
       const sent = await until(() => {
         // A different window can submit exactly the same prompt. Never search across chats.
         const id = this.id ?? app.selected(undefined, undefined, true);
         if (!id) return null;
-        const matches = store.saved(before, id).filter(row => row.fromUser && words(row.message.text(3)) === words(text));
+        let matches: Row[];
+        try {
+          matches = store.saved(before, id).filter(row => row.fromUser && words(row.message.text(3)) === words(text));
+        } catch (error) {
+          if (transientRead(error)) return null;
+          throw error;
+        }
         if (matches.length > 1) throw new GeminiError("有多条相同的消息，无法确认本轮归属。请检查原对话。");
         return matches[0];
       }, PATIENCE_MS);
@@ -337,20 +385,60 @@ export class Chat {
   private async begin({ text, notes = [] }: Letter): Promise<string> {
     const { app } = this.gemini;
     const { brief, cwd: folder, host } = this.ctx;
-    let skills = brief?.ownPrompt || this.ctx.workspace?.ownPrompt ? [] : (brief?.skills ?? []).filter((skill) => skill.path);
-    const [connected, skillsFolder] = await Promise.all([
+    const ownPrompt = Boolean(brief?.ownPrompt || this.ctx.workspace?.ownPrompt);
+    let skills: { name: string; description?: string; path?: string }[] = [];
+    const contextNotes: string[] = [];
+    const manualSkills: { name: string; description?: string }[] = [];
+    const [connected, prepared] = await Promise.all([
       app.startTask(folder),
-      shareSkills(skills).catch((error) => {
+      prepareSkills(brief, {
+        cwd: folder, switches: this.ctx.switches, workspaceOwnPrompt: Boolean(this.ctx.workspace?.ownPrompt),
+      }).catch((error) => {
         host.log?.("warn", "Skills could not be shared with Gemini", { error: String(error) });
-        skills = [];
-        return "";
+        return { folder: "", skills: [], failed: [], notes: ["技能目录隔离准备失败，本轮未挂载技能副本。"] };
       }),
     ]);
-    const servers = sessionServers(this.ctx);
+    skills = prepared.skills;
+    const skillsFolder = prepared.folder;
+    for (const note of prepared.notes) {
+      const manualMatch = /^手动技能 \/(\S+) /.exec(note);
+      if (manualMatch) {
+        const cmd = brief?.commands?.find(c => c.name === manualMatch[1]);
+        manualSkills.push({ name: manualMatch[1]!, ...(cmd?.description || cmd?.name ? { description: cmd.description || cmd.name } : {}) });
+      } else {
+        contextNotes.push(note);
+      }
+    }
+    contextNotes.push(...hookAndToolNotes(ownPrompt ? undefined : brief, this.ctx.workspace?.tools));
+    if (brief?.autoMemoryDir && !ownPrompt) contextNotes.push(memoryScopeNote(brief, this.ctx.workspace?.tools));
     const rules = sessionRules(this.ctx);
+    const ruleNotes = rules.notes ? [...rules.notes] : [];
+    const servers = sessionServers(this.ctx);
     const colleague = this.who !== "";
-    const about = { text, notes, folder, connected, rules, servers, skills, skillsFolder, media: MEDIA, colleague };
+    const about = {
+      text, notes, folder, connected, rules, ruleNotes, servers, skills, skillsFolder,
+      media: MEDIA, colleague, contextNotes, manualSkills,
+    };
     return opening(about, app.say("", "zh") === "zh");
+  }
+
+  private expandManual(text: string): string {
+    const expanded = expandManualSkill(text, this.ctx.brief, {
+      cwd: this.ctx.cwd, switches: this.ctx.switches, workspaceOwnPrompt: Boolean(this.ctx.workspace?.ownPrompt),
+      sessionId: this.ctx.sessionId ?? this.ctx.instanceId,
+    });
+    return expanded ?? text;
+  }
+
+  /** Refuse Gemini's chat (Ask) mode; this plugin only runs native tasks. */
+  private checkTaskMode(app: GeminiApp): void {
+    const lookup = (app as unknown as { control?: (id: string) => { flag(name: string): unknown } | null }).control;
+    if (typeof lookup !== "function") return;
+    const assign = lookup.call(app, "chat-input-mode-assign");
+    const ask = lookup.call(app, "chat-input-mode-ask");
+    if (ask?.flag("AXSelected") || (assign && !assign.flag("AXSelected"))) {
+      throw new GeminiError("当前 Gemini 窗口未处于任务模式（处于对话模式或模式未确认），已停止发送。请切回任务模式或新建任务。");
+    }
   }
 
   private ask(message: number, version: string, card: Card | Question[], command?: string): void {
@@ -380,7 +468,9 @@ export class Chat {
 
   private async show(store: Store): Promise<void> {
     const { app } = this.gemini;
-    const name = store.name(this.id!);
+    // A verified sidebar UUID is independent of titles. Do not decrypt unrelated chat names.
+    if (app.listed?.(this.id!)) return app.show(this.id!, null);
+    const name = await readWhenReady(() => store.name(this.id!));
     if (!name) {
       throw new GeminiError(
         app.say("Gemini no longer has this chat. Start a new conversation.", "Gemini 里已经没有这个对话了，请新开一个对话。"),

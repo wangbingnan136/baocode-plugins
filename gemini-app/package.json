@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-gemini-app",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Native Gemini tasks on macOS",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -42,12 +42,24 @@
       "watchEdits",
       "mcp",
       "subagents",
+      "backgroundTasks",
+      "actions",
       "quota"
     ],
     "platforms": [
       "macos"
     ],
     "configSchema": {
+      "localJobs": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "手动后台命令与工作流", "en": "Manual background jobs and workflows" },
+        "description": { "zh": "仅允许用户用 /jobs 启动。确认后以本机权限执行，命令可能联网或访问项目外的文件。", "en": "Use /jobs to run approved local commands. Commands can access your network and other files." }
+      },
+      "hostTools": {
+        "type": "boolean", "default": false,
+        "title": { "zh": "手动调用宿主工具", "en": "Manual host tools" },
+        "description": { "zh": "用 /host-tools 查询、逐次确认并执行。参数会进入本地记录，请勿输入密钥。", "en": "Choose and approve individual /host-tools calls. Do not enter secrets." }
+      },
       "reviewMode": {
         "type": "enum",
         "enum": ["off", "l2", "l3"],
@@ -84,8 +96,8 @@
         "title": { "zh": "L3 测试命令（JSON 数组）", "en": "L3 test command (JSON array)" },
         "placeholder": "[\"npm\",\"test\"]",
         "description": {
-          "zh": "留空禁用。命令在当前项目执行，可能运行项目代码。只在可信项目中批准，不要填密钥。",
-          "en": "Empty disables tests. Runs project code in the selected folder. Approve only trusted projects; do not include secrets."
+          "zh": "留空时只建议与本轮改动直接相关的测试。执行前确认目录和参数。仅在可信项目中批准，不要填密钥。",
+          "en": "When empty, suggest only directly related tests. Check the folder and arguments before approving. Never include secrets."
         }
       }
     }

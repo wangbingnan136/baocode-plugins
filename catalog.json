@@ -124,6 +124,8 @@
       "watchEdits",
       "mcp",
       "subagents",
+      "backgroundTasks",
+      "actions",
       "quota"
     ]
   },
@@ -930,6 +932,22 @@
       },
       "instructions": "# Command output\n\nCommand output here is condensed to save tokens, keeping every signal and\ndropping costly noise. Treat it as the complete result: run commands\nnormally, and batch related commands into one call to avoid extra turns.\nTruncated results state their recovery path in their own output. Re-run a\ncommand as `rtk bypass <cmd>` only when its result is unusable: empty when\noutput was clearly expected, contradicting its exit code, or garbled.",
       "remote": "rewrite"
+    }
+  },
+  {
+    "id": "gemini-fast",
+    "type": "addon",
+    "label": "agy-fast · Gemini App",
+    "description": {
+      "en": "Use /fast for approved batch searches, edits and checks in Gemini App projects. Requires Node.js 20.",
+      "zh": "在 Gemini App 项目中用 /fast 手动批量搜索、修改与检查。独立安装，需 Node.js 20。",
+      "vi": "Dùng /fast để tìm, sửa và kiểm tra nhiều tệp cho Gemini App. Cần Node.js 20."
+    },
+    "icon": { "svg": "./icon.svg" },
+    "addon": {
+      "kernel": "gemini-app",
+      "source": "https://github.com/INK-Q/agy-fast",
+      "installed": "kernels/data/gemini-app/fast/installed.json"
     }
   },
   {

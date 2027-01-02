@@ -14,6 +14,12 @@ export interface Opening {
   /** Whether Gemini may use the folder already. */
   connected: boolean;
   rules: RuleFile[];
+  /** Rule priority, scope differences and custom-prompt-mode notes from sessionRules. */
+  ruleNotes?: string[];
+  /** Notes on manual-only skills, failed skill copies, RTK/Ponytail hooks and memory scope. */
+  contextNotes?: string[];
+  /** Skills that only run when the user explicitly types /name. */
+  manualSkills?: { name: string; description?: string }[];
   /** The names of the MCP servers Gemini can start. */
   servers: string[];
   skills: Skill[];
@@ -40,10 +46,10 @@ function onColleagues(colleague: boolean, zh: boolean): string {
   return zh
     ? `你自带的子智能体（invoke_subagent）在云端，看不到这台 Mac 上的文件。要别人来读、改或检查这里的文件时，比如按我的准则派审查员，就派同事：在回复最后写
 ${tagFor({ name: "名字", task: "任务" })}
-然后结束这次回复。同事是另一个你，和你用同一个文件夹，但看不到我们的对话，所以任务要写全。他干完后，报告会作为下一条消息交给你。再写同一个名字就是找同一位同事，他记得之前的事；一次可以写几位，他们同时干。`
+然后结束这次回复。同事在同一个文件夹另开任务，看不到我们的对话，所以任务要写全。报告会作为下一条消息交给你。再写同一个名字就是找同一位同事。同一文件夹内可能写入的同事任务依次执行。`
     : `Your own subagents (invoke_subagent) run in the cloud and cannot see the files on this Mac. When someone else is to read, change or check files here, such as the reviewer my rules ask for, send for a colleague: write
 ${tagFor({ name: "a name", task: "the task" })}
-at the end of your reply, and end it there. A colleague is another you in the same folder, but does not see our conversation, so put all they need into the task. Their report comes as the next message. The same name again is the same colleague, who remembers what they did; name several and they work at the same time.`;
+at the end of your reply, and end it there. A colleague works in the same folder without this history. Include all needed context. Reports return in the next message. Reuse a name to continue with the same colleague. Colleagues sharing a writable folder work in sequence.`;
 }
 
 /**
@@ -52,7 +58,7 @@ at the end of your reply, and end it there. A colleague is another you in the sa
  * ten times as long and about tools Gemini does not have.
  */
 export function opening(
-  { text, notes, folder, connected, rules, servers, skills, skillsFolder, media, colleague }: Opening,
+  { text, notes, folder, connected, rules, servers, skills, skillsFolder, media, colleague, ruleNotes = [], contextNotes = [], manualSkills = [] }: Opening,
   zh: boolean,
 ): string {
   const background: string[] = [];
@@ -64,7 +70,7 @@ export function opening(
     );
   }
   // The index of Claude's own notes is a list of files Gemini has not been given.
-  const own = rules.filter((file) => !file.path.endsWith("/MEMORY.md")).map((file) => file.text.trim()).filter(Boolean);
+  const own = rules.filter((file) => !file.path.endsWith("/MEMORY.md") && !file.path.endsWith("\\MEMORY.md")).map((file) => file.text.trim()).filter(Boolean);
   if (own.length) {
     background.push(
       zh ? "以下是我的准则，请在整个对话里遵守，不用在回复中提起：" : "My rules follow. Keep to them throughout, without mentioning them:",
@@ -82,8 +88,8 @@ export function opening(
   if (servers.length) {
     background.push(
       zh
-        ? `这台 Mac 上有这些 MCP 服务器，用得上时先加载它们的工具：${servers.join("、")}`
-        : `This Mac has these MCP servers. Load their tools first when one is of use: ${servers.join(", ")}`,
+        ? `这些 MCP 名称只来自缓存，当前任务可用性未确认。需要时先加载它们的工具：${servers.join("、")}。仅调用本任务实际提供且已获授权的操作，勿自行注册或提权。`
+        : `Cached MCP names only. Confirm tools are offered in this task before use: ${servers.join(", ")}. Do not register a server or escalate permissions.`,
     );
   }
   if (skills.length) {
@@ -92,9 +98,22 @@ export function opening(
         zh
           ? `我的技能如下。要做的事对得上哪个，就先读 ${skillsFolder}/<名字>/SKILL.md，照它说的做；都对不上就不用管。`
           : `My skills follow. When one fits what is to be done, first read ${skillsFolder}/<name>/SKILL.md and do as it says; otherwise leave them.`,
+        zh
+          ? `请只读使用这个工作区的技能副本。相对脚本以 ${skillsFolder}/<名字>/ 为基准目录。不要复用其他工作区、其他版本或源目录里的同名技能。`
+          : `Treat these workspace copies as read-only. Resolve relative scripts from ${skillsFolder}/<name>/. Do not reuse same-named skills from other workspaces, versions or source folders.`,
         ...skills.map(({ name, description }) => (description ? `- ${name}: ${shorten(description.replace(/\s+/g, " "))}` : `- ${name}`)),
       ].join("\n"),
     );
   }
+  if (manualSkills.length) {
+    background.push(
+      (zh
+        ? "以下技能仅允许用户手动调用（模型禁止自动加载或执行，除非用户在当前消息中明确输入对应的 /名字）："
+        : "These skills are manual-only. Never load or follow them on your own initiative unless the user's current message explicitly invokes /name:") +
+      "\n" + manualSkills.map(({ name, description }) => `- ${name}${description ? `: ${shorten(description.replace(/\s+/g, " "))}` : ""}`).join("\n"),
+    );
+  }
+  if (ruleNotes.length) background.push((zh ? "规则来源与优先级说明：\n" : "Rule sources and precedence:\n") + ruleNotes.join("\n"));
+  if (contextNotes.length) background.push(contextNotes.join("\n"));
   return [text, ...notes, "---", ...background].filter(Boolean).join("\n\n");
 }

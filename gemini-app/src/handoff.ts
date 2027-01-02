@@ -41,6 +41,8 @@ export function isSummaryRequest(text: string) {
 
 export function validNote(question: string, answer: string) {
   if (!isSummaryRequest(question) || !answer.trim() || answer.length > 12_000) return false;
+  // Never carry markup that the plugin's own reply parser could treat as delegation or hidden instructions.
+  if (/<\s*\/?\s*(?:colleague|system-reminder|tool_call|invoke_subagent)\b/i.test(answer)) return false;
   if (question === legacyRequest) return true;
   const sections = answer.trim().split(/^[ \t]*(?:\*\*)?\[(\d+)\](?:\*\*)?/m);
   if (sections.shift() || sections.length !== 14) return false;

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { Chat, Gemini } from "../src/chat";
 import { noteFrom, summaryRequest } from "../src/handoff";
 import { taskContext } from "../src/task-context";
@@ -66,4 +67,96 @@ test("the concise request still accepts previously saved v2 notes and rejects pa
   expect(noteFrom([pair])).toBe(pair.answer);
   expect(() => noteFrom([{ ...pair, answer: "[1] partial" }])).toThrow();
   expect(() => noteFrom([{ ...pair, question: v2 + " edited" }])).toThrow();
+});
+
+test("pending approval blocks both manual and threshold handoff instead of abandoning the card", async () => {
+  const { f, check } = fixture();
+  f.add("c_1", true, [[3, "do risky thing" + "长".repeat(256_000)]]);
+  f.add("c_1", false, [
+    [3, "allow?"],
+    [19, [[1, [[24, [[1, [[154, [[2, "Allow edit"], [7, [[1, "允许"]]], [9, [[1, "拒绝"]]]]]]]]]]]]],
+    [31, [[5, [[1, 2]]]]], [32, 2],
+  ]);
+  // Below threshold an ordinary turn simply stays in the current chat.
+  await expect(taskContext(
+    { id: "c_1" } as Chat, { store: async () => storeOf(f) } as Gemini, "Neon", "default", { text: "继续" },
+    new AbortController().signal, () => { throw Error("must not compact"); }, { host: {} as any },
+  )).resolves.toEqual({});
+  await expect(check("继续")).rejects.toThrow(/审批|授权|卡片/);
+  await expect(taskContext(
+    { id: "c_1" } as Chat, { store: async () => storeOf(f) } as Gemini, "Neon", "256K", { text: "/compact" },
+    new AbortController().signal, () => { throw Error("must not compact"); }, { host: {} as any },
+  )).rejects.toThrow(/审批|授权|卡片/);
+});
+
+test("unfinished command from an earlier turn is marked unknown at handoff and never replayed into the new task", async () => {
+  const { f, check } = fixture();
+  const folder = mkdtempSync(join(tmpdir(), "gd-handoff-cwd-"));
+  cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(`${folder}/out.txt`, "partial");
+  const call = (id: string, source: string, tool: string, title: string): [number, any] => [
+    31,
+    [[1, [[1, title], [8, [[1, [[1, source], [2, tool]]]]], [10, id]]], [15, [[1, "s1"]]]] as any,
+  ];
+  const file = (path: string): [number, any] => [
+    31,
+    [[2, [[1, `file://${path}`], [2, path.split("/").at(-1)!]]], [15, [[1, "s1"]]]] as any,
+  ];
+  f.add("c_1", true, [[3, "生成 out.txt"]]);
+  f.add("c_1", false, [
+    [3, "执行写入"],
+    call("cmd_1", "client", "run_command", "运行写入脚本"),
+    file(`${folder}/out.txt`),
+    [31, [[5, [[1, 4]]]]],
+    [32, 2],
+  ] as any);
+  f.add("c_1", true, [[3, summaryRequest]]);
+  f.add("c_1", false, [[3, checkpoint("写入结果未确认")], [31, [[5, [[1, 1]]]]], [32, 2], [47, "Neon"]]);
+  const result = await taskContext(
+    { id: "c_1" } as Chat, { store: async () => storeOf(f) } as Gemini, "Neon", "default", { text: "继续" },
+    new AbortController().signal, () => {}, { host: {} as any, cwd: folder },
+  );
+  expect(result?.note).toBeTruthy();
+  expect(result!.note).not.toContain("生成 out.txt\n\n执行写入");
+  expect(result!.note).toMatch(/未确认|unknown|核对/);
+  expect(result!.note).toContain("out.txt");
+  expect(result!.note).toMatch(/不重放|禁止自动重放|非幂等/);
+});
+
+function storeOf(f: FakeGemini) {
+  const store = new Store(f.path, f.key);
+  cleanups.push(() => store.close());
+  return store;
+}
+
+test("two interleaved deep sessions never decode unchanged history again", async () => {
+  const { f,store }=fixture();
+  const { usage }=await import("../src/task-context");
+  for(const chat of ["one","two"]) {
+    for(let i=0;i<35;i++)f.add(chat,true,[[3,"x".repeat(8192)]]);
+    expect(usage(store,chat)).toBe(35*Math.ceil(8192/3));
+  }
+  store.saved = () => {throw Error("loaded unchanged history")};
+  store.message = () => {throw Error("decoded unchanged row")};
+  for(const chat of ["one","two"]) {
+    expect(usage(store,chat)).toBe(35*Math.ceil(8192/3));
+  }
+});
+
+test("a manual summary remembers file versions across restart, without reloading entire history", async()=>{
+  const { f,store }=fixture();
+  const root=mkdtempSync(join(tmpdir(),"checkpoint-"));
+  cleanups.push(()=>rmSync(root,{recursive:true,force:true}));
+  const filename=join(root,"value.txt");
+  writeFileSync(filename,"before");
+  f.add("c_1",true,[[3,"original"]]);
+  f.add("c_1",false,[[31,[[2,[[1,"file://"+filename],[2,"value.txt"]]]]], [32,2]]);
+  f.add("c_1",true,[[3,summaryRequest]]);
+  f.add("c_1",false,[[3,checkpoint("tests passed")],[32,2],[47,"Neon"]]);
+  const run=async (text:string,db:Store)=>taskContext({id:"c_1"} as Chat,{store:async()=>db} as Gemini,"Neon","default",{text},new AbortController().signal,()=>{throw Error("must not resend")},{cwd:root,host:{pluginDataDir:root} as any});
+  expect((await run("/compact",store))?.reply).toContain("接力");
+  writeFileSync(filename,"different");
+  const result=await run("continue",storeOf(f));
+  expect(result?.note).toContain("已过期");
+  expect(result?.note).toContain("value.txt");
 });

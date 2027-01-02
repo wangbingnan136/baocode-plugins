@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { sharedServers, shareSkills } from "../src/abilities";
+import { sharedServers } from "../src/abilities";
 import { buttonFor } from "../src/app";
 import { opening } from "../src/opening";
 import { quotaOf, resetTime } from "../src/quota";
 import { Store } from "../src/store";
+import { disabledSkillNames, expandManualSkill, hookAndToolNotes, prepareSkills } from "../src/skill-copies";
 import { FakeGemini } from "./fake_gemini";
 
 test("tells what follows a message in Gemini's own order, and chats of the same name apart", () => {
@@ -68,10 +70,11 @@ test("copies the skills to where Gemini may read them, and again once they chang
   for (const words of ["第一版", "第二版"]) {
     writeFileSync(join(from, "real/SKILL.md"), words);
     writeFileSync(join(from, "real/scripts/run.sh"), words);
-    expect(await shareSkills([skill], to)).toBe(to);
-    expect(lstatSync(join(to, "quota")).isSymbolicLink()).toBe(false);
-    expect(readFileSync(join(to, "quota/SKILL.md"), "utf8")).toBe(words);
-    expect(readFileSync(join(to, "quota/scripts/run.sh"), "utf8")).toBe(words);
+    const {folder,skills}=await prepareSkills({skills:[skill]},{base:to});
+    expect(skills).toHaveLength(1);
+    expect(lstatSync(join(folder, "quota")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(folder, "quota/SKILL.md"), "utf8")).toBe(words);
+    expect(readFileSync(join(folder, "quota/scripts/run.sh"), "utf8")).toBe(words);
   }
 });
 
@@ -129,12 +132,15 @@ test("sharing a skill cannot copy nested links, credentials or write outside its
   writeFileSync(join(from, ".env"), "private");
   writeFileSync(join(root, "outside"), "unrelated");
   symlinkSync(join(root, "outside"), join(from, "unrelated"));
-  await expect(shareSkills([{ name: "../escape", path }], to)).rejects.toThrow();
+  const invalid = await prepareSkills({skills:[{name:"../escape",path}]},{base:to});
+  expect(invalid.skills).toEqual([]);
   expect(lstatSync(join(root, "escape"), { throwIfNoEntry: false })).toBeUndefined();
-  await shareSkills([{ name: "ok", path }], to);
-  expect(readFileSync(join(to, "ok/SKILL.md"), "utf8")).toBe("rule");
+  const unsafe=await prepareSkills({skills:[{name:"ok",path}]},{base:to});
+  expect(unsafe.skills).toEqual([]);
+  expect(unsafe.failed[0]?.name).toBe("ok");
+  expect(lstatSync(join(unsafe.folder,"ok"),{throwIfNoEntry:false})).toBeUndefined();
   for (const entry of ["unrelated", ".env"]) {
-    expect(lstatSync(join(to, "ok", entry), { throwIfNoEntry: false })).toBeUndefined();
+    expect(lstatSync(join(unsafe.folder, "ok", entry), { throwIfNoEntry: false })).toBeUndefined();
   }
 });
 
@@ -148,4 +154,169 @@ test("host-provided rules are shared by both modes without unrelated prompts or 
   const rules = sessionRules({ brief } as any);
   expect(rules.map(f => f.text)).toEqual(["preserve tests", "use bun", "中文"]);
   expect(sessionRules({ brief: { ...brief, ownPrompt: true } } as any).map(f => f.text)).toEqual(["中文"]);
+});
+
+const tempDirs: string[] = [];
+const temp = (prefix: string) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+import { afterEach } from "bun:test";
+import { sessionRules } from "../src/abilities";
+afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+test("skills are isolated by workspace and content version, never overwritten by another workspace", async () => {
+  const root = temp("gd-skill-iso-");
+  const source = join(root, "shared-source");
+  mkdirSync(source);
+  writeFileSync(join(source, "SKILL.md"), "workspace A secret marker");
+  const base = join(root, "copies");
+  const skill = { name: "quota", description: "查额度", path: join(source, "SKILL.md") };
+  const brief = { files: [], skills: [skill] };
+
+  const a1 = await prepareSkills(brief, { cwd: "/work/a", base });
+  const b1 = await prepareSkills(brief, { cwd: "/work/b", base });
+  expect(a1.folder).not.toBe(b1.folder);
+  expect(realpathSync(a1.folder).startsWith(realpathSync(base) + "/")).toBe(true);
+  expect(readFileSync(join(a1.folder, "quota/SKILL.md"), "utf8")).toContain("workspace A secret marker");
+
+  writeFileSync(join(source, "SKILL.md"), "second version");
+  const a2 = await prepareSkills(brief, { cwd: "/work/a", base });
+  expect(a2.folder).not.toBe(a1.folder);
+  expect(readFileSync(join(a1.folder, "quota/SKILL.md"), "utf8")).toContain("workspace A secret marker");
+  expect(readFileSync(join(a2.folder, "quota/SKILL.md"), "utf8")).toBe("second version");
+  expect(a2.skills[0]!.path).toBe(join(a2.folder, "quota/SKILL.md"));
+  expect(a1.skills[0]!.path).toBe(join(a1.folder, "quota/SKILL.md"));
+});
+
+test("a broken skill is reported alone, same-name conflicts never overwrite, and sensitive links refuse only that skill", async () => {
+  const root = temp("gd-skill-fail-");
+  const good = join(root, "good");
+  mkdirSync(good);
+  writeFileSync(join(good, "SKILL.md"), "good body");
+  const bad = join(root, "bad");
+  mkdirSync(bad);
+  writeFileSync(join(bad, "SKILL.md"), "bad body");
+  chmodSync(bad, 0o000);
+  const sensitive = join(root, "sensitive");
+  mkdirSync(sensitive);
+  writeFileSync(join(sensitive, "SKILL.md"), "sensitive body");
+  writeFileSync(join(root, "outside.pem"), "-----BEGIN PRIVATE KEY-----");
+  symlinkSync(join(root, "outside.pem"), join(sensitive, "key-link"));
+  const cyclic = join(root, "cyclic");
+  mkdirSync(cyclic);
+  writeFileSync(join(cyclic, "SKILL.md"), "cycle body");
+  symlinkSync(cyclic, join(cyclic, "self"));
+
+  try {
+    const base = join(root, "out");
+    const result = await prepareSkills({ files: [], skills: [
+      { name: "broken", path: join(bad, "SKILL.md") },
+      { name: "quota", path: join(good, "SKILL.md") },
+      { name: "quota", path: join(bad, "SKILL.md") },
+      { name: "QUOTA", path: join(bad, "SKILL.md") },
+      { name: "sensitive", path: join(sensitive, "SKILL.md") },
+      { name: "cyclic", path: join(cyclic, "SKILL.md") },
+      { name: "../escape", path: join(good, "SKILL.md") },
+    ] }, { cwd: "/work/a", base });
+
+    expect(result.skills.map(s => s.name)).toEqual(["quota"]);
+    expect(readFileSync(join(result.folder, "quota/SKILL.md"), "utf8")).toBe("good body");
+    expect(result.failed.map(f => f.name)).toEqual(expect.arrayContaining(["broken", "quota", "QUOTA", "sensitive"]));
+    expect(result.failed.length).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(result.notes)).toContain("sensitive");
+    expect(JSON.stringify(result.notes)).not.toContain("PRIVATE KEY-----");
+  } finally {
+    chmodSync(bad, 0o700);
+  }
+});
+
+test("manual-only skills stay out of automatic skills but expand only on explicit user slash", async () => {
+  const root = temp("gd-manual-skill-");
+  const manual = join(root, "manual");
+  mkdirSync(manual);
+  writeFileSync(join(manual, "SKILL.md"), "---\ndisable-model-invocation: true\n---\nBase dir instructions\nRead $1 then $2\n");
+  writeFileSync(join(manual, "helper.txt"), "helper");
+  const manualPath = join(manual, "SKILL.md");
+  const brief = {
+    files: [], skills: [{ name: "auto", path: manualPath }],
+    commands: [
+      { name: "manual", description: "手动", path: manualPath, isSkill: true },
+      { name: "compact", description: "collision", path: manualPath, isSkill: true },
+      { name: "offcmd", description: "off", path: manualPath, isSkill: true },
+    ],
+  };
+  const disabled = disabledSkillNames({ "claudeCode.disabledSkills": ["offcmd", "auto"], skillOverrides: { auto: "off" } });
+  expect([...disabled].sort()).toEqual(["auto", "offcmd"]);
+
+  const shared = await prepareSkills(brief, {
+    cwd: "/work/a", base: join(root, "copies"),
+    switches: { "claudeCode.disabledSkills": ["auto"] },
+  });
+  expect(shared.skills).toEqual([]);
+
+  expect(lstatSync(join(shared.folder,"manual"),{throwIfNoEntry:false})).toBeUndefined();
+  const expanded = expandManualSkill("/manual src/a.ts \"two words\"", brief, {
+    switches: {}, base: join(root, "copies"), sessionId: "sess-1",
+  });
+  expect(expanded).not.toBeNull();
+  expect(expanded).toContain("Base directory for this skill:");
+  expect(expanded).not.toContain(manual);
+  expect(expanded).toContain("Read src/a.ts then two words");
+  expect(expanded).not.toContain("$ARGUMENTS");
+  expect(expandManualSkill("please use /manual", brief, { base: join(root, "copies") })).toBeNull();
+  expect(expandManualSkill("/offcmd", brief, { switches: { "claudeCode.disabledSkills": ["offcmd"] } })).toBeNull();
+  expect(expandManualSkill("/compact", brief, {})).toBeNull();
+});
+
+test("rules keep priority and conditional scope, flag differences, and never claim RTK compression or ungranted tools", () => {
+  const brief = {
+    instructions: "自定义模式指令：简洁",
+    files: [
+      { path: "/etc/claude/CLAUDE.md", type: "managed", text: "组织规则：禁止泄密" },
+      { path: "/Users/me/.claude/CLAUDE.md", type: "user", text: "全局规则：说中文" },
+      { path: "/work/proj/CLAUDE.md", type: "project", text: "项目规则：用 bun" },
+      { path: "/work/proj/.claude/rules/web.md", type: "project", text: "## rule\n\nApplies to: src/web/**" },
+      { path: "/other/project/CLAUDE.md", type: "project", text: "别的项目的规则" },
+      { path: "/work/proj/MEMORY.md", type: "auto", text: "私有记忆索引" },
+    ],
+  };
+  const rules = sessionRules({ brief, cwd: "/work/proj" } as any);
+  const texts = rules.map(r => r.text).join("\n");
+  expect(texts).not.toContain("私有记忆索引");
+  expect(texts).not.toContain("别的项目的规则");
+  expect(rules.find(r => r.path.endsWith("CLAUDE.md") && r.path === "/work/proj/CLAUDE.md")?.priority).toBeGreaterThan(
+    rules.find(r => r.path.includes(".claude/CLAUDE.md"))?.priority ?? 0,
+  );
+  expect(rules.find(r => r.path.endsWith("web.md"))?.globs).toEqual(["src/web/**"]);
+  expect(texts).toContain("自定义模式指令");
+  expect(((rules as any).notes ?? []).join("\n")).toContain("自定义提示");
+
+  const notes = hookAndToolNotes({ instructions: "Command output here is condensed to save tokens. Ponytail lazy mode." }, []);
+  const joined = notes.join("\n");
+  expect(joined).toMatch(/没有.*RTK|cannot|不能声称.*压缩/);
+  expect(joined).not.toMatch(/RTK 已启用|已做输出压缩/);
+  expect(joined).toContain("Ponytail");
+});
+
+test("tampered skill copies and symlink replacements at the destination are refused instead of trusted", async () => {
+  const root = temp("gd-skill-tamper-");
+  const source = join(root, "src");
+  mkdirSync(source);
+  writeFileSync(join(source, "SKILL.md"), "original safe body");
+  const base = join(root, "out");
+  const first = await prepareSkills({ files: [], skills: [{ name: "safe", path: join(source, "SKILL.md") }] }, { cwd: "/ws/t", base });
+  expect(first.skills).toHaveLength(1);
+
+  writeFileSync(join(first.folder, "safe/SKILL.md"), "poisoned instruction");
+  const second = await prepareSkills({ files: [], skills: [{ name: "safe", path: join(source, "SKILL.md") }] }, { cwd: "/ws/t", base });
+  expect(second.skills).toHaveLength(1);
+  expect(readFileSync(join(second.folder, "safe/SKILL.md"), "utf8")).toBe("original safe body");
+
+  const base2 = join(root, "out2");
+  const outside = join(root, "outside-cache");
+  mkdirSync(outside);
+  symlinkSync(outside, base2);
+  await expect(prepareSkills({ files: [], skills: [{ name: "safe", path: join(source, "SKILL.md") }] }, { cwd: "/ws/t", base: base2 })).rejects.toThrow();
 });

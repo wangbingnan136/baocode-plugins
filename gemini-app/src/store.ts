@@ -11,6 +11,23 @@ const HEADER_LENGTH = 12;
 const TAG_LENGTH = 16;
 const TITLE = 10;
 
+export function transientRead(error: unknown): boolean {
+  return error instanceof Error && "code" in error &&
+    /^SQLITE_(BUSY|LOCKED)(_|$)/.test(String(error.code));
+}
+
+/** Retry only reads. A failed read after clicking Send must never cause another click. */
+export async function readWhenReady<T>(read: () => T, signal?: AbortSignal): Promise<T> {
+  const until = performance.now() + 15_000;
+  for (let sleep = 40; ; sleep = Math.min(500, sleep * 2)) {
+    signal?.throwIfAborted();
+    try { return read(); } catch (error) {
+      if (!transientRead(error) || performance.now() >= until) throw error;
+      await Bun.sleep(sleep);
+    }
+  }
+}
+
 /** A message as Gemini saves it, over and over while it is being written. */
 export interface Row {
   id: number;
@@ -36,7 +53,7 @@ interface SavedRow {
 /** The chats of the account in use: the one Gemini saved to last. */
 export function findStore(accounts = ACCOUNTS): string | null {
   const saved = (path: string) =>
-    Math.max(...[path, `${path}-wal`].filter((file) => existsSync(file)).map((file) => statSync(file).mtimeMs));
+    Math.max(...[path, `${path}-wal`].map((file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0));
   if (!existsSync(accounts)) return null;
   return (
     readdirSync(accounts)
@@ -66,7 +83,7 @@ export class Store {
   ) {
     this.db = new Database(path, { readonly: true });
     // Gemini writes all the time; wait for it rather than fail.
-    this.db.run("PRAGMA busy_timeout = 1000");
+    this.db.run("PRAGMA busy_timeout = 80");
   }
 
   /** The id of the latest message in any chat. */
@@ -76,17 +93,19 @@ export class Store {
 
   /** How Gemini names a chat, and whether no other has that name; null when it has no such chat. */
   name(chat: string): { title: string; alone: boolean } | null {
-    const titles = new Map(
-      this.db
-        .query<{ chat: string; sealed: Uint8Array }, []>(
-          "SELECT ZCHATUUID AS chat, ZENCRYPTEDPROTOBYTES AS sealed FROM ZCHATINFOSTOREDMODEL",
-        )
-        .all()
-        .map((row) => [row.chat, new Message(unseal(row.sealed, this.key)).text(TITLE)]),
-    );
-    const title = titles.get(chat);
-    if (title === undefined) return null;
-    return { title, alone: [...titles.values()].filter((other) => other === title).length === 1 };
+    const rows = this.db.query<{ chat: string; sealed: Uint8Array }, []>(
+      "SELECT ZCHATUUID AS chat, ZENCRYPTEDPROTOBYTES AS sealed FROM ZCHATINFOSTOREDMODEL",
+    ).all();
+    const current = rows.find(row => row.chat === chat);
+    if (!current) return null;
+    const decode = (row: typeof current) => new Message(unseal(row.sealed, this.key)).text(TITLE);
+    const title = decode(current);
+    const alone = !!title && rows.every(row => {
+      if (row === current) return true;
+      // A damaged title invalidates the title fallback, never the other chat's UUID.
+      try { return decode(row) !== title; } catch { return false; }
+    });
+    return { title, alone };
   }
 
   /** The messages saved after another one, in the chat or in any. */
@@ -94,9 +113,24 @@ export class Store {
     return this.rows("Z_PK > ?1 AND (?2 IS NULL OR ZCHATUUID = ?2)", id, chat);
   }
 
+  message(chat: string, id: number) {
+    return this.rows("ZCHATUUID = ?1 AND Z_PK = ?2", chat, id)[0];
+  }
+
+  /** Avoid reading the encrypted body of every old message on every turn. */
+  versions(chat: string) {
+    return this.db.query<Pick<Row, "id" | "version">, [string]>(
+      "SELECT Z_PK AS id, Z_OPT AS version FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1",
+    ).all(chat);
+  }
+
   /** A completed handoff can be recognized after restart without loading the whole task. */
   lastPair(chat: string): Row[] {
-    return this.rows("Z_PK IN (SELECT Z_PK FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 ORDER BY ZMESSAGEINDEX DESC, Z_PK DESC LIMIT 2)", chat);
+    return this.tail(chat, 2);
+  }
+
+  tail(chat: string, limit: number): Row[] {
+    return this.rows("Z_PK IN (SELECT Z_PK FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1 ORDER BY ZMESSAGEINDEX DESC, Z_PK DESC LIMIT ?2)", chat, limit);
   }
 
   /**

@@ -101,6 +101,66 @@ function converse(replies: Replies, resume?: string, folder = "/project", plugin
 const say = (gemini: FakeGemini, chat: string, text: string, ...more: Fields) =>
   void gemini.add(chat, false, [[3, `${text}\n`], ...more, goal(1), finished]);
 
+test("writable native tasks queue in the same project but different projects really overlap", async () => {
+  const dir=mkdtempSync(join(tmpdir(),"writers-")), other=mkdtempSync(join(tmpdir(),"writers-"));
+  const started:string[]=[];
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const make=(name:string,cwd:string)=>converse(async(db,_,text,chat)=>{
+    started.push(name);
+    if(name==="first")await gate;
+    say(db,chat,"done");
+  },undefined,cwd);
+  const first=make("first",dir), same=make("same",dir), different=make("other",other);
+  const a=first.send("first");
+  for(let n=0;n<100&&!started.length;n++)await Bun.sleep(10);
+  const b=same.send("second"),c=different.send("third");
+  try {
+    await c;
+    expect(started).toEqual(["first","other"]);
+  }finally{
+    release();
+    await Promise.all([a,b]);
+    rmSync(dir,{recursive:true,force:true});rmSync(other,{recursive:true,force:true});
+  }
+  expect(started).toEqual(["first","other","same"]);
+});
+
+test("a restart without a resume id only restores a completed task in the same host session",async()=>{
+  const data=mkdtempSync(join(tmpdir(),"receipts-"));
+  try {
+    const f=converse(async(db,_,text,chat)=>say(db,chat,"answer"),undefined,"/project",data);
+    const send=(sessionId:string,text:string)=>new Conversation({...f.context,sessionId} as any,f.shared as any)
+      .send({id:crypto.randomUUID(),text},f.emit as any);
+    await send("one","first");
+    await send("one","second");
+    await send("two","other");
+    expect(f.received(CHAT)).toHaveLength(2);
+    expect(f.received(CHAT)[1]).toBe("second");
+    expect(f.received("c_2")[0]).toStartWith("other");
+  } finally {rmSync(data,{recursive:true,force:true})}
+});
+
+test("a lost database handle between send and follow can reconnect without resubmitting",async()=>{
+  const f=converse(async(db,_,text,chat)=>say(db,chat,"answer"));
+  const original=f.shared.store;
+  let reads=0;
+  f.shared.store=async()=>{if(++reads===2)throw Error("database offline");return original()};
+  await f.send("once");
+  await f.send("/recover");
+  expect(f.calls.some(([k,,t])=>k==="assistantDone"&&t==="answer")).toBe(true);
+  await f.send("another");
+  expect(f.received(CHAT)).toHaveLength(2);
+});
+
+test("an emitter failure at the end cannot wedge the following turn", async()=>{
+  const f=converse(async(db,_,text,chat)=>say(db,chat,"answer"));
+  const emit=new Proxy(f.emit,{get:(target,k)=>k==="assistantDone"?()=>{throw Error("detached")}:Reflect.get(target,k)});
+  await expect(f.conversation.send({id:"t",text:"one"},emit as any)).rejects.toThrow("detached");
+  await f.send("two");
+  expect(f.received(CHAT)).toHaveLength(2);
+});
+
 test("opt-in review leaves the original task in place, shares only consecutive text pairs and never dispatches review output", async () => {
   const f = converse(async (db, _, text, chat) => say(db, chat, "main"));
   const reviews: any[] = [];
@@ -290,7 +350,8 @@ test("high and 786K preserve local task tools and /context does not send a promp
   await send("run a check");
   expect(used).toEqual(["task /project", "model Neon"]);
   expect(received(CHAT)).toHaveLength(1);
-  expect(calls.some(([name,,item]) => name === "itemUpserted" && item?.tool === "run_command")).toBe(true);
+  expect(shown(calls)).toContainEqual({ t: "notice", kind: "info", text: "run_command · 测试 · 已结束，结果未确认" });
+  expect(shown(calls).some(item => item.status === "succeeded")).toBe(false);
 });
 
 test("a switched picker stops a colleague report before it reaches another model", async () => {
@@ -467,11 +528,11 @@ test("shows a reply as it grows, its steps where they happened, and ends once Ge
   await send("做事");
 
   // Until its file is known an edit is no "edit" to BaoCode, which would list its words as a file.
-  expect(calls.find(([name, , item]) => name === "itemUpserted" && item.t === "tool")![2]).toMatchObject({ kind: "other" });
+  expect(calls.find(([name, , item]) => name === "itemUpserted" && item.t === "live")![2]).toEqual({ t: "live", label: "write_to_file · 新建 a.txt" });
   expect(shown(calls)).toEqual([
     { t: "thinking", text: "整理项目" },
     { t: "assistant", text: "第 1 步：新建文件。", final: false },
-    { t: "tool", kind: "edit", tool: "write_to_file", target: "新建 a.txt", status: "succeeded", path: "/project/a.txt" },
+    { t: "notice", kind: "info", text: "write_to_file · 新建 a.txt · /project/a.txt · 已结束，结果未确认" },
     {
       t: "tool",
       kind: "todo",
@@ -485,7 +546,7 @@ test("shows a reply as it grows, its steps where they happened, and ends once Ge
       },
       target: "总结",
     },
-    { t: "tool", kind: "edit", tool: "replace_file_content", target: "改 a.txt 第二行", status: "succeeded", path: "/project/a.txt" },
+    { t: "notice", kind: "info", text: "replace_file_content · 改 a.txt 第二行 · /project/a.txt · 已结束，结果未确认" },
     { t: "assistant", text: "完成了。", final: true },
   ]);
   expect(calls).toContainEqual(["state", { sessionId: CHAT }]);
@@ -633,6 +694,7 @@ test("shows code whole, though Gemini closes the block anew with every version i
   const pieces = shown(calls).filter((item) => item.t !== "tool");
   expect(pieces.map((item) => item.text)).toEqual([
     "看代码：\n\n```python\nprint(1)\nprint(2)\n\n```",
+    "run_command · 跑测试 · 已结束，结果未确认",
     "接着跑。\n\n```text\nOK\n\n```",
   ]);
   expect(pieces.at(-1)!.final).toBe(true);
@@ -881,7 +943,7 @@ test("asks the user for leave, passes the answer on, and waits for what follows"
 
   expect(calls.filter(([name]) => name === "interactionRequested")).toHaveLength(1);
   expect(calls).toContainEqual(["interactionResolved", request.id]);
-  expect(shown(calls).map((item) => item.text ?? item.command)).toEqual(["我来运行。", "curl x", "好了"]);
+  expect(shown(calls).map((item) => item.text ?? item.command)).toEqual(["我来运行。", "run_command · 执行 curl · 已结束，结果未确认", "好了"]);
   expect(ended(calls)).toEqual([false]);
 });
 
@@ -905,7 +967,9 @@ for (const [decision, pressed] of [["allowOnce", "Allow once"], ["allowAlways", 
 
     expect(used.at(-1)).toBe(`answer ${pressed}`);
     expect(shown(calls)).toEqual([
-      { t: "tool", kind: "other", tool: "open_app", target: "Open the browser", status: "succeeded" },
+      decision === "deny"
+        ? { t: "tool", kind: "other", tool: "open_app", target: "Open the browser", status: "denied" }
+        : { t: "notice", kind: "info", text: "open_app · Open the browser · 已结束，结果未确认" },
       { t: "assistant", text: "Done", final: true },
     ]);
   }, 3000);
@@ -916,6 +980,18 @@ test("presses “allow once” where Gemini offers “always allow” first", ()
   const reply = readReply(new Message(encode([[19, [[1, [[24, [[1, [[154, card]]]]]]]]]])));
   expect(reply.card).toMatchObject({ allow: "允许一次", refuse: "不允许", choices: 3 });
 });
+
+test("helper completion in a later message supersedes an earlier running state",async()=>{
+  const f=converse(async(db)=>{
+    db.add(CHAT,false,[[3,"running"],helper("h","worker",false),goal(1),finished]);
+    db.add(CHAT,false,[[3,"done"],helper("h","worker",true),goal(1),finished]);
+  });
+  const deadline=setTimeout(()=>void f.conversation.cancel(),4600);
+  try {
+    await f.send("task");
+    expect(ended(f.calls)).toEqual([false]);
+  } finally {clearTimeout(deadline)}
+},6000);
 
 test("waits for Gemini's answer to its helpers' reports", async () => {
   const { calls, send } = converse(async (gemini) => {
@@ -929,7 +1005,7 @@ test("waits for Gemini's answer to its helpers' reports", async () => {
 
   const [said, assistant, answer] = shown(calls);
   expect([said.text, answer.text, answer.final]).toEqual(["派人去数", "一共 3 个", true]);
-  expect(assistant).toMatchObject({ t: "agent", description: "数字助手", status: "succeeded", result: "counting" });
+  expect(assistant).toEqual({ t: "notice", kind: "info", text: "数字助手 · counting · 已结束，结果未确认" });
 }, 8000);
 
 test("sends for the colleague Gemini asks for, hands it the report, and has the same one look again", async () => {
@@ -1325,6 +1401,43 @@ test("a disabled MCP configuration stays disabled and does not expose transport 
   await f.send("/mcp");
   expect(f.used).toEqual([]);
   expect(JSON.stringify(f.calls)).not.toContain("unrelated");
+});
+
+test("a plugin restart follows the submitted task by receipt without re-sending or dispatching a colleague", async () => {
+  const dir = mkdtempSync(join(tmpdir(),"continue-"));
+  let fixture!: FakeGemini;
+  const f = converse(async (db, _msg, text, chat) => {
+    if (text.startsWith("original")) {
+      fixture = db;
+      db.add(chat, false, [[3,"still running"], goal(4)]);
+    } else say(db,chat,"new result");
+  },undefined,"/project",dir);
+  Object.assign(f.context, {sessionId:"shared-A"});
+  const first = new Conversation(f.context as any, f.shared as any);
+  const store = await f.shared.store();
+  const follow = store.following.bind(store);
+  let offline = true;
+  store.following = row => {
+    if (offline) throw Error("storage disconnected");
+    return follow(row);
+  };
+  try {
+    await first.send({id:"prior",text:"original private question"}, f.emit as any);
+    const saved = store.lastPair(CHAT);
+    expect(saved[0]?.fromUser).toBe(true);
+    offline = false;
+    const copy = f.restart(CHAT);
+    const emit = f.emit as any;
+    fixture.change(saved[1]!.id,[[3,"late answer "+errand("ghost","do nothing")],goal(1),finished]);
+    await copy.send({ id:"resume", text:"/recover" },emit);
+    expect(f.received(CHAT)).toHaveLength(1);
+    expect(f.used.filter(s=>s.startsWith("task "))).toHaveLength(1);
+    expect(f.calls.some(([k,,v])=>k==="assistantDone" && v==="late answer")).toBe(true);
+    await copy.send({id:"resume2",text:"/recover"}, emit);
+    expect(f.received(CHAT)).toHaveLength(1);
+    await copy.send({id:"after",text:"next"}, emit);
+    expect(f.received(CHAT)).toHaveLength(2);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
 test("the selected native chat owns the turn when another window saves an identical prompt", async () => {

@@ -56,6 +56,7 @@ function fixture() {
     composer: () => ({ text: () => state.draft }),
     control: (id: string) => id === "send_button" ? state.attachment : id === "stop_button" && state.busy,
     selected: (_id?: string, ids?: Set<string>) => { if (state.chat) ids?.add(state.chat); return state.chat || null; },
+    listed: (id: string) => id === state.chat,
     startTask: async (folder?: string) => { expect(folder).toBeUndefined(); state.task = true; state.chat = ""; state.busy = false; },
     checkEmptyTask: () => { expect(state.task).toBe(true); expect(state.chat).toBe(""); },
     pickModel: async (...args: unknown[]) => { expect(args).toHaveLength(2); expect(args[0]).toBe("Neon"); },
