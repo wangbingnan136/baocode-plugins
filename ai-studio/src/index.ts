@@ -228,7 +228,7 @@ export function createAiStudioKernel(
               en: "Restarting AIStudio2API…",
               zh: "正在重启 AIStudio2API…",
             });
-            const conn = await backend.maintain(() => backend.restart(ctx));
+            const conn = await backend.maintain(() => backend.restart(ctx), ctx);
             engine.invalidate();
             return {
               ok: true,
@@ -247,7 +247,7 @@ export function createAiStudioKernel(
               en: "Stopping AIStudio2API…",
               zh: "正在停止 AIStudio2API…",
             });
-            await backend.maintain(() => backend.stop(ctx));
+            await backend.maintain(() => backend.stop(ctx), ctx);
             engine.invalidate();
             return {
               ok: true,
@@ -265,7 +265,7 @@ export function createAiStudioKernel(
               en: "Installing/updating official AIStudio2API…",
               zh: "正在下载/更新官方 AIStudio2API…",
             });
-            const conn = await backend.maintain(() => backend.installOrUpdate(ctx));
+            const conn = await backend.maintain(() => backend.installOrUpdate(ctx), ctx);
             engine.invalidate();
             return {
               ok: true,

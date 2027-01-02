@@ -544,6 +544,7 @@ export class MainTranscriptState {
   entries: MainTranscriptEntry[] = [];
   pending: Array<{ name: string; args: Record<string, unknown> }> = [];
   checkpoints: string[] = [];
+  private lastUserInput: {step: number; content: string} | null = null;
   lastStepIndex = -1;
   completedTextPlannerStep = -1;
   completedTextPlannerContent: string | null = null;
@@ -559,6 +560,7 @@ export class MainTranscriptState {
     this.entries = [];
     this.pending = [];
     this.checkpoints = [];
+    this.lastUserInput = null;
     this.lastStepIndex = -1;
     this.completedTextPlannerStep = -1;
     this.completedTextPlannerContent = null;
@@ -734,7 +736,10 @@ export class MainTranscriptState {
       this.lastStepIndex = stepIndex;
     }
     const type = typeof decoded.type === "string" ? decoded.type : "";
-    if (type === "PLANNER_RESPONSE") {
+    if (type === "USER_INPUT") {
+      this.lastUserInput = decoded.status === "DONE" && typeof decoded.content === "string"
+        ? {step: stepIndex, content: decoded.content} : null;
+    } else if (type === "PLANNER_RESPONSE") {
       const calls = decoded.tool_calls;
       if (Array.isArray(calls) && calls.length > 0) {
         for (const rawCall of calls) {
@@ -782,6 +787,19 @@ export class MainTranscriptState {
     } else if (type === "SYSTEM_MESSAGE" && String(decoded.content).includes(GOAL_GOES_ON)) {
       this.goalRounds++;
     }
+  }
+
+  /** Keep the incremental file offset, but never reuse a completed tool's payload. */
+  discardFinished(): void {
+    this.entries = this.entries.filter(entry => entry.status === "RUNNING");
+  }
+
+  /** Require the exact new request and a completed action before trusting a crashed session. */
+  recordedAction(previousStep: number, text: string): boolean {
+    const input = this.lastUserInput, last = this.effectiveEntries().at(-1);
+    return !!input && input.step > previousStep && !!text &&
+      input.content.startsWith("<USER_REQUEST>\n" + text + "\n</USER_REQUEST>") &&
+      !!last && last.stepIndex > input.step && last.status === "DONE" && this.pending.length === 0;
   }
 
   effectiveEntries(): MainTranscriptEntry[] {

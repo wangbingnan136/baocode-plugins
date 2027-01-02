@@ -98,7 +98,8 @@ function hasUses(dataDir) {
   return fs.readdirSync(dataDir).some(name => name.startsWith(usePrefix) && occupied(path.join(dataDir, name)));
 }
 
-function beginMaintenance(dataDir) {
+export function beginMaintenance(dataDir) {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (hasMaintenance(dataDir)) return null;
   const owner = record();
   // Every owner has a unique filename: concurrent stale-record cleanup cannot

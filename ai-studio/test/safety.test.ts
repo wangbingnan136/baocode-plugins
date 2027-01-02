@@ -9,6 +9,8 @@ import { createAiStudioKernel } from "../src/index.ts";
 import { buildStudioModelList } from "../src/models.ts";
 import { StudioBackendManager } from "../src/studio-backend.ts";
 import { buildAiStudioStatusPanel } from "../src/status.ts";
+import { StudioEngine } from "../src/engine.ts";
+import { acquireStudioUse } from "../vendor/magpie-studio/studio-updates.mjs";
 
 const neon = "gemini-4-neon";
 const agyModels = parseAgyModelsOutput(neon + "-high\tNeon (High)");
@@ -103,6 +105,32 @@ test("an invalid proxy keeps a running account visible; proxy credentials stay o
   } finally {backend.closeAll();rmSync(dir,{force:true,recursive:true});}
 });
 
+test("a delayed model list from an old login never replaces the current one", async () => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const server = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
+    const first = req.headers.get("x-goog-api-key")==="first";
+    if (first) { started.resolve();await finish.promise; }
+    return Response.json({models:(first ? [neon,"gemini-4-carbon"] : [neon]).map(id=>({
+      name:"models/"+id,thinkingLevels:["HIGH"],
+    }))});
+  }});
+  const host = makeHost({config:{externalBaseUrl:server.url.origin},secrets:{externalApiKey:"first"}});
+  const engine = new StudioEngine(new StudioBackendManager(), {
+    resolveBinary:()=>({path:process.execPath,source:"custom"}),
+    probeModels:async()=>parseAgyModelsOutput(neon+"-high\tNeon\ngemini-4-carbon-high\tCarbon"),
+  });
+  try {
+    const previous = engine.models(host);
+    await started.promise;
+    host.secrets = {externalApiKey:"second"};
+    engine.configChanged(host);
+    expect((await engine.models(host)).models.map(m=>m.id)).toEqual([neon]);
+    finish.resolve();
+    await expect(previous).rejects.toThrow("configuration changed");
+    expect(engine.count(host)).toBe(1);
+  } finally { finish.resolve();await engine.shutdown();server.stop(true); }
+});
+
 test("a temporary CLI probe failure is retryable without changing its executable", async () => {
   let n = 0;
   const app = createAiStudioKernel({
@@ -137,6 +165,65 @@ test("an explicit refresh bypasses stale catalogs, never falls back after a reje
     status = 200;
     expect((await app.getModels!(host)).models[0].id).toBe(neon);
   } finally {await app.shutdown?.();origin.stop(true);sink.stop(true);}
+});
+
+test("another window cannot stop, restart or install over an active task", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-shared-"));
+  const release = await acquireStudioUse({dataDir:dir});
+  const host = makeHost({config:{dataDir:dir}});
+  let calls = 0;
+  const plugin = createAiStudioKernel({backendOptions:{testHooks:{
+    stopStudio:async()=>{calls++;return {stopped:true};},
+    studioStatus:async()=>({status:"running"}),
+    installStudio:async()=>{calls++;},
+    ensureStudio:async()=>{throw new Error("unexpected start");},
+  }}});
+  const run = (action:string) => plugin.runAction!(host,action,{},new AbortController().signal);
+  try {
+    for (const action of ["stopBackend","restartBackend","installOrUpdateBackend"]) {
+      const result = await run(action);
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain("busy");
+    }
+    expect(calls).toBe(0);
+    release();
+    expect((await run("stopBackend")).ok).toBe(true);
+    expect(calls).toBe(1);
+  } finally {
+    release();
+    await plugin.shutdown?.();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test("a background version check leaves traffic and a current catalog alone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-check-"));
+  const host = makeHost({config:{dataDir:dir}});
+  const local = {origin:"http://127.0.0.1:2048",port:2048,baseURL:"http://127.0.0.1:2048/v1",
+    dataDir:dir,apiKey:"test",adminUsername:"admin",adminPassword:"test"};
+  writeFileSync(join(dir, "config.json"), JSON.stringify({...local,version:1}));
+  const conn = {...local, mode:"managed" as const, local};
+  let hits = 0;
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const manager = new StudioBackendManager({
+    enableAutoUpdateWatcher:true, autoUpdateIntervalMs:10,
+    fetchFn:Object.assign(async()=>{hits++;return Response.json({models:[]});}, {preconnect:fetch.preconnect}),
+    testHooks:{localStudio:()=>local,updateStudioAutomatically:async()=>{
+      started.resolve(); await finish.promise; return {state:"current"};
+    }},
+  });
+  try {
+    await manager.listModels(conn);
+    manager.startAutoUpdateWatcher(host);
+    await started.promise;
+    manager.stopAutoUpdateWatcher();
+    const available = await Promise.race([manager.idleBackend().then(()=>true),Bun.sleep(120).then(()=>false)]);
+    finish.resolve();
+    await Bun.sleep(10);
+    await manager.listModels(conn);
+    expect(available).toBe(true);
+    expect(hits).toBe(1);
+  } finally { finish.resolve();manager.closeAll();rmSync(dir,{recursive:true,force:true}); }
 });
 
 test("maintenance does not race another update or an active turn", async () => {

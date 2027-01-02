@@ -29,7 +29,7 @@ import {
   accountProblemDetail,
   labelOf,
 } from "../vendor/magpie-studio/studio/account-state.mjs";
-import { updateStudioAutomatically } from "../vendor/magpie-studio/studio-updates.mjs";
+import { beginMaintenance, updateStudioAutomatically } from "../vendor/magpie-studio/studio-updates.mjs";
 import { withLocale } from "../vendor/magpie-studio/i18n.mjs";
 
 export interface StudioConnection {
@@ -301,6 +301,8 @@ export class StudioBackendManager {
   private readonly catalogs = new Probes<StudioRawModelInfo[]>(60_000);
   private readonly snapshots = new Probes<StudioBackendSnapshot>(2_000, s => !s.error && !s.accountsReadError);
   private maintenance: Promise<unknown> | null = null;
+  private checkingUpdate = false;
+  private watcherGeneration = 0;
   isBusy = () => false;
 
   invalidate(): void {
@@ -308,14 +310,17 @@ export class StudioBackendManager {
     this.snapshots.clear();
   }
 
-  async maintain<T>(work: () => Promise<T>): Promise<T> {
-    if (this.maintenance || this.isBusy()) {
+  async maintain<T>(work: () => Promise<T>, ctx?: KernelHostContext): Promise<T> {
+    if (this.maintenance || this.checkingUpdate || this.isBusy()) {
       throw new Error("AI Studio is busy. Wait for the active task to finish.");
     }
+    const release = ctx && !this.isExternalMode(ctx) ? beginMaintenance(this.resolveDataDir(ctx)) : undefined;
+    if (release === null) throw new Error("AI Studio is busy in another window. Try again when it finishes.");
     this.maintenance = Promise.resolve().then(work);
     try {
       return await this.maintenance as T;
     } finally {
+      release?.();
       this.maintenance = null;
       this.invalidate();
     }
@@ -506,6 +511,7 @@ export class StudioBackendManager {
   }
 
   stopAutoUpdateWatcher(): void {
+    this.watcherGeneration++;
     if (this.autoUpdateTimer) {
       clearInterval(this.autoUpdateTimer);
       this.autoUpdateTimer = null;
@@ -522,23 +528,26 @@ export class StudioBackendManager {
     const updateFn =
       this.hooks.updateStudioAutomatically ?? updateStudioAutomatically;
 
-    const tick = () => {
+    const tick = async () => {
+      if (this.checkingUpdate || this.maintenance || this.isBusy()) return;
+      this.checkingUpdate = true;
       try {
         const local = this.getManagedLocal(ctx);
         if (!local || local.backendMode === "user") return;
         if (!studioAutoUpdates(local.dataDir)) return;
         const proxyParsed = parseConfigProxy(ctx);
         if (proxyParsed.error) return;
-        void Promise.resolve(
-          this.maintain(() => updateFn({
-            dataDir,
-            platform,
-            ...(proxyParsed.proxy ? { proxy: proxyParsed.proxy } : {}),
-            fetchFn: this.fetchFn,
-          })),
-        ).catch(() => {});
+        // The updater takes the shared maintenance gate itself, only at replacement.
+        const result = await updateFn({
+          dataDir, platform,
+          ...(proxyParsed.proxy ? { proxy: proxyParsed.proxy } : {}),
+          fetchFn: this.fetchFn,
+        });
+        if (result?.state === "updated") this.invalidate();
       } catch {
         // Background check must never crash the plugin host.
+      } finally {
+        this.checkingUpdate = false;
       }
     };
 
@@ -547,16 +556,18 @@ export class StudioBackendManager {
   }
 
   async syncAutoUpdateSetting(ctx: KernelHostContext): Promise<void> {
-    if (this.isExternalMode(ctx)) {
-      this.stopAutoUpdateWatcher();
-      return;
-    }
+    this.stopAutoUpdateWatcher();
+    if (this.isExternalMode(ctx)) return;
+    const generation = this.watcherGeneration;
     if (typeof ctx.config.autoUpdate === "boolean") {
       try {
         const local = this.getManagedLocal(ctx);
         if (local && local.backendMode !== "user") {
           const fn = this.hooks.setStudioAutoUpdate ?? setStudioAutoUpdate;
-          await fn(ctx.config.autoUpdate, { dataDir: local.dataDir });
+          // Re-enabling resets the vendor's failed-update cooldown. Skip unchanged settings.
+          if (studioAutoUpdates(local.dataDir) !== ctx.config.autoUpdate) {
+            await fn(ctx.config.autoUpdate, { dataDir: local.dataDir });
+          }
         }
       } catch (err) {
         ctx.log(
@@ -567,9 +578,7 @@ export class StudioBackendManager {
         );
       }
     }
-    if (ctx.config.autoUpdate === false) {
-      this.stopAutoUpdateWatcher();
-    } else {
+    if (generation === this.watcherGeneration && ctx.config.autoUpdate !== false) {
       this.startAutoUpdateWatcher(ctx);
     }
   }

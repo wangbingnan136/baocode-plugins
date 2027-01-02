@@ -7,6 +7,8 @@ import { createSessionEmitter, type KernelSession, type KernelSessionContext } f
 import { makeHost, sessionDefaults } from "../../test-support/kernel.ts";
 import { createAiStudioKernel } from "../src/index.ts";
 import { StudioRuntime } from "../src/engine.ts";
+import { nativeAgy } from "./native-agy.ts";
+import { ensureIsolatedGeminiDir } from "../src/agy-cli.ts";
 
 const binaryPath = process.env.AGY_TEST_BINARY || Bun.which("agy");
 assert(binaryPath, "Set AGY_TEST_BINARY to the executable under test");
@@ -17,6 +19,7 @@ const cwd = join(base, "project");
 mkdirSync(cwd);
 const key = crypto.randomUUID();
 const bench = process.argv.includes("--bench");
+const lossy = process.argv.includes("--lossy");
 const reference = process.env.STUDIO_TEST_BASELINE;
 const originalPlugin = reference ? (await import(join(reference, "src/index.ts"))).createAiStudioKernel as typeof createAiStudioKernel : null;
 const background = new Map<string, number>();
@@ -34,6 +37,7 @@ StudioRuntime.prototype.start = async function (...args) {
   return proc;
 };
 let respond: ((request: any, n: number) => any[]) | null = null;
+let summaries = 0;
 let tokens = 1000;
 let sleeping = 0, maxParallel = 0;
 let allowLocal = false;
@@ -79,7 +83,13 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
       const fn = part.functionResponse;
       if (fn) calls.push({name: fn.name, result: JSON.stringify(fn.response)});
     }
-    if (respond) parts = respond(body, requests.length);
+    const compact = /this compaction|summariz.*conversation/i.test(body.contents.at(-1)?.parts?.at(-1)?.text ?? "");
+    if ((scenario === "long-run" || scenario === "compress") && compact) {
+      const markers = JSON.stringify(body.contents).match(/(?:TASK|CORRECTION|APPLIED)_\d+_\w{8}|STRAWBERRY/g) ?? [];
+      const kept = markers.filter(marker => !lossy || !marker.startsWith("CORRECTION_"));
+      parts = [{text: "Recorded task history: " + [...new Set(kept)].join(", ")}];
+      summaries++;
+    } else if (respond) parts = respond(body, requests.length);
     if (scenario === "parallel") {
       maxParallel = Math.max(maxParallel, ++sleeping);
       await Bun.sleep(400);
@@ -92,9 +102,6 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     }
     const id = path.split("/").at(-1)!.split(":")[0];
     background.set(id, (background.get(id) ?? 0) + 1);
-    if (scenario === "compress" && JSON.stringify(body.contents).length > 5000) {
-      parts = [{text: "Summary: retain the marker STRAWBERRY."}];
-    }
   }
   return new Response("data: " + JSON.stringify({
     candidates: [{content: {role: "model", parts}, finishReason: "STOP", index: 0}],
@@ -114,9 +121,10 @@ function fixture(name: string, autoWarm = false) {
     config: {binaryPath, autoWarm, autoUpdate: false, externalBaseUrl: server.url.origin},
     secrets: {externalApiKey: key},
   });
-  async function open(model = neon, effort = "xhigh", options: Partial<KernelSessionContext> = {}) {
-    const stream: any[] = [], chain: any[] = [], extras: any[] = [];
-    const sessionId = crypto.randomUUID();
+  async function open(model = neon, effort = "xhigh", options: Partial<KernelSessionContext> = {},
+    history = {chain: [] as any[], extras: [] as any[], sessionId: crypto.randomUUID()}) {
+    const stream: any[] = [];
+    const {chain, extras, sessionId} = history;
     let session: KernelSession;
     const emitStream = (m: any) => {
       stream.push(m);
@@ -134,7 +142,7 @@ function fixture(name: string, autoWarm = false) {
     };
     const emit = createSessionEmitter(e => {if (!firstText && e.type === "textDelta") firstText = performance.now();}, () => {}, emitStream);
     session = await app.createSession({...sessionDefaults(), host: {...host,
-      async readStoreChain() {return {chain, extras, file: null, sessionId, leaf: null};},
+      async readStoreChain() {return {chain: [...chain], extras: [...extras], file: null, sessionId, leaf: chain.at(-1)?.uuid ?? null};},
       storeNote(_instance, note, op) { (op === "append" ? chain : extras).push(note); },
     }, ...options, instanceId: crypto.randomUUID(), sessionId, cwd, settings: {model, effort}, model, effort, emit, emitStream, persist: true,
       async beforeEdit(file) { edits.push("before " + file); },
@@ -144,7 +152,7 @@ function fixture(name: string, autoWarm = false) {
       await session.send({id, text, notes: ["HANDOFF_TEST"]}, emit);
       return stream.findLast(m => m.type === "result");
     }
-    return {session, send, stream, extras, chain};
+    return {session, send, stream, extras, chain, history};
   }
   return {app, host, open};
 }
@@ -379,6 +387,18 @@ async function stress() {
     assert.equal(new Set([a,b,c].map(o=>o.extras.findLast(e=>e.type==="kernel-session")?.remoteSessionId)).size,3);
     assert.equal(maxParallel, 3);
     console.log("PASS 3 concurrent sessions, 1 catalog, ms", Math.round(performance.now()-t));
+    const inFlight = b.send("keep this turn on Carbon");
+    for (let i=0; i<100 && requests.length<4; i++) await Bun.sleep(10);
+    assert.equal(requests[3]?.model,carbon);
+    await b.session.rawControl!("set_model",{model:neon});
+    await b.session.rawControl!("apply_flag_settings",{settings:{effortLevel:"xhigh"}});
+    const active = await inFlight;
+    assert.deepEqual(Object.keys(active.modelUsage), [carbon]);
+    const switched = await b.send("next turn must be Neon XHigh");
+    assert.equal(requests[4]?.model,neon);
+    assert.equal(requests[4]?.level,"XHIGH");
+    assert.deepEqual(Object.keys(switched.modelUsage), [neon]);
+    console.log("PASS mid-turn selection and usage attribution");
     await Promise.all([a,b,c].map(o=>o.session.dispose?.()));
     scenario = "missing-mcp";
     const broken = await open(neon, "high", {mcpServers:[{type:"http", name:"offline", url:"http://127.0.0.1:1/mcp", headers:{}}]});
@@ -592,7 +612,144 @@ async function addons() {
     await session.dispose?.();
   } finally {await app.shutdown?.();}
 }
-try { await (bench ? measure() : process.argv.includes("--cold") ? coldStart() : process.argv.includes("--advanced") ? advanced() : process.argv.includes("--stress") ? stress()
+async function longRun() {
+  scenario = "long-run";
+  allowLocal = true;
+  const file = join(cwd, "jobs.txt");
+  const protectedFile = join(cwd, "protected.txt");
+  const steps = Array.from({length: 5}, (_, i) => {
+    const id = crypto.randomUUID().slice(0,8);
+    return {task:"TASK_"+i+"_"+id, change:"CORRECTION_"+i+"_"+id, done:"APPLIED_"+i+"_"+id};
+  });
+  for (const path of ["native","studio"]) {
+    const {app, host, open} = fixture(path);
+    const home = ensureIsolatedGeminiDir(host.pluginDataDir);
+    const direct = (resume?: string) => nativeAgy({
+      binary:binaryPath!, cwd, home, resume, allowFixtureTools:true,
+      env:{...host.env, GEMINI_API_KEY:key, GOOGLE_GEMINI_BASE_URL:server.url.origin,
+        AGY_CLI_AUTO_COMPACT_OVERRIDE:"256000"},
+    });
+    const start = performance.now();
+    writeFileSync(file, steps.map(s => s.task).join("\n")+"\n");
+    writeFileSync(protectedFile, "IMMUTABLE");
+    requests.length = summaries = calls.length = 0;
+    let native: Awaited<ReturnType<typeof nativeAgy>> | undefined;
+    let studio: Awaited<ReturnType<typeof open>> | undefined;
+    const send = async (text:string) => {
+      if (native) return native.send(text);
+      const result = await studio!.send(text);
+      assert.equal(result?.is_error, false, String(result?.result));
+    };
+    let sessionId: string | undefined;
+    const expected: string[] = [];
+    let missing = 0;
+    const checkWire = (text: string) => {
+      const lost = expected.filter(marker => !text.includes(marker));
+      missing += lost.length;
+      assert(!lost.some(m=>!m.startsWith("CORRECTION_")));
+    };
+    try {
+      if (path === "studio") await app.initialize?.(host);
+      for (const [i, step] of steps.entries()) {
+        if (path === "native") {
+          native = await direct(sessionId);
+          pids.add(native.pid);
+          sessionId = native.sessionId;
+        } else {
+          studio = await open(neon, "xhigh", {autocompact:256000}, studio?.history);
+        }
+        const before = requests.length;
+        expected.push(step.task, step.change);
+        const edit = {functionCall: {name:"edit_file", args:{Path:file, Edits:[{Target:step.task, Replacement:step.done}]}}};
+        const read = {functionCall: {name:"read_file", args:{Path:file}}};
+        respond = (_body,n) => n === before+1 ? [edit] : n === before+2 ? [read] : [{text:step.done}];
+        await send(step.task + "\n" + "测量样本abc ".repeat(10_500) + "\n" + step.change);
+        assert.equal(requests.length, before+3, path+" repeated or lost an action");
+        checkWire(requests[before].text);
+        assert(calls.at(-1)?.result.includes(step.done));
+        expected.push(step.done);
+        assert.equal(readFileSync(file,"utf8").trim(), steps.map((v,j)=>j<=i?v.done:v.task).join("\n"));
+        assert.equal(readFileSync(protectedFile,"utf8"), "IMMUTABLE");
+        respond = null;
+        await send("/compact");
+        assert.equal(summaries, i+1);
+        if (studio) {
+          const current = studio.extras.findLast(e => e.type === "kernel-session")?.remoteSessionId;
+          assert(current && (!sessionId || current === sessionId), "session lost across compaction");
+          sessionId = current;
+          assert.equal(studio.chain.filter(e => e.isCompactSummary).length, i+1);
+          const excerpts = studio.chain.at(-1)?.agyUserExcerpts;
+          assert.equal(excerpts?.length, i+1, "only the user message belongs in the excerpt");
+          assert(!JSON.stringify(excerpts).includes("HANDOFF_TEST"));
+        }
+        if (i === steps.length-1) {
+          await send("Audit the completed result against the original requirements and every correction.");
+          checkWire(requests.at(-1)!.text);
+          await send("Report the audit result.");
+          const report = JSON.parse(requests.at(-1)!.text).at(-1);
+          assert(!JSON.stringify(report).includes("Earlier user messages (excerpts"));
+        }
+        await studio?.session.dispose?.();
+        await native?.close();
+      }
+      assert.equal(summaries, steps.length);
+      assert.equal(calls.filter(c=>c.name==="edit_file").length, steps.length);
+      assert(requests.every(req => req.model===neon && req.level==="XHIGH"));
+      console.log(path,"5 edits, 5 reads, 5 compactions, 4 resumes, ms",Math.round(performance.now()-start),
+        "missing correction checks",missing,"of 15");
+      if (path === "studio" || !lossy) assert.equal(missing,0);
+    } finally {
+      await native?.close();
+      await app.shutdown?.();
+    }
+  }
+}
+async function interrupted() {
+  scenario = "interrupted";
+  allowLocal = true;
+  const {app, host, open} = fixture("interrupted");
+  const file = join(cwd, "changes.txt");
+  writeFileSync(file, "UNAPPLIED\n");
+  const once = crypto.randomUUID();
+  const editId = crypto.randomUUID();
+  try {
+    await app.initialize?.(host);
+    const task = await open();
+    assert.equal((await task.send("Use the original plan PLAN_V9.")).is_error, false);
+    const pid = [...pids].at(-1);
+    assert(pid);
+    let crashed = false;
+    respond = (_body,n) => {
+      if (n === 2) return [{functionCall:{name:"edit_file",args:{Path:file,Edits:[{Target:"UNAPPLIED",Replacement:once}]}}}];
+      if (n === 3 && calls.at(-1)?.name === "edit_file" && readFileSync(file,"utf8").trim() === once) {
+        process.kill(pid,"SIGKILL");
+        crashed = true;
+      }
+      return [{text:"UNEXPECTED"}];
+    };
+    const broken = await task.send("WRITE_UNIQUE. Apply the requested change exactly once.",editId);
+    assert(crashed && broken.is_error && broken.subtype === "error_during_execution");
+    assert.equal(requests.length,3);
+    await task.session.dispose?.();
+    const restored = await open(neon,"xhigh",{},task.history);
+    await restored.send("WRITE_UNIQUE. Apply the requested change exactly once.",editId);
+    assert.equal(requests.length,3,"automatically repeated a crashed edit");
+    respond = (_body,n) => n===4 ? [{functionCall:{name:"read_file",args:{Path:file}}}] : [{text:"REVIEW_DONE"}];
+    const after = await restored.send("Inspect the resulting file. Do not edit it again.");
+    assert.equal(after?.is_error, false);
+    assert.equal(requests.length,5);
+    const next = requests[3].text;
+    console.log("after crash", {requests:requests.length, original:(next.match(/WRITE_UNIQUE/g) ?? []).length,
+      editResults:(next.match(/functionResponse/g) ?? []).length, edits:calls.filter(c=>c.name==="edit_file").length});
+    assert(next.includes("PLAN_V9") && next.includes(once), "history lost after a completed edit");
+    assert.equal((next.match(/WRITE_UNIQUE/g) ?? []).length, 1, "duplicated the interrupted user instruction");
+    assert.equal(calls.filter(c=>c.name==="edit_file").length,1);
+    assert(calls.at(-1)?.result.includes(once));
+    assert.equal(readFileSync(file,"utf8").trim(),once);
+    await restored.session.dispose?.();
+  } finally {await app.shutdown?.();}
+}
+try { await (bench ? measure() : process.argv.includes("--crash") ? interrupted() : process.argv.includes("--long-run") ? longRun() : process.argv.includes("--cold") ? coldStart() : process.argv.includes("--advanced") ? advanced() : process.argv.includes("--stress") ? stress()
   : process.argv.includes("--workers") ? workers() : process.argv.includes("--remote") ? remote()
   : process.argv.includes("--addons") ? addons() : checks()); }
 finally {

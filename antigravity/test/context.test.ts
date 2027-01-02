@@ -5,11 +5,78 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readContextRecord } from "../src/context_record.ts";
 import { explained } from "../src/failures.ts";
-import { fitContent, fitHandoff } from "../src/transport.ts";
+import { buildHandoffReminder, checkpointRequests, fitContent, fitHandoff } from "../src/transport.ts";
 
 const bytes = (text: string) => Buffer.byteLength(text);
 
 describe("a message longer than agy takes", () => {
+  const entry = (type: string, content: string) => ({type, message: {role: type, content}});
+  test("checkpoint excerpts are bounded to current user text, surviving repeated compaction only on this branch", () => {
+    const current = [
+      entry("user", "BEFORE CLEAR"),
+      {type:"system",subtype:"compact_boundary"},
+      {...entry("user", "MODEL SUMMARY"), isCompactSummary:true, agyUserExcerpts:["Opening rule"]},
+      {type:"user", message:{content:[
+        {type:"tool_result",content:"TOOL RESULT"},
+        {type:"text",text:"<system-reminder>APP NOTE</system-reminder>new rule"},
+      ]}},
+      {...entry("user","META"),isMeta:true},
+      {...entry("user","LOCAL"),agyLocalOnly:true},
+      entry("assistant","REPLY"),entry("user","/compact"),entry("user","[Request interrupted by user]"),
+    ];
+    expect(checkpointRequests(current)).toEqual(["Opening rule", "new rule"]);
+    expect(checkpointRequests([entry("user","/src/parser.ts must stay strict")])).toEqual(["/src/parser.ts must stay strict"]);
+    const more = checkpointRequests([...current, ...Array.from({length:20},(_,i) =>
+      entry("user","start "+i+" "+"💡\n".repeat(4_000)+" end "+i))]);
+    expect(more.length).toBe(8);
+    expect(more[0]).toBe("Opening rule");
+    expect(more.at(-1)).toStartWith("start 19 ");
+    expect(more.at(-1)).toEndWith(" end 19");
+    expect(bytes(JSON.stringify(more)) < 8_000).toBe(true);
+    expect(JSON.stringify(more)).not.toContain("�");
+    expect(checkpointRequests([...current, {type:"system",subtype:"compact_boundary"}])).toEqual([]);
+  });
+
+  test("the available budget belongs to the whole handoff, including the end of each instruction", () => {
+    const text = "START " + "🧪".repeat(9_000) + " END";
+    const reminder = buildHandoffReminder([entry("user", text)])!;
+    expect(reminder.includes(text)).toBe(true);
+  });
+
+  test("a verbose assistant cannot displace corrections or either end of a checkpoint", () => {
+    const reminder = buildHandoffReminder([
+      {...entry("user", "SUMMARY " + "中\n".repeat(12_000) + " KEEP_LOCK"), isCompactSummary: true},
+      entry("assistant", "log".repeat(12_000)),
+      entry("user", "CORRECTION use the last duplicate"),
+      entry("assistant", "a".repeat(24_000)),
+      entry("user", "REVISED sort by first occurrence"),
+      entry("assistant", "b".repeat(24_000) + " TEST_PENDING"),
+    ], {budget: 6_000})!;
+    const rows = reminder.split("\n").filter(line => line.startsWith("{"));
+    for (const line of rows) JSON.parse(line);
+    expect(bytes(rows.join("\n")) <= 6_000).toBe(true);
+    expect(rows.map(line => JSON.parse(line).text).join(" ")).toMatch(/SUMMARY[\s\S]*KEEP_LOCK.*CORRECTION.*REVISED.*TEST_PENDING/);
+  });
+
+  test("many small texts share the same total byte limit and keep attachments in order", () => {
+    const chunk = (i: number) => ({type: "text", text: "#" + i + " " + "字".repeat(1000)});
+    const parts = Array.from({length: 90}, (_, i) => chunk(i));
+    const kept: string[] = [];
+    const image = {type: "image", source: {}};
+    const endImage = {type:"image", source: {}};
+    const out = fitContent([...parts.slice(0, 3), image, ...parts.slice(3, 87), endImage, ...parts.slice(87), {type:"text",text:"FINAL QUESTION"}],
+      160_000, s => "/scratch/" + kept.push(s) + ".md");
+    const text = out.map(b => b.text ?? "").join("");
+    expect(bytes(text) <= 160_000).toBe(true);
+    expect(out.indexOf(image)).toBeGreaterThan(0);
+    expect(out.findIndex(b=>String(b.text).includes("#4 "))).toBeGreaterThan(out.indexOf(image));
+    expect(out.findIndex(b=>String(b.text).includes("#84 "))).toBeLessThan(out.indexOf(endImage));
+    expect(text.startsWith("#0 ")).toBe(true);
+    expect(text.endsWith("FINAL QUESTION")).toBe(true);
+    expect(kept.length).toBeLessThanOrEqual(2);
+    expect(parts.every(p => text.includes(p.text) || kept.some(k => k.includes(p.text)))).toBe(true);
+  });
+
   const history = (count: number) =>
     [
       "<system-reminder>",
@@ -19,6 +86,19 @@ describe("a message longer than agy takes", () => {
       ),
       "</system-reminder>",
     ].join("\n");
+
+  test("an oversized rule still closes its reminder and leaves room for the latest correction", () => {
+    const rule = "<system-reminder>\nRULE_START " + "规则".repeat(43_000) + " RULE_END\n</system-reminder>";
+    const incoming = rule + "\n" + history(30);
+    const saved: string[] = [];
+    const text = fitHandoff(incoming,24_000, raw => { saved.push(raw); return "/task/notes.md"; });
+    expect(bytes(text) <= 24_000).toBe(true);
+    expect(text.startsWith("<system-reminder>")).toBe(true);
+    expect(text.endsWith("</system-reminder>")).toBe(true);
+    expect(text.match(/<system-reminder>/g)?.length).toBe(text.match(/<\/system-reminder>/g)?.length);
+    for (const marker of ["RULE_START","RULE_END",'"#29 ',"/task/notes.md"]) expect(text.includes(marker)).toBe(true);
+    expect(saved.length === 1 && saved[0] === incoming).toBe(true);
+  });
 
   test("the history gives way: its first and last messages stay, in the room there is", () => {
     const whole = history(100);

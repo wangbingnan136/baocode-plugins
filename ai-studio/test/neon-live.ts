@@ -11,6 +11,8 @@ import { AgyRuntimeManager } from "../../antigravity/src/runtime.ts";
 import { createAiStudioKernel } from "../src/index.ts";
 import { StudioBackendManager } from "../src/studio-backend.ts";
 import { StudioRuntime } from "../src/engine.ts";
+import { nativeAgy } from "./native-agy.ts";
+import { gradeLedger, ledger } from "./ledger.ts";
 
 const args = process.argv.slice(2);
 assert(args.includes("--live"), "This comparison spends real quota. Run manually with --live.");
@@ -19,6 +21,8 @@ assert(binaryPath && login && backend, "Provide all three paths.");
 const model = "gemini-4-neon", effort = "xhigh";
 const base = realpathSync(mkdtempSync(join(tmpdir(), "neon-comparison-")));
 const project = join(base, "project");
+const long = args.includes("--long");
+let appendix: string | undefined;
 const tasks = [
   {
     name: "boundary", file: "bounds.cjs",
@@ -56,6 +60,7 @@ function watch<T extends typeof AgyRuntimeManager.prototype.start>(original: T, 
       const p = m.params as any;
       if (m.method === "session/set_config_option") record.push(p.configId + "=" + p.value);
       if (m.method === "session/new") {
+        if (long) appendix = p?._meta?.antigravity?.systemPrompt?.append;
         const normalized = JSON.stringify(p?._meta?.antigravity?.systemPrompt ?? {}).replaceAll(base, "<test>").replaceAll(/<test>\/(studio|official)\/(?:plugin\/agy-gemini|runtime\/(?:home|addons))/g,"<agy>");
         meta.push(Bun.hash(normalized).toString(16));
       }
@@ -116,7 +121,64 @@ async function trial(provider: "studio" | "official", task: typeof tasks[number]
     (task.name === "deduplicate" ? "Keep the last value for each id in first-seen key order. Never mutate inputs. " : "Clamp values to the given inclusive range. ") +
     "Read both files, edit only the implementation, run exactly node check.cjs. Use read_file and edit_file. No other commands. Reply briefly with your result.";
   let session: KernelSession | undefined, first = 0, start = 0, timer: ReturnType<typeof setTimeout> | undefined;
+  let native: Awaited<ReturnType<typeof nativeAgy>> | undefined;
   try {
+    if (long) {
+      const scores = [];
+      const sessionId = crypto.randomUUID();
+      let resume: string | undefined;
+      let checked = false;
+      if (provider === "studio") await app.initialize?.(host);
+      for (const [step, turn] of ledger.entries()) {
+        let text = "", tools = 0;
+        const begun = performance.now();
+        if (provider === "official") {
+          assert(appendix && !appendix.includes(base));
+          native ??= await nativeAgy({binary:binaryPath!, cwd:project, home:join(root,"runtime","home"),
+            env:{...env, AGY_CLI_AUTO_COMPACT_OVERRIDE:"512000"}, append:appendix, resume});
+          resume = native.sessionId;
+          ({text, tools} = await native.send(turn.prompt));
+        } else {
+          stream.length = 0;
+          session ??= await app.createSession({...sessionDefaults(), instanceId:crypto.randomUUID(), sessionId,
+            cwd:project, host, emit, model, effort, autocompact:512000, permissionMode:"default",
+            brief: {instructions, ownPrompt:true, skills:[], files:[], directories:[]}, settings:{model,effort}, persist:true,
+            emitStream(msg:any) {
+              stream.push(msg);
+              if (msg.type === "control_request") queueMicrotask(()=>session?.rawMessage?.({
+                type:"control_response", response:{subtype:"success",request_id:msg.request_id,
+                  response:{behavior:"deny",message:"No tools in this test"}},
+              }));
+            }});
+          await Promise.race([session.send({id:crypto.randomUUID(),text:turn.prompt},emit),
+            new Promise<void>((_,reject)=>{timer=setTimeout(()=>{session?.cancel?.(); reject(new Error("trial timeout"));},180000);})]);
+          clearTimeout(timer);
+          const result = stream.findLast(m=>m.type==="result");
+          if (!result || result.is_error || result.subtype !== "success") throw new Error(result?.result || "no reply");
+          const blocks = stream.filter(m=>m.type==="assistant").flatMap(m=>m.message.content);
+          text = blocks.filter(b=>b.type==="text").map(b=>b.text).join("");
+          tools = blocks.filter(b=>b.type==="tool_use").length;
+          const current = notes.findLast(n=>n.type==="kernel-session")?.remoteSessionId;
+          assert(current && (!resume || current===resume));
+          resume = current;
+          if (!turn.expected) assert(chain.some(e=>e.isCompactSummary));
+          assert(selection.includes(model+"/"+effort));
+        }
+        assert.equal(tools,0);
+        const grade = turn.expected ? gradeLedger(text,turn.expected) : null;
+        if (grade) scores.push(grade);
+        console.log(JSON.stringify({provider:provider==="official"?"native":provider,step:step+1,
+          inputBytes:Buffer.byteLength(turn.prompt),tools,grade,ms:Math.round(performance.now()-begun)}));
+        if (!turn.expected) {
+          await native?.close();
+          await session?.dispose?.();
+          native = session = undefined;
+          checked = true;
+        }
+      }
+      assert(checked && resume && scores.length===3);
+      return scores.every(s=>s.exact);
+    }
     await app.initialize?.(host);
     session = await app.createSession({...sessionDefaults(), instanceId:crypto.randomUUID(), sessionId:crypto.randomUUID(),
       cwd:project, host, emit, model, effort, autocompact:512000, permissionMode:"default",
@@ -158,6 +220,7 @@ async function trial(provider: "studio" | "official", task: typeof tasks[number]
     return ok;
   } finally {
     clearTimeout(timer);
+    await native?.close();
     await session?.dispose?.();
     await app.shutdown?.();
     target.start=original;
@@ -175,7 +238,7 @@ try {
         failures++;
       }
     }
-    if (failures || args.includes("--one")) break;
+    if (failures || args.includes("--one") || long) break;
   }
   if (failures) process.exitCode = 1;
 } finally {

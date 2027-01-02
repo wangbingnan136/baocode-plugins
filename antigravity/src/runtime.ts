@@ -2222,6 +2222,7 @@ export class AgyRuntimeManager {
       projectMcp?: string[];
       addons?: boolean;
       compactAt?: number | null;
+      warmGeneration?: number;
     },
   ): Promise<AgyProcessTransport> {
     const resolvedEnv = opts?.env ?? (await this.runEnvironment());
@@ -2256,6 +2257,9 @@ export class AgyRuntimeManager {
       };
       let proc: ReturnType<typeof Bun.spawn>;
       try {
+        if (opts?.warmGeneration !== undefined && opts.warmGeneration !== this.spareGeneration) {
+          throw new Error("Warm-up cancelled during setup.");
+        }
         proc = Bun.spawn(
           [
             executable,
@@ -2384,6 +2388,7 @@ export class AgyRuntimeManager {
           sync: false,
           addons: true,
           compactAt: this.compactAt,
+          warmGeneration: generation,
         });
         const connection = this.queryConnection(transport);
         try {

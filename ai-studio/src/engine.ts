@@ -199,6 +199,12 @@ export class StudioEngine {
 
   count(ctx: KernelHostContext) { return this.counts.get(this.key(ctx)) ?? 0; }
 
+  private checkProfile(ctx: KernelHostContext, profile: string, generation: number) {
+    if (this.closed || generation !== this.generation || this.key(ctx) !== profile) {
+      throw new Error("AI Studio configuration changed. Reopen the conversation to use the new settings.");
+    }
+  }
+
   private async connect(ctx: KernelHostContext, refresh = false) {
     if (this.closed) throw new Error("AI Studio is shutting down.");
     await this.backend.idleBackend();
@@ -227,14 +233,17 @@ export class StudioEngine {
   }
 
   async models(ctx: KernelHostContext, refresh = false) {
+    const generation = this.generation, profile = this.key(ctx);
     const file = this.binary(ctx).path;
     if (!file) throw new Error("Set the agy CLI path in Plugins → AI Studio.");
     const conn = await this.connect(ctx, refresh);
+    this.checkProfile(ctx,profile,generation);
     const [{list}, snapshot] = await Promise.all([
       this.catalog(ctx, file, conn, refresh, true),
       this.backend.getSnapshot(ctx, {refresh}),
     ]);
-    this.counts.set(this.key(ctx), list.models.length);
+    this.checkProfile(ctx,profile,generation);
+    this.counts.set(profile, list.models.length);
     if (this.counts.size > 8) this.counts.delete(this.counts.keys().next().value!);
     return picker(ctx, {...list, account: snapshot.poolUserLabel});
   }
@@ -247,11 +256,7 @@ export class StudioEngine {
     this.lastProfile = profile;
     const conn = await this.connect(ctx);
     const id = fingerprint(profile, executableId(file), conn.origin, conn.apiKey, remoteOnly);
-    const check = () => {
-      if (this.closed || generation !== this.generation || this.key(ctx) !== profile) {
-        throw new Error("AI Studio configuration changed. Reopen the conversation to use the new settings.");
-      }
-    };
+    const check = () => this.checkProfile(ctx,profile,generation);
     check();
     let runtime = this.runtimes.get(id);
     if (!runtime) {
