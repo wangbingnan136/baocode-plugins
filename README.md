@@ -1,10 +1,10 @@
 # baocode-plugins
 
-The plugins of the app, all of them: `catalog.json` lists every plugin the app's Plugins page offers, and each folder here is one plugin's. The agent kernels (Codex, Gemini CLI, Cursor, OpenCode, Kimi, …) were split out of the app's `kernels/plugins/`, so the app no longer ships them; each is a standalone package as described in BaoCode's `kernels/README.md`.
+The plugins of the app, all of them: `catalog.json` lists every plugin the app's Plugins page offers, and each folder here is one plugin's. The agent kernels (Codex, Antigravity, OpenCode, …) were split out of the app's `kernels/plugins/`, so the app no longer ships them; each is a standalone package as described in BaoCode's `kernels/README.md`.
 
 See the [AGY and Codex upgrade plan (中文)](docs/CLI内核升级方案.md) for command behavior, deployment requirements and verification steps.
 
-[Gemini App](gemini-app/) uses the signed-in macOS desktop app. Install it from `github:wangbingnan136/baocode-plugins/gemini-app`. It has its own settings and session IDs and can coexist with [Gemini CLI](gemini/). Maintain its runtime, tests and manifest in this repository.
+[Gemini App](gemini-app/) uses the signed-in macOS desktop app. Install it from `github:wangbingnan136/baocode-plugins/gemini-app`. It has its own settings and session IDs. Maintain its runtime, tests and manifest in this repository.
 
 ## How the app uses this repository
 
