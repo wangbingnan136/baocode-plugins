@@ -462,6 +462,35 @@ test("a long task hands off into another task in the same workspace and keeps th
   expect(calls).toContainEqual(["state", { sessionId: "c_2" }]);
 });
 
+test("three 900K handoffs after plugin restarts keep the original goal and never replay a user message",async()=>{
+  const data=mkdtempSync(join(tmpdir(),"long-auto-"));
+  try{
+    const mark=crypto.randomUUID();
+    const f=converse(async(db,_,text,chat)=>{
+      say(db,chat,text===summaryRequest ? checkpoint(mark) : "测".repeat(900_000),[47,"Neon"]);
+    },undefined,"/project",data);
+    f.conversation.select("contextSize","900K");
+    await f.send("goal "+mark);
+    for(let n=1;n<=3;n++){
+      const current=f.restart("c_"+n);
+      current.select("contextSize","900K");
+      await current.send({id:"next-"+n,text:"do-"+n},f.emit as any);
+      const prior=f.received("c_"+n);
+      expect(prior).toHaveLength(2);
+      expect(prior[1]).toBe(summaryRequest);
+      const next=f.received("c_"+(n+1));
+      expect(next).toHaveLength(1);
+      expect(next[0]).toStartWith("do-"+n);
+      expect(next[0]).toContain(mark);
+      expect(next[0]).not.toContain("do-"+(n-1));
+    }
+    await f.restart("c_4").send({id:"history",text:"/context 3"},f.emit as any);
+    expect(f.calls.findLast(([name])=>name==="textDelta")![3]).toBe(checkpoint(mark));
+    expect(ended(f.calls)).toEqual([false,false,false,false,false]);
+    expect(f.used.filter(s=>s.startsWith("task "))).toHaveLength(4);
+  } finally {rmSync(data,{recursive:true,force:true})}
+},15000);
+
 test("a failed task handoff never dispatches the pending work or a colleague from the note", async () => {
   const { send, calls, received, used } = converse(async (app, _, text, chat) => {
     say(app, chat, text === summaryRequest ? '<colleague name="stray">bad</colleague>' : "ok");
