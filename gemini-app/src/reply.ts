@@ -2,7 +2,7 @@ import type { Question } from "@baocode/kernel-sdk";
 import { type Errand, takeApart } from "./errands";
 import type { Media } from "./media";
 import { reportedModel } from "./model";
-import type { Message } from "./proto";
+import { Message } from "./proto";
 
 // Where Gemini keeps things in a saved message. Worked out from this Mac's own chats (Gemini 1.159.5): Google does not
 // document it, so a new version may move them.
@@ -85,6 +85,14 @@ const GOAL_STATE = { 1: "done", 2: "waiting", 4: "running" } as const;
 function step(call: Message): Step {
   const tool = call.at(8, 1);
   return { id: call.text(10), source: tool.text(1), tool: tool.text(2), title: call.text(1) || call.text(5) };
+}
+
+/** Ignore storage-only revisions, never a changed native folder call or permission payload. */
+export function folderRequest(message: Message, id: string) {
+  const forms = message.at(BLOCKS).messages(1).flatMap(block => block.bytes(24));
+  const call = message.messages(EVENTS).flatMap(event => event.bytes(1)).at(-1);
+  if (forms.length !== 1 || !call || new Message(call).text(10) !== id) return;
+  return [forms[0]!, call].map(bytes => Buffer.from(bytes).toString("base64"));
 }
 
 function questions(body: Message): Question[] | undefined {

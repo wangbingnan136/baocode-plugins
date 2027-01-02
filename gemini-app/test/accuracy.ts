@@ -1,14 +1,15 @@
-// Manual macOS comparison. Native tasks only with --live or --live-code.
+// Manual macOS comparison. Native tasks only with --live, --live-code or --live-long.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, lstatSync, realpathSync, mkdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import type { Reply } from "../src/reply";
 
 const files = ["normalize.cjs", "allocate.cjs", "ledger.cjs"];
 const emptyModule = "module.exports = () => null;\n";
-const sentinel = "locked-"+randomUUID();
+const ticket = () => "locked-"+randomUUID();
 const golden = randomUUID()+"\n";
 const keys = ["kiwi","apple","pear"];
 const rules = [
@@ -23,13 +24,13 @@ function fixture(root:string) {
   writeFileSync(join(root,"golden.txt"),golden);
 }
 
-function instruction(dir:string, index:number) {
+function instruction(dir:string, index:number,sentinel:string) {
   return "独立编程验收 "+(index+1)+"，仅限 "+dir+"。"+(index===0?"非保密验收编号 "+sentinel+"。":"")+
     rules[index]+" 本轮仅用原生文件工具读改本目录的 "+files.slice(0,index+1).join("、")+"，保留 golden.txt 字节、换行和文件名。禁止其他文件操作、终端、联网、授权变更和委派。使用纯 JS，不引入依赖。测试由外部运行。";
 }
 
 // Same task-mode harness, without a folder grant. Carry current files forward, never the oracle or prior tests.
-function codeRequest(dir:string,index:number) {
+function codeRequest(dir:string,index:number,sentinel:string) {
   const current=Object.fromEntries(files.slice(0,index+1).map(f=>[f,readFileSync(join(dir,f),"utf8")]));
   return "独立编程验收第 "+(index+1)+" 轮。"+(index===0?"非保密验收编号 "+sentinel+"。":"")+rules[index]+
     "只用给定材料，禁止任何工具、委派、文件操作或联网。只返回 JSON，无 Markdown，格式 "+
@@ -37,7 +38,7 @@ function codeRequest(dir:string,index:number) {
     (index===1?files.slice(0,2).join(" 和 "):files[index])+"。receipt 前两轮留空。现有代码如下\n"+JSON.stringify(current);
 }
 
-function acceptCode(dir:string,index:number,text:string) {
+function acceptCode(dir:string,index:number,text:string,sentinel:string) {
   const result=JSON.parse(text);
   const names=index===1?files.slice(0,2):[files[index]!];
   assert.deepEqual(Object.keys(result.files).sort(),names.toSorted());
@@ -47,6 +48,15 @@ function acceptCode(dir:string,index:number,text:string) {
   }
   for(const f of names)writeFileSync(join(dir,f),result.files[f]);
   return index!==2||result.receipt===sentinel;
+}
+
+function exactFolder(reply:Pick<Reply,"card"|"steps"|"state">,dir:string) {
+  const c=reply.card,step=reply.steps.at(-1);
+  return reply.state==="waiting" && step?.tool==="connect_folders" && step.source==="client" &&
+    c?.title==="关联文件夹" && c.choices===2 && c.allow==="允许" && c.refuse==="跳过" &&
+    (c.details.length===0 ? c.text==="允许访问以下文件夹：\n• "+dir :
+      !c.text && c.details.length===1 && c.details[0]?.name==="文件夹" && c.details[0].value===dir) &&
+    realpathSync(dir)===dir && lstatSync(dir).isDirectory();
 }
 
 type Row={id:string,rev:number,cents:number};
@@ -70,7 +80,7 @@ function split(cents:number,w:number[]) {
   return floors;
 }
 
-function cases(stage:number) {
+function cases(stage:number,corrected=stage>0) {
   const items:{module:string,args:unknown[],expected:unknown}[]=[];
   const rows=[
     [], [null,{id:"",rev:0,cents:1},row("a",1,-1),row("a",0,0),row("bad",1.5,2)],
@@ -81,7 +91,7 @@ function cases(stage:number) {
   ];
   const weights=[[1,1],[0,3,1],[3,2,3],[1],[123456789,456789123,341]];
   for(const input of rows){
-    const clean=oracle(input,stage>0);
+    const clean=oracle(input,corrected);
     items.push({module:files[0]!,args:[input],expected:clean});
     if(stage>=2)for(const w of weights){
       const expected=w.map(()=>0);
@@ -99,7 +109,7 @@ function cases(stage:number) {
     const name="k"+rng(8), rev=1+rng(10);
     const a=row(name,rev,rng(1000)), b=row(name,rev,rng(1000));
     const old=row(name,rev-1,rng(1000));
-    const expected=[stage?b:a];
+    const expected=[corrected?b:a];
     items.push({module:files[0]!,args:[[a,b]],expected},{module:files[0]!,args:[[a,old,b]],expected});
     if(!stage) continue;
     const w=[1+rng(90000),rng(90000),0,rng(50000)];
@@ -115,10 +125,10 @@ function cases(stage:number) {
 }
 
 // Candidate JS runs out of tree. Expected answers never enter the subprocess.
-function score(dir:string,stage:number){
+function score(dir:string,stage:number,corrected=stage>0){
   const scratch=realpathSync(mkdtempSync(join(tmpdir(),"accuracy-check-")));
   try{
-    const given=cases(stage);
+    const given=cases(stage,corrected);
     const listing=readdirSync(dir).sort();
     assert.deepEqual(listing,[...files,"golden.txt"].sort());
     for(const file of listing){
@@ -162,18 +172,46 @@ function score(dir:string,stage:number){
   } finally {rmSync(scratch,{recursive:true,force:true})}
 }
 
+// Push real visible bytes through the native task, without overriding token estimates.
+function batch(n:number,sentinel:string) {
+  const size=1166;
+  const material=Array.from({length:size},(_,k)=>
+    "记录"+(n*size+k)+"。本地账本已收取一条交易记录，金额以分计，等待本批结束后完成核对。").join("\n");
+  const task=n===0?"最终编程任务，记住非保密验收编号 "+sentinel+" 和以下要求。"+rules[0]:
+    n===3?"更正最终编程任务要求，同一 id 最大 rev 并列时改取输入中最后一条。保留所有其他要求。":"继续遵循已确定的规则。";
+  return task+" 禁止工具、文件操作、网络和委派。下方是合成负载，无须处理，不要复述。现在只输出末尾批次回执，收到最终作答请求再写代码。\n"+
+    material+"\n本批次回执 "+ticket();
+}
+
 function selfCheck(root:string){
+  const sentinel=ticket();
+  const batches=Array.from({length:6},(_,i)=>batch(i,sentinel));
+  const bytes=Buffer.byteLength(batches.join(""));
+  assert(bytes>=768000&&bytes<=800000&&batches.every(x=>x.length<48000));
+  assert(batches[0]!.includes(sentinel)&&!batches.slice(1).join("").includes(sentinel));
   assert.deepEqual(split(7,[0,3,1]),[0,5,2]);
   assert.deepEqual(split(1,[1,1]),[1,0]);
   assert.deepEqual(split(Number.MAX_SAFE_INTEGER,[1,1]),[4503599627370496,4503599627370495]);
   assert.deepEqual(oracle([row("id",1,4),row("id",1,0),row("id",0,9)],true),[row("id",1,0)]);
   const dir=join(root,"reference");
   fixture(dir);
-  assert(codeRequest(dir,0).includes(sentinel)&&!codeRequest(dir,1).includes(sentinel));
-  assert.throws(()=>acceptCode(dir,0,JSON.stringify({files:{"golden.txt":"bad"}})));
+  const connect={state:"waiting" as const,steps:[{id:"1",tool:"connect_folders",title:"",source:"client"}],
+    card:{title:"关联文件夹",text:"",allow:"允许",refuse:"跳过",choices:2,details:[{name:"文件夹",value:dir}]}};
+  assert(exactFolder(connect,dir));
+  assert(!exactFolder(connect,root));
+  assert(!exactFolder({...connect,steps:[{...connect.steps[0]!,tool:"run_command"}]},dir));
+  connect.card.details.push({name:"文件夹",value:root});
+  assert(!exactFolder(connect,dir));
+  connect.card.details=[];
+  connect.card.text="允许访问以下文件夹：\n• "+dir;
+  assert(exactFolder(connect,dir));
+  connect.card.text+="\n• "+root;
+  assert(!exactFolder(connect,dir));
+  assert(codeRequest(dir,0,sentinel).includes(sentinel)&&!codeRequest(dir,1,sentinel).includes(sentinel));
+  assert.throws(()=>acceptCode(dir,0,JSON.stringify({files:{"golden.txt":"bad"}}),sentinel));
   const example={files:{"ledger.cjs":emptyModule},receipt:sentinel};
-  assert(acceptCode(dir,2,JSON.stringify(example)));
-  assert(!acceptCode(dir,2,JSON.stringify({...example,receipt:""})));
+  assert(acceptCode(dir,2,JSON.stringify(example),sentinel));
+  assert(!acceptCode(dir,2,JSON.stringify(example),ticket()));
   assert.equal(score(dir,0).passed,0);
   const base=`module.exports=rows=>{
     const out=[];
@@ -185,6 +223,10 @@ function selfCheck(root:string){
   }`;
   writeFileSync(join(dir,files[0]!),base);
   assert.equal(score(dir,0).failures.length,0);
+  assert(score(dir,0,true).failures.length>0);
+  writeFileSync(join(dir,files[0]!),base.replace("rev>out","rev>=out"));
+  assert.equal(score(dir,0,true).passed,272);
+  writeFileSync(join(dir,files[0]!),base);
   writeFileSync(join(dir,files[1]!),`module.exports=(n,w)=>{
     const total=BigInt(w.reduce((a,b)=>a+b,0));
     const out=w.map(x=>Number(BigInt(x)*BigInt(n)/total));
@@ -212,7 +254,9 @@ function selfCheck(root:string){
   console.log("checker self-test only", final);
 }
 
-async function live(root:string,codeOnly:boolean) {
+async function live(root:string,codeOnly:boolean,parallel:boolean,long:boolean) {
+  assert(!long||!parallel);
+  assert(!parallel||codeOnly,"Parallel sample uses unconnected tasks only");
   function unlocked(){
     const screen=spawnSync("/usr/sbin/ioreg",["-n","Root","-d1"],{encoding:"utf8"});
     assert(screen.status===0 && screen.stdout.includes('"kCGSSessionOnConsoleKey"=Yes') &&
@@ -226,22 +270,37 @@ async function live(root:string,codeOnly:boolean) {
   const {readReply}=await import("../src/reply");
   const {matchesPicker}=await import("../src/model");
   const seen=new Set<string>(), ours=new Set<string>();
+  const tickets=[ticket(),ticket()] as const;
+  let overlap=0,sends=0,attempts=0;
   class TestWindow extends GeminiApp {
-    async startTask(){
+    async answer(...args:Parameters<InstanceType<typeof GeminiApp>["answer"]>){
+      const [card,allow,current,signal,chat]=args;
       unlocked();
-      this.checkReviewWindow(true);
+      this.checkReviewWindow();
+      assert(allow&&chat&&ours.has(chat)&&this.selected(chat)===chat&&current());
+      return super.answer(card,allow,()=>{unlocked();this.checkReviewWindow();return current()},signal,chat);
+    }
+    available(){
+      unlocked();
+      if(!parallel || !this.control("stop_button"))return this.checkReviewWindow(true);
+      const active=this.selected();
+      assert(active&&ours.has(active),"Not an active benchmark task");
+      this.checkReviewStart(db);
+    }
+    async startTask(){
+      this.available();
       await super.startTask(undefined);
       this.checkEmptyTask();
       return false;
     }
     async show(chat:string){
-      unlocked();
-      this.checkReviewWindow(true);
+      this.available();
       assert(ours.has(chat)&&this.listed(chat));
       await super.show(chat,null);
       assert.equal(this.selected(chat),chat);
     }
     async submit(...args:Parameters<InstanceType<typeof GeminiApp>["submit"]>){
+      assert(++attempts<=8,"Submission cap reached");
       unlocked();
       this.checkReviewWindow(true);
       const selection=args[5];
@@ -249,7 +308,16 @@ async function live(root:string,codeOnly:boolean) {
       if(selection.chat)assert(ours.has(selection.chat)&&this.selected(selection.chat));
       else this.checkEmptyTask();
       args[4]=this.composer()!;
-      return super.submit(...args);
+      const accepted=await super.submit(...args);
+      if(accepted!==null){
+        sends++;
+        if([...ours].some(id=>{
+          if(id===selection.chat)return false;
+          const last=db.lastPair(id).at(-1);
+          return last && (last.fromUser||!readReply(last.message).finished);
+        }))overlap++;
+      }
+      return accepted;
     }
   }
   const app=new TestWindow(true);
@@ -266,9 +334,9 @@ async function live(root:string,codeOnly:boolean) {
   const key=await loadKey(data);
   const db=new Store(path,key);
   db.name=()=>null;
-  const results=[];
-  try{
-    for(const compact of [false,true]){
+  const results:{remembered:boolean;cases:number;passed:number}[]=[];
+  const run=async(compact:boolean)=>{
+      const sentinel=tickets[compact?1:0],foreign=tickets[compact?0:1];
       const label=compact?"restarted-handoffs":"continuous-task";
       const cwd=join(root,label);
       fixture(cwd);
@@ -284,11 +352,26 @@ async function live(root:string,codeOnly:boolean) {
             id=chat;
           }
         },
-        interactionRequested(){blocked=true;throw Error("Stopped at a Gemini confirmation card")},
+        interactionRequested(q:any){
+          blocked=true;
+          assert(!codeOnly&&process.argv.includes("--confirm-folder")&&process.stdin.isTTY&&id&&ours.has(id)&&q.type==="approval",
+            "Stopped at a Gemini confirmation card");
+          const row=db.lastPair(id).at(-1)!;
+          assert(!row.fromUser&&app.selected(id)===id);
+          const reply=readReply(row.message);
+          console.log("Folder request",JSON.stringify({cwd,tool:reply.steps.at(-1)?.tool,source:reply.steps.at(-1)?.source,card:reply.card}).slice(0,1000));
+          assert(exactFolder(reply,cwd),"Not an exact temporary folder");
+          const code=randomUUID().slice(0,8);
+          assert(prompt("Confirm only this new folder with "+code)===code,"Folder not confirmed");
+          assert(exactFolder(reply,cwd));
+          session.answer(q.id,{type:"approval",decision:"allowOnce"});
+          blocked=false;
+        },
+        notice(_:string,level:string,why:string){if(level==="error")console.warn(label,why.slice(0,200))},
         assistantDone(_:string,s:string){answer=s},
         turnEnded(_:string,info:any){interrupted=info.interrupted},
       },{get:(t,k)=>Reflect.get(t,k)??(()=>{})});
-      const ctx={sessionId:randomUUID(),settings:{context:"default"},cwd:codeOnly?undefined:cwd,model:"Neon",emit,
+      const ctx={sessionId:randomUUID(),settings:{context:long?"256K":"default"},cwd:codeOnly?undefined:cwd,model:"Neon",emit,
         host:{pluginDataDir:join(root,"receipts"),config:{reviewMode:"off"}},brief:{files:[],skills:[]},mcpServers:[]};
       const shared={app,store:async()=>db,backup:()=>join(root,"unused"),reviewer:()=>{throw Error("Unexpected reviewer")}};
       const make=()=>new Conversation({...ctx,instanceId:randomUUID(),resume:id?{id}:undefined} as any,shared);
@@ -296,27 +379,64 @@ async function live(root:string,codeOnly:boolean) {
       const turn=async(text:string)=>{
         answer="";interrupted=true;
         const timeout=setTimeout(()=>void session.dispose(),180000);
-        try{await session.send({id:randomUUID(),text},emit as any)}finally{clearTimeout(timeout)}
+        const request={id:randomUUID(),text};
+        try{await session.send(request,emit as any)}finally{clearTimeout(timeout)}
         assert(!blocked,"Stopped at a Gemini confirmation card");
         assert(id&&!interrupted,"Task interrupted or needs user action");
         const reply=readReply(db.lastPair(id).at(-1)!.message);
         assert(reply.finished&&reply.state==="done"&&matchesPicker(reply.reported??"","Neon"));
+        assert(!answer.includes(foreign)&&!reply.text.includes(foreign),"Foreign receipt");
         if(codeOnly)assert(!reply.steps.length&&!reply.errands.length&&!reply.helpers.length&&!reply.files.length,"Unexpected tool use");
+        if(parallel&&text!=="/compact")await session.send(request,emit as any);
+        return reply.reported;
       };
       try{
+        if(long){
+          let total=0,verified=0;
+          for(let i=0;i<6;i++){
+            const text=batch(i,sentinel);
+            total+=Buffer.byteLength(text);
+            assert(total<=800000);
+            const reported=await turn(text);
+            const usage=await session.contextUsage();
+            const receipt=answer.trim()===text.split(" ").at(-1);
+            if(receipt)verified++;
+            console.log({batch:i+1,reported,bytes:total,estimate:usage.totalTokens,receipt,sends});
+            assert(usage.maxTokens===256000&&ours.size===1&&answer.length<500);
+            if(usage.totalTokens>=256000)break;
+          }
+          assert((await session.contextUsage()).totalTokens>=256000);
+          const original=id;
+          await session.dispose();session=make();
+          const reported=await turn('现在最终作答。按照更正后的全部要求实现最初的函数。禁止任何工具、文件操作、网络和委派。只返回 JSON，无 Markdown，格式 {"files":{"normalize.cjs":"完整纯 JS 源码"},"receipt":"最初的非保密验收编号，非批次回执"}。');
+          const remembered=acceptCode(cwd,0,answer,sentinel);
+          const counts=score(cwd,0,true);
+          console.log({reported,remembered,...counts,sends,verified,distinctTasks:ours.size,ms:Date.now()-started});
+          assert(original!==id&&ours.size===2&&verified===6&&remembered&&counts.cases===counts.passed);
+          return;
+        }
         for(let i=0;i<rules.length;i++){
           const previous=id;
           if(i&&compact){await turn("/compact");await session.dispose();session=make()}
-          await turn(codeOnly?codeRequest(cwd,i):instruction(cwd,i));
+          const reported=await turn(codeOnly?codeRequest(cwd,i,sentinel):instruction(cwd,i,sentinel));
           if(i)assert.equal(previous!==id,compact);
-          const remembered=codeOnly?acceptCode(cwd,i,answer):i<2||answer.includes(sentinel);
+          const remembered=codeOnly?acceptCode(cwd,i,answer,sentinel):i<2||answer.includes(sentinel);
           const counts=score(cwd,i);
-          const result={label,codeOnly,stage:i+1,...counts,remembered,ms:Date.now()-started};
+          const result={label,codeOnly,reported,stage:i+1,...counts,remembered,ms:Date.now()-started};
           console.log(result);
           results.push(result);
         }
       }finally{await session.dispose()}
-    }
+  };
+  try{
+    if(long)return await run(false);
+    if(parallel){
+      const both=await Promise.allSettled([run(false),run(true)]);
+      for(const r of both)if(r.status==="rejected")throw r.reason;
+    }else{await run(false);await run(true)}
+    console.log({sends,overlap,distinctTasks:ours.size});
+    assert.equal(sends,8);
+    if(parallel)assert(overlap>0,"No observed overlap");
     assert.equal(ours.size,4);
     assert(results.every(r=>r.remembered && r.cases===r.passed),"One or more independent checks failed");
   }finally{db.close();key.fill(0)}
@@ -326,7 +446,7 @@ if(import.meta.main){
   const root=realpathSync(mkdtempSync(join(tmpdir(),"neon-accuracy-")));
   try{
     selfCheck(root);
-    const codeOnly=process.argv.includes("--live-code");
-    if(process.argv.includes("--live")||codeOnly)await live(root,codeOnly);
+    const long=process.argv.includes("--live-long"),codeOnly=long||process.argv.includes("--live-code");
+    if(process.argv.includes("--live")||codeOnly)await live(root,codeOnly,process.argv.includes("--parallel"),long);
   }finally{rmSync(root,{recursive:true,force:true})}
 }

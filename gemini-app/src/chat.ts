@@ -9,7 +9,7 @@ import { opening } from "./opening";
 import { expandManualSkill, hookAndToolNotes, prepareSkills } from "./skill-copies";
 import type { Reviewer } from "./reviewer";
 import { collect, match } from "./media";
-import { type Card, type Reply, readReply } from "./reply";
+import { type Card, type Reply, folderRequest, readReply } from "./reply";
 import type { Row, Store } from "./store";
 import { readWhenReady, transientRead } from "./store";
 import { trackReply } from "./window-lock";
@@ -33,11 +33,17 @@ const REPORT_MS = 3000;
 
 const words = (text: string) => text.replace(/\s+/g, " ").trim();
 
-// Gemini updates the same row as the form appears. Bind questions to their contents, approvals to the exact revision.
+// Commands and unknown cards always require the exact storage revision.
 function requestKey(row: Row, reply: Reply) {
-  return !row.fromUser && reply.finished && reply.state === "waiting" && reply.questions
-    ? JSON.stringify([row.id, reply.steps.at(-1)?.id, reply.questions])
-    : `${row.id}:${row.version}`;
+  if (!row.fromUser && reply.finished && reply.state === "waiting") {
+    const last = reply.steps.at(-1);
+    if (reply.questions) return JSON.stringify([row.id, last?.id, reply.questions]);
+    if (reply.card && last?.id && last.source === "client" && last.tool === "connect_folders") {
+      const payload = folderRequest(row.message, last.id);
+      if (payload) return JSON.stringify([row.chat, row.id, last, reply.card, payload]);
+    }
+  }
+  return `${row.id}:${row.version}`;
 }
 
 function waitingForInput(store: Store, chat: string) {
@@ -313,7 +319,7 @@ export class Chat {
         if (request && (!own[request.message] || own[request.message] !== rows.at(-1))) {
           answered = request.message;
           this.settle();
-        } else if (request && request.version !== requestKey(own[request.message]!, replies[request.message]!)) {
+        } else if (request && changed && request.version !== requestKey(own[request.message]!, replies[request.message]!)) {
           // A replacement at the same position must earn its own approval.
           this.settle();
         } else if (request?.answer) {

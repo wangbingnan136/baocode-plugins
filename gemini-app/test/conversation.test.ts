@@ -1249,6 +1249,35 @@ test("answering on the Mac while a question is open withdraws the card and ignor
   expect(ended(f.calls)).toEqual([false]);
 });
 
+test("a folder prompt survives incidental saves but not a different path, opaque card field or call",async()=>{
+  const ask=(dir:string,id:string,scope:number):Fields=>{
+    const card:Fields=[[2,"关联文件夹"],[3,"允许访问以下文件夹：\n• "+dir],[7,[[1,"允许"]]],[9,[[1,"跳过"]]],[42,scope]];
+    return [[19,[[1,[[24,[[1,[[154,card]]]]]]]]],call(id,"client","connect_folders","申请文件夹"),goal(2),finished];
+  };
+  let change=(dir:string,id="folder",scope=0)=>{};
+  const f=converse(async db=>{
+    const row=db.add(CHAT,false,ask("/a","folder",0));
+    change=(dir,id="folder",scope=0)=>db.change(row,[...ask(dir,id,scope),[47,"Neon"]]);
+  },CHAT);
+  const requests=()=>f.calls.filter(([name])=>name==="interactionRequested").map(([,req])=>req);
+  const sending=f.send("read");
+  try{
+    while(!requests().length)await Bun.sleep(20);
+    change("/a");
+    await Bun.sleep(300);
+    expect(requests()).toHaveLength(1);
+    change("/b");
+    f.conversation.answer(requests()[0].id,{type:"approval",decision:"allowOnce"});
+    while(requests().length<2)await Bun.sleep(20);
+    expect(requests()[1].preview.text).toContain("/b");
+    change("/b","folder",1);
+    while(requests().length<3)await Bun.sleep(20);
+    change("/b","again",1);
+    while(requests().length<4)await Bun.sleep(20);
+    expect(f.used).not.toContain("answer 允许");
+  }finally{await f.conversation.cancel();await sending}
+});
+
 test("named folder details stay visible and never become a shell permission", async () => {
   const permission: Fields = [[2, "关联文件夹"], [3, "允许访问"], [7, [[1,"允许"]]], [9, [[1,"跳过"]]],
     [12, [[2,"文件夹"],[3,"/work/a"]]], [12, [[2,"文件夹"],[3,"/work/b"]]]];
